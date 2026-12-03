@@ -6,11 +6,12 @@ import logging
 import re
 import unicodedata
 import uuid as _uuid
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 from urllib.parse import quote as _url_quote, urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import HTMLResponse, Response, JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
@@ -18,7 +19,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from backend.accounts.owned import get_owned, get_owned_or_404, owned_id_or_404
 from backend.models.db import get_db, Resume, TracerLink, TracerClickEvent, Job, Application, SessionLocal, utcnow
 from backend.accounts.settings import get_setting
-from backend.api._input import str_field
+from backend.api._input import str_field, uuid_filter
 from backend.analyzer.model_json import parse_model_json
 from backend.job_monitor import launch_background, JobAlreadyRunningError
 from backend.scraper._shared.link_kinds import job_link
@@ -389,6 +390,11 @@ def _is_traceable_url(url: str) -> bool:
     return "@" not in url.split("/", 1)[0]
 
 
+# Random tracer tokens: secrets.token_urlsafe(n) is ceil(4n/3) characters, and must fit
+# tracer_links.token (String(10)); 7 bytes = 10 characters.
+_RANDOM_TOKEN_BYTES = 7
+
+
 def _rewrite_urls_with_tracers(json_data: dict, resume_id: str, db,
                                cover_letter_id: str = None, job_id=None) -> dict:
     """Replace header contact URLs with tracer redirect URLs, returning a modified copy; owner is exactly one of a resume (resume_id) or a cover letter (cover_letter_id), with job_id resolving the short_id for job_id token styles."""
@@ -534,9 +540,10 @@ def _rewrite_urls_with_tracers(json_data: dict, resume_id: str, db,
                             token = None   # another account's token: take a random one below
             if not token:
                 # secrets, not random: the fallback token is the only entropy a
-                # link without a job short_id has (R4-T5-07). 8 bytes ≈ 11 chars.
+                # link without a job short_id has (R4-T5-07). 7 bytes = 10 chars (56 bits),
+                # the width of tracer_links.token: 8 bytes gave 11 and Postgres refused the row.
                 for _ in range(100):
-                    token = secrets.token_urlsafe(8)
+                    token = secrets.token_urlsafe(_RANDOM_TOKEN_BYTES)
                     if _any_account_links().filter(TracerLink.token == token).first():
                         continue
                     try:
@@ -586,11 +593,23 @@ def list_templates():
 # ── CRUD ────────────────────────────────────────────────────────────────────
 
 @router.get("")
-def list_resumes(is_base: Optional[bool] = None, db: Session = Depends(get_db)):
-    """List all resumes. Optional filter: is_base=true for base resumes only."""
+def list_resumes(is_base: Optional[bool] = None, job_id: Optional[str] = None,
+                 created_after: Optional[datetime] = None,
+                 limit: Annotated[Optional[int], Query(ge=1, le=500)] = None,
+                 db: Session = Depends(get_db)):
+    """List resumes, most recently updated first. Optional filters: is_base=true for base
+    resumes only, job_id for the copies tailored for one job, created_after (ISO time)
+    for the resumes created later than that, limit for the newest N."""
     q = db.query(Resume).order_by(Resume.updated_at.desc())
     if is_base is not None:
         q = q.filter(Resume.is_base == is_base)
+    job_id = uuid_filter(job_id, "job_id")
+    if job_id:
+        q = q.filter(Resume.job_id == job_id)
+    if created_after is not None:
+        q = q.filter(Resume.created_at > created_after)
+    if limit is not None:
+        q = q.limit(limit)
     resumes = q.all()
     return [_resume_to_dict(r) for r in resumes]
 

@@ -1,0 +1,30 @@
+"""The fact-grounding rules reach the system prompt of the cover-letter calls,
+whatever template the account stores (seed_settings never rewrites a stored template)."""
+import pytest
+
+from backend.analyzer.grounding_rules import COVER_LETTER_GROUNDING
+
+RESUME = {
+    "summary": "Engineer.",
+    "experience": [{"company": "Acme", "title": "SRE", "date": "2021 - 2024",
+                    "bullets": ["Closed post-mortem action items"]}],
+    "skills": {"Core": "PyTorch"},
+}
+
+
+@pytest.mark.asyncio
+async def test_cover_letter_system_prompt_carries_grounding_rules(monkeypatch):
+    from backend.analyzer import cover_letter_generator as gen
+    captured = {}
+
+    async def fake_llm(prompt, system, max_tokens=1500, cached_prefix=None):
+        captured["system"] = system
+        return {"text": '{"body_paragraphs": ["P1"]}', "usage": {}}
+
+    monkeypatch.setattr(gen, "call_cover_letter_llm", fake_llm)
+    # A bare stored template with no rules of its own: the rules still go out.
+    await gen.generate_cover_letter_body(RESUME, {}, "JD", "v", "standard", "{job_description}")
+
+    assert COVER_LETTER_GROUNDING in captured["system"]
+    assert "tenure" in COVER_LETTER_GROUNDING
+    assert "Name only tools and systems the resume names" in COVER_LETTER_GROUNDING

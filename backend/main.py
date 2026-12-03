@@ -1,6 +1,6 @@
 """FastAPI entry point for JobNavigator."""
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, Query, Request, HTTPException
@@ -26,12 +26,14 @@ from backend.api.routes_persona import router as persona_router
 from backend.api.routes_cover_letters import router as cover_letters_router
 from backend.api.routes_linkedin import router as linkedin_router
 from backend.api.routes_telemetry import router as telemetry_router
+from backend.api.routes_updates import router as updates_router
 from backend.api.routes_autofill import router as autofill_router
 from backend.api.routes_llm import router as llm_router
 from backend.curator.routes import router as curator_router
 from backend.api.routes_accounts import router as accounts_router
 from backend.api.routes_gmail import router as gmail_router
 from backend.api.routes_hiring_posts import router as hiring_posts_router
+from backend.api.routes_generate_batch import router as generate_batch_router
 from backend.scraper._shared.link_kinds import job_link
 
 logging.basicConfig(level=logging.INFO)
@@ -116,8 +118,10 @@ async def lifespan(app: FastAPI):
     from backend.runner_management import coordinator, enabled as runner_management_enabled
     if runner_management_enabled():
         coordinator.start()
+    run_mcp = mcp_server.endpoint.run if mcp_server else nullcontext
     try:
-        yield
+        async with run_mcp():
+            yield
     finally:
         await coordinator.stop()
 
@@ -252,6 +256,17 @@ async def _api_key_auth(request: Request, call_next):
     # Param-style tracer links (?cv=token on root) are public, same as /cv/{token}.
     if path == "/" and request.query_params.get("cv"):
         return await _as_owner(request, call_next)
+    # A signed link (`?link=`) opens one method and path as one account, with no key.
+    link = request.query_params.get(acct_auth.LINK_PARAM)
+    if link:
+        early, acc = await run_in_threadpool(_signed_link_sync, request.method, path, link)
+        if early is not None:
+            return early
+        request.state.account_id = acc["id"]
+        request.state.owner_unlocked_until = 0
+        request.state.owner_unlock_id = None
+        with use_account(acc["id"]):
+            return await call_next(request)
 
     # Accept either X-API-Key header (API clients, extension) OR jn_session cookie (browser)
     header_key = request.headers.get("X-API-Key", "")
@@ -326,6 +341,21 @@ def _oidc_token_ok(db, token: str) -> bool:
                 and acct_auth.account_from_token(db, acct_auth.cached_accounts(db), token) is not None)
     except Exception:
         return False
+
+
+def _signed_link_sync(method: str, path: str, link: str):
+    """(early response or None, account) for a `?link=` request. Runs in the threadpool."""
+    db = SessionLocal()
+    try:
+        acc = acct_auth.account_from_link_token(db, link, method, path)
+    except _PoolTimeout:
+        logger.warning("DB pool exhausted while checking a signed link for %s", path)
+        return _pool_busy_response(), None
+    finally:
+        db.close()
+    if acc is None:
+        return JSONResponse(status_code=401, content={"detail": "invalid_link"}), None
+    return None, acc
 
 
 def _authenticate_sync(path: str, api_key: str, token: str, cookie: str):
@@ -685,6 +715,56 @@ def auth_owner_lock(request: Request, response: _Response):
         db.close()
 
 
+def _link_account(db, request: Request) -> dict:
+    """The account dict of this request, for a signed link (409 before the accounts exist)."""
+    acc = acct_auth._find(acct_auth.cached_accounts(db), getattr(request.state, "account_id", None))
+    if acc is None:
+        raise HTTPException(status_code=409, detail="no_account")
+    return acc
+
+
+def _signed_path(db, account: dict, method: str, path: str) -> dict:
+    token = acct_auth.make_link_token(db, account, method, path)
+    return {"path": f"{path}?{acct_auth.LINK_PARAM}={token}", "expires_in": acct_auth.LINK_MAX_AGE}
+
+
+@app.post("/api/auth/download-link", tags=["auth"], summary="A five-minute link to one PDF")
+def auth_download_link(body: dict, request: Request):
+    """Body {resume_id} or {cover_letter_id}: a document of the current account (else 404). Returns {path, expires_in}: the document's PDF path with a signed `?link=` token. A GET of that path needs no X-API-Key and no account; the link opens only that PDF, for 5 minutes, and a PIN change ends it (backend/accounts/auth.py, "Signed link")."""
+    from backend.accounts.owned import get_owned_or_404
+    from backend.models.db import CoverLetter, Resume
+    pdf_paths = {"resume_id": (Resume, "/api/resumes/{}/pdf"),
+                 "cover_letter_id": (CoverLetter, "/api/cover-letters/{}/pdf")}
+    given = [key for key in pdf_paths if (body or {}).get(key)]
+    if len(given) != 1:
+        raise HTTPException(status_code=400, detail="Give one of resume_id, cover_letter_id")
+    model, template = pdf_paths[given[0]]
+    db = SessionLocal()
+    try:
+        acc = _link_account(db, request)
+        row = get_owned_or_404(db, model, body[given[0]])
+        return _signed_path(db, acc, "GET", template.format(row.id))
+    finally:
+        db.close()
+
+
+_UPLOAD_PATHS = {"resume": "/api/resumes/import-pdf", "persona": "/api/persona/import"}
+
+
+@app.post("/api/auth/upload-link", tags=["auth"], summary="A five-minute link to send one PDF résumé")
+def auth_upload_link(body: dict, request: Request):
+    """Body {target}: `resume` (POST /api/resumes/import-pdf: a new base résumé) or `persona` (POST /api/persona/import: replaces the Persona's contact and résumé content). Returns {path, expires_in}: that path with a signed `?link=` token. A multipart POST of that path with the PDF as `file` needs no X-API-Key and no account; the link allows only that POST, for 5 minutes, and a PIN change ends it."""
+    target = (body or {}).get("target")
+    path = _UPLOAD_PATHS.get(target) if isinstance(target, str) else None
+    if path is None:
+        raise HTTPException(status_code=400, detail="target must be resume or persona")
+    db = SessionLocal()
+    try:
+        return _signed_path(db, _link_account(db, request), "POST", path)
+    finally:
+        db.close()
+
+
 # ── Routes ───────────────────────────────────────────────────────────────────
 app.include_router(settings_router, prefix="/api")
 app.include_router(jobs_router, prefix="/api")
@@ -696,6 +776,7 @@ app.include_router(persona_router, prefix="/api")
 app.include_router(cover_letters_router, prefix="/api")
 app.include_router(linkedin_router, prefix="/api")
 app.include_router(telemetry_router, prefix="/api")
+app.include_router(updates_router, prefix="/api")
 app.include_router(autofill_router, prefix="/api")
 app.include_router(llm_router, prefix="/api")
 app.include_router(curator_router, prefix="/api")
@@ -708,6 +789,18 @@ from backend.connector.routes import router as connector_router
 from backend.connector.oauth import router as connector_oauth_router
 app.include_router(connector_router)
 app.include_router(connector_oauth_router)
+app.include_router(generate_batch_router, prefix="/api")
+
+# MCP server (read tools) for MCP clients; behind the same auth middleware as the API.
+try:
+    from backend import mcp_server  # noqa: E402
+except ImportError as _mcp_err:
+    # Code pulled without rebuilding the image: the `mcp` package is not installed.
+    # The backend must still start (image_check.py reports the stale image).
+    mcp_server = None
+    logger.warning("MCP server is off: %s. Rebuild or pull the backend image.", _mcp_err)
+else:
+    app.add_route(mcp_server.PATH, mcp_server.endpoint, include_in_schema=False)
 
 
 # A malformed UUID in a path (/api/jobs/abc) makes Postgres raise DataError deep in
@@ -1411,7 +1504,9 @@ async def telegram_test():
         )
 
 
-_OWNER_ONLY_SCHEDULES = frozenset({"h1b_refresh", "db_backup", "telemetry_daily"})   # install-level / require_owner
+_OWNER_ONLY_SCHEDULES = frozenset({"h1b_refresh", "db_backup"})   # install-level / require_owner
+# Background jobs that run on their schedule but are not listed in the Stats schedule table.
+_HIDDEN_SCHEDULES = frozenset({"telemetry_daily"})
 
 # The schedules list shows these names; every id scheduler.py registers needs one
 # (test_schedule_names.py).
@@ -1431,8 +1526,12 @@ SCHEDULE_NAMES = {
 
 
 @app.get("/api/scheduler/jobs", tags=["scheduler"], summary="List scheduled jobs")
-def get_scheduler_jobs():
-    """Return all scheduler jobs with their schedule, next run time (UTC), trigger URL, and running state."""
+def get_scheduler_jobs(overrides: bool = True):
+    """Return all scheduler jobs with their schedule, next run time (UTC), trigger URL, and running state.
+
+    `overrides=false` leaves out the rows of searches and companies that have their own
+    interval (one row each, so an install with 150 such companies answers 150 rows).
+    """
     from backend.scheduler import scheduler
     from backend.models.db import Company
 
@@ -1452,6 +1551,8 @@ def get_scheduler_jobs():
     jobs = scheduler.get_jobs()
     result = []
     for job in jobs:
+        if job.id in _HIDDEN_SCHEDULES:
+            continue
         trigger = job.trigger
         if hasattr(trigger, 'interval'):
             schedule = f"Every {int(trigger.interval.total_seconds() / 60)} min"
@@ -1481,6 +1582,9 @@ def get_scheduler_jobs():
             # not unlocked the owner sections); the Stats table hides Run now then
             "owner_only": job.id in _OWNER_ONLY_SCHEDULES,
         })
+
+    if not overrides:
+        return result
 
     # Per-search and per-company custom scrape intervals
     db = SessionLocal()

@@ -56,6 +56,7 @@ DEFAULT_SETTINGS = {
     "default_resume_id": ("", "Default base Resume ID used for scoring when no company-level Resumes are configured"),
     "company_exclude_global": (json.dumps([]), "Global company ignore list — applies to all searches"),
     "title_exclude_global": (json.dumps([]), "Global title exclude keywords — applies to all searches and companies"),
+    "job_countries_allowed": (json.dumps([]), "Allowed job countries (ISO codes such as US, GB, DE, CH) — a job whose known locations are all elsewhere is stored as ignored; empty = every country; a job with no known country always passes"),
     "linkedin_email": ("", "LinkedIn account email for personal scrape mode"),
     "linkedin_password": ("", "LinkedIn account password for personal scrape mode"),
     "linkedin_mock_email": ("", "LinkedIn mock account email for Extension Voyager API"),
@@ -146,6 +147,9 @@ DEFAULT_SETTINGS = {
     "dedup_copy_repost": ("ignored", "The same role reposted under a new id in the same city: ignored or new"),
     # telemetry/level.py: the owner's choice, empty until asked (JN_TELEMETRY overrides it)
     "telemetry_level": ("", "Telemetry: full (Yes) or essentials; empty = not asked yet"),
+    # update_check.py: read-only check against GitHub; it never updates anything
+    "update_check_mode": ("off", "Update check: off (default), release (latest GitHub release) or commit (head of main)"),
+    "update_check_repo": ("vesaias/JobNavigator", "GitHub repository (owner/name) the update check reads"),
     "backup_cron": ("0 3 * * *", "Backup cron schedule (min hour day month dow). Empty = disabled"),
     "scoring_rubric": ("Score each resume using these criteria (each 0-20, sum to 0-100):\n1. SKILLS MATCH (weight: 20): How many required technical skills/tools does the candidate have?\n2. EXPERIENCE LEVEL (weight: 20): Does seniority/years match? (entry-level resume for senior role = low)\n3. DOMAIN FIT (weight: 20): Has the candidate worked in the same industry/domain?\n4. ROLE ALIGNMENT (weight: 20): Does the candidate's career trajectory match this role type?\n5. REQUIREMENTS MET (weight: 20): Does the candidate meet stated requirements (education, certs, clearance)?\n\nUse the FULL 0-100 range. 90+ = perfect match. 50-70 = decent with gaps. Below 30 = poor match.\nAvoid clustering scores — differentiate meaningfully between resumes and jobs.", "Editable resume scoring rubric"),
     "scoring_output_light": ('Return ONLY this JSON:\n{\n  "scores": {CV_NAMES_HERE: 0-100},\n  "best_cv": "CV_NAME"\n}', "Light scoring output schema"),
@@ -582,6 +586,7 @@ ENUM_SETTING_VALUES = {
     "curate_auto_ignore": {"true", "false"},
     "telegram_bot_mode": {"household", "own"},
     "telemetry_level": {"", "full", "essentials"},   # "" = not asked yet (asked again)
+    "update_check_mode": {"release", "commit", "off"},
 }
 
 
@@ -640,6 +645,12 @@ def invalid_setting_values(updates: dict) -> list:
             v = value.strip() if isinstance(value, str) else None
             if v is None or (v and not re.match(r"^https?://[^\s/]+", v, re.I)):
                 problems.append(f"{key}: must be an http:// or https:// address, or empty (got {value!r})")
+            continue
+        if key == "update_check_repo":
+            from backend.update_check import REPO_RE
+            v = value.strip() if isinstance(value, str) else None
+            if v is None or (v and not REPO_RE.match(v)):
+                problems.append(f"{key}: must be a GitHub repository as owner/name, or empty (got {value!r})")
             continue
         allowed = ENUM_SETTING_VALUES.get(key)
         if allowed is not None:
@@ -794,6 +805,9 @@ def run_migrations(db):
         # 3.2: whether the job's link reaches the employer's site (link_kinds.py)
         "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS link_kind VARCHAR(12)",
         "CREATE INDEX IF NOT EXISTS ix_jobs_acct_link_kind ON jobs (account_id, link_kind)",
+        # where the application goes (link_kinds.apply_target), filled by migrate_apply_targets
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS apply_ats VARCHAR(32)",
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS needs_account BOOLEAN",
         # 3.2: a role skipped in one place, shown again in another
         "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS same_role_as UUID REFERENCES jobs(id) ON DELETE SET NULL",
         "CREATE INDEX IF NOT EXISTS ix_jobs_acct_content_hash ON jobs (account_id, content_hash)",
@@ -1684,6 +1698,34 @@ def migrate_posting_keys(db, batch: int = 1000) -> dict:
     return {"rekeyed": rekeyed, "unlinked": unlinked, "linked": linked}
 
 
+# Marker of the backfill below: the link_kinds.APPLY_TARGETS_VERSION stored jobs were read with
+# (install row, never served, not writable).
+APPLY_TARGETS_MIGRATED_KEY = "apply_targets_migrated"
+
+
+def migrate_apply_targets(db, batch: int = 1000) -> int:
+    """On start, when stored jobs were read by an older link_kinds.APPLY_TARGETS_VERSION (or never):
+    store `apply_ats` and `needs_account` of every job from its links. No request is made.
+    Returns the jobs read."""
+    from backend.models.db import Job
+    from backend.scraper._shared.link_kinds import APPLY_TARGETS_VERSION, store_apply_target
+    row = install_row(db, APPLY_TARGETS_MIGRATED_KEY)
+    if row is not None and str(row.value) == str(APPLY_TARGETS_VERSION):
+        return 0
+    ids = [jid for (jid,) in db.query(Job.id).all()]
+    for i in range(0, len(ids), batch):
+        for job in _chunk_then_commit(db, Job, ids[i:i + batch]):
+            store_apply_target(job)
+    if row is None:
+        db.add(Setting(key=APPLY_TARGETS_MIGRATED_KEY, value=str(APPLY_TARGETS_VERSION),
+                       description="Internal: the apply-target version stored jobs were read with"))
+    else:
+        row.value = str(APPLY_TARGETS_VERSION)
+    db.commit()
+    logger.info(f"Apply targets (v{APPLY_TARGETS_VERSION}) stored for {len(ids)} jobs")
+    return len(ids)
+
+
 SEED_SEARCHES = [
     {
         "name": "Extension LI",
@@ -2045,6 +2087,7 @@ def run_seeds():
             migrate_llm_provider_keys(db)
             migrate_cv_score_keys(db)
             migrate_posting_keys(db)
+            migrate_apply_targets(db)
             migrate_cv_terminology(db)
             migrate_h1b_to_visa_cache(db)
     finally:
