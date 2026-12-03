@@ -13,6 +13,7 @@ from backend.countries import (DEFAULT_COUNTRY, normalize_country,
 from backend.models.db import get_db, Search, ScrapeLog, Job, is_acknowledged
 from backend.accounts.settings import get_setting
 from backend.scraper import search_modes as _modes
+from backend.scraper._shared.filters import include_hit, include_pattern
 
 logger = logging.getLogger("jobnavigator.routes_searches")
 
@@ -75,8 +76,12 @@ class SearchCreate(BaseModel):
     auto_scoring_depth: str = "off"
 
 
+# The filter lists a `brief=1` listing leaves out: often the same long lists on each search.
+_BRIEF_DROPPED = ("title_include_keywords", "title_exclude_keywords", "company_filter", "company_exclude")
+
+
 @router.get("")
-def list_searches(db: Session = Depends(get_db)):
+def list_searches(brief: bool = False, db: Session = Depends(get_db)):
     searches = db.query(Search).order_by(Search.created_at).all()
     # Latest ScrapeLog per search → surface the most recent run's outcome so the
     # UI can show a live summary/health line (mirrors what /companies does).
@@ -98,6 +103,9 @@ def list_searches(db: Session = Depends(get_db)):
     for s in searches:
         row = _search_to_dict(s, last_log.get(str(s.id)))
         row["direct_rate"] = rates.get(s.id)
+        if brief:
+            for k in _BRIEF_DROPPED:
+                row.pop(k, None)
         out.append(row)
     return out
 
@@ -564,8 +572,8 @@ async def test_search(search_id: str, db: Session = Depends(get_db)):
 
     mask = pd.Series(True, index=jobs_df.index)
     if include_kw:
-        pattern = "|".join(include_kw)
-        mask &= jobs_df["title"].str.contains(pattern, case=False, na=False)
+        pattern = "|".join(include_pattern(kw) for kw in include_kw)
+        mask &= jobs_df["title"].str.contains(pattern, case=False, na=False, regex=True)
     if exclude_kw:
         pattern = "|".join(r'\b' + re.escape(kw) + r'\b' for kw in exclude_kw)
         mask &= ~jobs_df["title"].str.contains(pattern, case=False, na=False, regex=True)
@@ -653,7 +661,7 @@ async def test_search(search_id: str, db: Session = Depends(get_db)):
         reason = None
         if not kept:
             title_lower = title.lower()
-            if include_kw and not any(kw.lower() in title_lower for kw in include_kw):
+            if include_kw and not any(include_hit(kw, title_lower) for kw in include_kw):
                 reason = f"No match for: {', '.join(include_kw)}"
             elif exclude_kw:
                 matched = [kw for kw in exclude_kw if re.search(r'\b' + re.escape(kw) + r'\b', title_lower)]
@@ -862,7 +870,7 @@ async def _test_levelsfyi_search(search, db):
         kept = True
         reason = None
 
-        if include_kw and not any(kw.lower() in title_lower for kw in include_kw):
+        if include_kw and not any(include_hit(kw, title_lower) for kw in include_kw):
             kept = False
             reason = f"No match for: {', '.join(include_kw)}"
         if kept and exclude_kw:

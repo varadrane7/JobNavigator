@@ -18,11 +18,9 @@ import httpx
 from backend.cli_runner.auth import ensure_token
 from backend.cli_runner.protocol import (
     AGY_TIMEOUT, CLI_TIMEOUT, PROTOCOL_VERSION, SERVICES, CLITimeoutError,
-    NonRetryableLLMError,
+    RUNNER_SLOTS, NonRetryableLLMError,
 )
 
-
-RUNNER_SLOTS = 2             # cli_runner/server.py: calls a runner executes at once
 BUSY_WAIT_SECONDS = 1800     # how long a call keeps asking a runner that says it is busy
 READY_WAIT_SECONDS = 180     # how long it waits for a runner the manager is still starting
 BUSY_PAUSE = (2.0, 5.0)      # pause between two tries, seconds (random within the range)

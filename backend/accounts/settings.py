@@ -102,7 +102,7 @@ _SECTIONS = [
     ("backups", "Backups", OWNER_ONLY, INHERIT, ["scheduler", "advanced"], ["backup_cron"]),
     ("h1b", "H-1B", OWNER_ONLY, INHERIT, ["scheduler"], ["h1b_cron"]),
     ("exclude", "Global exclude", POLICY, OWN, ["exclude"], [
-        "body_exclusion_phrases", "title_exclude_global", "company_exclude_global"]),
+        "body_exclusion_phrases", "title_exclude_global", "company_exclude_global", "job_countries_allowed"]),
     ("dedup", "Dedup tracking params", OWNER_ONLY, INHERIT, ["dedup"], ["dedup_tracking_params"]),
     # where each kind of copy goes (posting_links.py): ignored (default) or new
     ("copies", "Copies of a posting", POLICY, INHERIT, ["copies"], [
@@ -148,6 +148,8 @@ _SECTIONS = [
     ("oidc", "Single sign-on (OIDC)", OWNER_ONLY, INHERIT, ["advanced"], [
         "oidc_discovery_url", "oidc_client_id", "oidc_client_secret", "oidc_scopes", "oidc_owner_email",
         "oidc_allowed_groups", "oidc_public_url", "oidc_provider_name"]),
+    # update_check.py: one check per install; members see the result, only the owner sets it
+    ("updates", "Updates", OWNER_ONLY, INHERIT, ["updates"], ["update_check_mode", "update_check_repo"]),
     # telemetry/level.py: one choice per install, the owner's (JN_TELEMETRY overrides it)
     ("telemetry", "Telemetry", OWNER_ONLY, INHERIT, ["telemetry"], ["telemetry_level"]),
     # Not a section of the Settings screen. MT-19: the token is connected from a row in Email

@@ -515,6 +515,10 @@ class Job(AccountScoped, Base):
     open_state = Column(String(10), nullable=True)
     open_reason = Column(String, nullable=True)
     open_checked_at = Column(DateTime(timezone=True), nullable=True)
+    # Where the application goes (link_kinds.apply_target): the applicant system and whether it
+    # usually needs an account; kept by link_kinds.classify, so list filters can read them.
+    apply_ats = Column(String(32), nullable=True)
+    needs_account = Column(Boolean, nullable=True)
     # 3.2: full company scrapes in a row this posting was missing from (missing_postings.py)
     missed_scrapes = Column(Integer, nullable=True)
     # 3.2: the same role, which the user skipped in another place; this copy stays in the feed.
@@ -1062,6 +1066,10 @@ install_scoping(AccountScoped)
 # After the scoping listener, so a new job already carries its account when it is linked.
 from backend.scraper._shared.posting_links import install_posting_links  # noqa: E402
 install_posting_links()
+
+# After the posting links: a job outside the account's allowed countries is stored as ignored.
+from backend.scraper._shared.country_filter import install_country_filter  # noqa: E402
+install_country_filter()
 
 
 # ── Uncommitted writes (S2-01) ───────────────────────────────────────────────

@@ -4,7 +4,9 @@ scheduler + API triggers import from; internal sources/ modules are implementati
 Accounts (MT-8): run_all() is the shared-scrape fan-out — identical targets of different
 accounts are fetched once and ingested per account (see backend/scraper/targets.py). A
 manual run of one search (_run_search_by_id) or company feeds only the caller's account."""
+import asyncio
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -47,7 +49,24 @@ async def run_search(search: Search, proxy_url: Optional[str] = None, shared=Non
         kwargs["proxy_url"] = proxy_url
     if mode.shareable and shared is not None:
         kwargs["shared"] = shared
-    return await module.run(search, **kwargs)
+    minutes = search_timeout_minutes()
+    try:
+        return await asyncio.wait_for(module.run(search, **kwargs), minutes * 60)
+    except asyncio.TimeoutError:
+        # The scheduler runs one scrape at a time: a search that never returns stops
+        # every later run. Cancel it and report the failure on its ScrapeLog row.
+        raise RuntimeError(
+            f"Search did not finish in {minutes} min and was cancelled"
+            " (JN_SEARCH_TIMEOUT_MINUTES)") from None
+
+
+def search_timeout_minutes() -> int:
+    """The longest time one search may run. The default is above the longest correct run:
+    LinkedIn Personal reads 2 collections of 20 pages, and a slow host needs 7 min per page."""
+    try:
+        return max(1, int(os.getenv("JN_SEARCH_TIMEOUT_MINUTES") or 360))
+    except ValueError:
+        return 360
 
 
 # ── Per-company dispatch ────────────────────────────────────────────────────
@@ -415,18 +434,6 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
             # target's due/deleted checks read fresh values.
             db.commit()
 
-        for acc in sweep_accounts:
-            # Contained: a scoring failure must not abort the rest of scrape_all
-            # (career-page scrapes below would never run).
-            with acting_as(acc):
-                try:
-                    from backend.analyzer.cv_scorer import analyze_unscored_jobs
-                    await analyze_unscored_jobs(status="new")
-                except Exception as e:
-                    logger.exception(f"Post-search scoring sweep failed (scrape continues): {e}")
-                    errors.append({"account": acc, "where": "search scoring sweep",
-                                   "error": f"{type(e).__name__}: {e}"})
-
         from backend.scraper.sources import company_pages
         cp_kwargs = {"force": force}
         if account_ids is not None:
@@ -435,6 +442,19 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
             cp_kwargs["skip_company_ids"] = skip_company_ids
         company_summary = await company_pages.scrape_career_pages(**cp_kwargs) or {}
         errors.extend(company_summary.get("errors") or [])
+
+        # Scoring the search results comes after the company sweep: one LLM call per new
+        # job, so a search batch of 100 new jobs held the company scrapes back for a
+        # quarter of an hour. Contained: a scoring failure must not abort the run.
+        for acc in sweep_accounts:
+            with acting_as(acc):
+                try:
+                    from backend.analyzer.cv_scorer import analyze_unscored_jobs
+                    await analyze_unscored_jobs(status="new")
+                except Exception as e:
+                    logger.exception(f"Post-search scoring sweep failed (scrape continues): {e}")
+                    errors.append({"account": acc, "where": "search scoring sweep",
+                                   "error": f"{type(e).__name__}: {e}"})
 
         # First-run: mark all jobs as seen so only truly new ones trigger alerts
         for acc in first_run_accounts:

@@ -164,9 +164,30 @@ def _parse_atom(tokens, pos):
     return ('WORD', tokens[pos]), pos + 1
 
 
+def include_pattern(kw: str) -> str:
+    """Regex for one title-include keyword: a short alphanumeric word (up to 3 letters, e.g. PM, TPM, PMO) must
+    stand as a whole word, a plural "s" allowed, so "pm" never hits "development" or "shipment"; any longer
+    keyword stays a plain substring ("product manag" still matches "management")."""
+    k = (kw or "").lower()
+    if k.strip().isalnum() and len(k.strip()) <= 3:
+        return r"\b" + re.escape(k.strip()) + r"s?\b"
+    return re.escape(k)
+
+
+def norm_title(title: str) -> str:
+    """A title lower-cased with its runs of whitespace as one space: boards print "Customer  Success
+    Manager" (two spaces) or break lines inside a title, and a filter word must still match it."""
+    return " ".join((title or "").lower().split())
+
+
+def include_hit(kw: str, title_lower: str) -> bool:
+    """True when one title-include keyword matches a lower-cased title (see include_pattern)."""
+    return re.search(include_pattern(kw), " ".join(title_lower.split())) is not None
+
+
 def _eval_expr(node, title_lower):
     if node[0] == 'WORD':
-        return node[1].lower() in title_lower
+        return include_hit(node[1], title_lower)
     elif node[0] == 'AND':
         return _eval_expr(node[1], title_lower) and _eval_expr(node[2], title_lower)
     elif node[0] == 'OR':
@@ -181,7 +202,7 @@ def match_title_expr(expr: str, title: str) -> bool:
     if not tokens:
         return True
     tree, _ = _parse_expr(tokens, 0)
-    return _eval_expr(tree, title.lower())
+    return _eval_expr(tree, norm_title(title))
 
 
 
@@ -245,8 +266,8 @@ def search_title_filters(search, db) -> tuple[list, list]:
 
 def title_kept(title: str, include_kw: list, exclude_kw: list) -> tuple[bool, str | None]:
     """(kept, reason): include is a substring match on any keyword, exclude a whole-word match."""
-    tl = title.lower()
-    if include_kw and not any(kw.lower() in tl for kw in include_kw):
+    tl = norm_title(title)
+    if include_kw and not any(include_hit(kw, tl) for kw in include_kw):
         return False, f"No match for: {', '.join(include_kw)}"
     if exclude_kw:
         matched = [kw for kw in exclude_kw if re.search(r'\b' + re.escape(kw) + r'\b', tl)]
@@ -309,7 +330,7 @@ def _apply_company_filters(jobs: list[dict], company, global_title_exclude: list
     kept = []
     rejected = []
     for j in jobs:
-        title_lower = j["title"].lower()
+        title_lower = norm_title(j["title"])
         if any(re.search(r'\b' + re.escape(kw) + r'\b', title_lower) for kw in exclude_kws):
             rejected.append(j)
             continue

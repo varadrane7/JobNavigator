@@ -4,7 +4,7 @@ from typing import Annotated, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, asc, func
+from sqlalchemy import desc, asc, func, or_
 from backend.models.db import get_db, Job, find_company_by_name
 from backend.api._input import str_field, uuid_filter
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored
@@ -18,6 +18,7 @@ from backend.scraper.sources.linkedin_extension import (
     enrich as _scrape_linkedin_ids,  # noqa: F401
     _linkedin_import_progress,
 )
+from backend.scraper._shared.filters import include_hit
 
 logger = logging.getLogger("jobnavigator.jobs")
 
@@ -141,6 +142,10 @@ def list_jobs(
     arrangement: Optional[str] = None,
     link_kind: Optional[str] = None,
     open_state: Optional[str] = None,
+    # where the application goes (link_kinds.apply_target, stored on the job): a comma list of
+    # systems (`greenhouse,lever`; `none` = not known), and whether it usually needs an account
+    apply_ats: Optional[str] = None,
+    needs_account: Optional[bool] = None,
     source: Optional[str] = None,
     saved: Optional[bool] = None,
     title_search: Optional[str] = None,
@@ -154,6 +159,9 @@ def list_jobs(
     # brief=1 drops the long text fields (description, scoring report, H-1B snippet) for
     # pickers that only need title/company/scores; 200 full rows are several MB.
     brief: bool = False,
+    # fields=id,title,... keeps only those keys of each row, for a client that reads many
+    # rows and needs a few values (a full row is about 1.2 KB even with brief=1).
+    fields: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
     search_id = uuid_filter(search_id, "search_id")
@@ -200,6 +208,12 @@ def list_jobs(
     clause = _open_state_clause(open_state)
     if clause is not None:
         q = q.filter(clause)
+    if apply_ats:
+        vals = {v.strip() for v in apply_ats.split(",") if v.strip()}
+        named = Job.apply_ats.in_(vals - {"none"})
+        q = q.filter(or_(named, Job.apply_ats.is_(None)) if "none" in vals else named)
+    if needs_account is not None:
+        q = q.filter(Job.needs_account.is_(needs_account))
 
     total = q.count()
 
@@ -263,6 +277,12 @@ def list_jobs(
         for r in rows:
             for k in _BRIEF_DROPPED:
                 r.pop(k, None)
+    keep = {f.strip() for f in (fields or "").split(",") if f.strip()}
+    if keep:
+        unknown = keep - set(rows[0]) if rows else set()
+        if unknown:
+            raise HTTPException(status_code=422, detail=f"fields: unknown {sorted(unknown)}")
+        rows = [{k: v for k, v in r.items() if k in keep} for r in rows]
     return {"total": total, "jobs": rows}
 
 
@@ -838,6 +858,15 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
             apply_arrangement_to_job(existing)
             apply_location_to_job(existing)
         db.commit()
+        # The text can prove the row a copy (posting_links.link_described_jobs): answer with
+        # the posting the feed keeps, as _known_posting does for a copy found by its link.
+        if existing.duplicate_of:
+            original = db.query(Job).filter(Job.id == existing.duplicate_of).first()
+            if original is not None:
+                existing = original
+                if existing.status == "skip":
+                    existing.status = "new"
+                    db.commit()
         # `saved` is the field the extension reads — a row sitting at `ignored` never
         # reaches the feed, and re-saving it will not change that.
         out = {"id": str(existing.id), "company": existing.company, "title": existing.title,
@@ -859,7 +888,7 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
         title_lower = title.lower()
         include_kw = ext_search.title_include_keywords or []
         exclude_kw = list(set((ext_search.title_exclude_keywords or []) + get_global_title_exclude(db)))
-        if include_kw and not any(kw.lower() in title_lower for kw in include_kw):
+        if include_kw and not any(include_hit(kw, title_lower) for kw in include_kw):
             filter_reject_reason = f"title-include miss: needed any of {include_kw}"
             reject_message = ("title matches none of the required keywords ("
                               + ", ".join(include_kw) + ")")
@@ -1041,7 +1070,7 @@ def _validate_job_updates(updates: dict, allowed: set) -> None:
 
 @router.post("/bulk-update")
 def bulk_update_jobs(body: dict, db: Session = Depends(get_db)):
-    """Bulk update multiple jobs at once (status, seen, saved); returns {"updated": count, "not_found": [<ids>]} so the frontend can reconcile stale client-side selections."""
+    """Bulk update multiple jobs at once (status, seen, saved); returns {"updated": count, "not_found": [<ids>], "previous": {<id>: {<key>: <old value>}}} so the frontend can reconcile stale client-side selections and a caller can undo the change."""
     import uuid as _uuid
     job_ids = body.get("job_ids") or []
     updates = body.get("updates") or {}
@@ -1053,6 +1082,7 @@ def bulk_update_jobs(body: dict, db: Session = Depends(get_db)):
     _validate_job_updates(updates, allowed)
     count = 0
     not_found: list[str] = []
+    previous: dict[str, dict] = {}  # id -> the values before this call, for an undo
     for job_id in job_ids:
         # A non-uuid used to raise DataError mid-loop, so the whole batch aborted
         # with a bare 404 and every valid id in it was silently dropped
@@ -1064,14 +1094,17 @@ def bulk_update_jobs(body: dict, db: Session = Depends(get_db)):
             continue
         job = db.query(Job).filter(Job.id == parsed).first()
         if job:
+            before = {}
             for k, v in updates.items():
                 if k in allowed:
+                    before[k] = getattr(job, k)
                     setattr(job, k, v)
+            previous[str(job.id)] = before
             count += 1
         else:
             not_found.append(str(job_id))
     db.commit()
-    return {"updated": count, "not_found": not_found}
+    return {"updated": count, "not_found": not_found, "previous": previous}
 
 
 @router.get("/{job_id}")
@@ -1170,7 +1203,13 @@ async def update_job(job_id: str, updates: dict, background_tasks: BackgroundTas
                 from backend.analyzer.h1b_checker import fetch_h1b_for_company_id
                 background_tasks.add_task(fetch_h1b_for_company_id, str(new_co.id))
 
-    result = _job_to_dict(job)
+    # The same tailored copy as GET /jobs/{id} names; without it the reply said that a
+    # job with a tailored copy had none.
+    from backend.models.db import Resume
+    tailored = db.query(Resume.id).filter(
+        Resume.job_id == job.id, Resume.is_base == False  # noqa: E712
+    ).order_by(Resume.updated_at.desc()).first()
+    result = _job_to_dict(job, tailored_resume_id=tailored[0] if tailored else None)
     result["created_application_id"] = created_application_id
     result["created_company_id"] = created_company_id
     return result
@@ -1418,6 +1457,10 @@ def _job_to_dict(j: Job, tailored_resume_id=None, in_flight: list[str] | None = 
         "open_state": j.open_state,
         "open_reason": j.open_reason,
         "open_checked_at": j.open_checked_at.isoformat() if j.open_checked_at else None,
+        # where the application goes (link_kinds.apply_target; the open check adds apply_reason)
+        "apply_ats": j.apply_ats,
+        "needs_account": j.needs_account,
+        "needs_linkedin_session": j.apply_ats in ("linkedin_easy_apply", "linkedin_offsite"),
         "link": job_link(j),   # the employer's link when there is one: what Open opens
         "same_role_skipped": same_role_skipped,
         "copy_kind": j.copy_kind,
