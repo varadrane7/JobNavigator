@@ -119,7 +119,7 @@ async def test_antigravity_error_status_wins_even_with_rc_zero(monkeypatch):
     _install(monkeypatch, FakeProcess(
         stdout=_events(_result(status="ERROR", error='invalid model selection (--model "gemini-9")')),
         returncode=0))
-    with pytest.raises(RuntimeError, match="agy failed.*invalid model selection"):
+    with pytest.raises(NonRetryableLLMError, match="Unknown model.*invalid model selection"):
         await llm_client._call_antigravity_cli("prompt", "system", "gemini-9", 10)
 
 
@@ -269,3 +269,59 @@ def test_antigravity_refuses_when_the_shipped_deny_list_is_missing(monkeypatch, 
     monkeypatch.setattr(llm_client, "_AGY_SETTINGS_SOURCE", str(tmp_path / "gone.json"))
     with pytest.raises(NonRetryableLLMError, match="deny list is missing"):
         llm_client._agy_install_settings()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_unknown_model_is_not_retryable(monkeypatch):
+    _install(monkeypatch, FakeProcess(
+        stdout=_events(_result(status="ERROR", response="",
+                               error='invalid model selection: model "gemini-3" not recognized')),
+        returncode=1))
+    with pytest.raises(NonRetryableLLMError, match="gemini-3.*pick another in Settings › Models"):
+        await llm_client._call_antigravity_cli("prompt", "system", "gemini-3", 10)
+
+
+@pytest.mark.asyncio
+async def test_agy_models_keeps_only_slug_lines(monkeypatch):
+    calls = _install(monkeypatch, FakeProcess(stdout=(
+        b"Fetching available models...\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+        b"../etc\tBad\n$(rm)\tBad\nno tab here\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n")))
+    monkeypatch.setenv("GEMINI_API_KEY", "should-not-reach-agy")
+    assert await llm_client.list_models("antigravity_cli") == [
+        {"id": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"},
+        {"id": "gemini-4-hydrogen-xhigh", "name": "Gemini 4 Hydrogen (XHigh)"}]
+    args, kwargs = calls[0]
+    assert args == ("agy", "models")
+    assert "GEMINI_API_KEY" not in kwargs["env"]
+
+
+@pytest.mark.asyncio
+async def test_agy_models_uses_the_accounts_home(monkeypatch, tmp_path):
+    import uuid
+    from backend.cli_runner import paths
+    monkeypatch.setattr(paths, "AGY_ACCOUNTS_ROOT", str(tmp_path / "agy"))
+    calls = _install(monkeypatch, FakeProcess(stdout=b"m-1\tM 1\n"))
+    account = uuid.uuid4()
+    await llm_client.list_models("antigravity_cli", account_id=account)
+    assert calls[0][1]["env"]["HOME"] == str(tmp_path / "agy" / str(account))
+    assert llm_client._own_login_account() is None
+
+
+@pytest.mark.parametrize("process, error, text", [
+    (FakeProcess(stdout=b"Fetching available models...\n"), RuntimeError, "agy models failed"),
+    (FakeProcess(stdout=b"m-1\tM 1\n", stderr=b"boom", returncode=1), RuntimeError, "boom"),
+    (FakeProcess(stderr=b"Authentication required. Please sign in.", returncode=1),
+     NonRetryableLLMError, "not logged in"),
+])
+@pytest.mark.asyncio
+async def test_agy_models_failed_or_empty_is_an_error(monkeypatch, process, error, text):
+    _install(monkeypatch, process)
+    with pytest.raises(error, match=text):
+        await llm_client.list_models("antigravity_cli")
+    assert llm_client._agy_gate._value == 2
+
+
+@pytest.mark.asyncio
+async def test_other_runners_cannot_list_models():
+    with pytest.raises(NonRetryableLLMError, match="cannot list"):
+        await llm_client.list_models("claude_code")

@@ -247,9 +247,25 @@ def test_llm_models_claude_code_without_a_key_serves_builtin_list(client, monkey
     import backend.api.routes_llm as rl
     rl._cache.clear()
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    async def _down():
+        raise OSError("dns is down")
+    monkeypatch.setattr(rl, "_fetch_openrouter", _down)
     r = assert_clean(client.get("/api/llm/models?provider=claude_code"), 200)
     ids = [m["id"] for m in r.json()["models"]]
-    assert ids and all(i.startswith("claude-") for i in ids)
+    assert r.json()["builtin"] is True
+    assert "claude-sonnet-5-5" in ids and set(rl.CLAUDE_CODE_ALIASES) <= set(ids)
+    assert len(ids) == len(set(ids))
+
+    async def _catalog():
+        return [{"id": i} for i in (
+            "anthropic/claude-opus-6.1", "anthropic/claude-haiku-4.5", "anthropic/claude-opus-5:free",
+            "anthropic/claude-opus-6.1-fast", "anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4",
+            "anthropic/claude-sonnet-7", "anthropic/claude-3.7-sonnet", "openai/gpt-6-sol")]
+    monkeypatch.setattr(rl, "_fetch_openrouter", _catalog)
+    ids2 = {m["id"] for m in client.get("/api/llm/models?provider=claude_code").json()["models"]}
+    assert ids2 - set(ids) == {"claude-opus-6-1", "claude-sonnet-7"}
+    rl._cache.clear()
 
 
 def test_llm_models_provider_rejection_is_502_not_500(client, test_db, monkeypatch):

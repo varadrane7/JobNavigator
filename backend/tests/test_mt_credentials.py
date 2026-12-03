@@ -535,3 +535,34 @@ def test_model_catalog_cache_is_keyed_by_the_api_key(client, test_db, accounts, 
     assert client.get("/api/llm/models?provider=openai").json()["cached"] is True
     assert fetched == ["sk-owner", "sk-member"]
     rl._cache.clear()
+
+
+def test_antigravity_catalog_is_cached_per_login(client, test_db, accounts, monkeypatch):
+    import backend.api.routes_llm as rl
+    from backend.analyzer import runner_client
+    from backend.cli_runner.protocol import NonRetryableLLMError
+    a, b = accounts
+    rl._cache.clear()
+    _models_own(test_db, b)
+    asked = []
+
+    async def fake(provider, account_id=None):
+        asked.append(account_id)
+        return [{"id": f"m-{account_id}", "name": "x"}]
+
+    monkeypatch.setattr(runner_client, "list_models", fake)
+    url = "/api/llm/models?provider=antigravity_cli"
+    assert client.get(url).json()["models"][0]["id"] == "m-None"
+    client.headers["X-Test-Act-As"] = str(b)
+    assert client.get(url).json()["models"][0]["id"] == f"m-{b}"
+    assert client.get(url).json()["cached"] is True
+    assert asked == [None, b]
+    rl._cache.clear()
+
+    async def not_logged_in(provider, account_id=None):
+        raise NonRetryableLLMError("Antigravity CLI is not logged in")
+
+    monkeypatch.setattr(runner_client, "list_models", not_logged_in)
+    r = client.get(url)
+    assert (r.status_code, r.json()["detail"]) == (502, "Antigravity CLI is not logged in")
+    rl._cache.clear()

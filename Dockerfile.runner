@@ -22,7 +22,7 @@ COPY backend/__init__.py /app/backend/__init__.py
 COPY backend/cli_runner/ /app/backend/cli_runner/
 
 FROM node-base AS claude-runner
-RUN npm install -g @anthropic-ai/claude-code@2.1.281 && npm cache clean --force
+RUN npm install -g @anthropic-ai/claude-code@2.1.334 && npm cache clean --force
 ENV JN_RUNNER_PROVIDER=claude_code
 COPY backend/__init__.py /app/backend/__init__.py
 COPY backend/cli_runner/ /app/backend/cli_runner/
@@ -30,7 +30,7 @@ COPY backend/cli_runner/ /app/backend/cli_runner/
 FROM runner-base AS antigravity-runner
 # The upstream installer cannot pin releases. This argument invalidates the cache;
 # the installed version is printed in the build log. Auto-updates stay disabled.
-ARG AGY_VERSION=1.4.3
+ARG AGY_VERSION=1.5.7
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
     && echo "agy $("$HOME/.local/bin/agy" --version) installed, AGY_VERSION=${AGY_VERSION}"
 ENV PATH="/root/.local/bin:${PATH}" AGY_CLI_DISABLE_AUTO_UPDATE=true JN_RUNNER_PROVIDER=antigravity_cli

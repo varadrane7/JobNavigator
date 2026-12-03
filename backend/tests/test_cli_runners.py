@@ -306,3 +306,84 @@ async def test_backend_queues_calls_above_the_runner_slots(wire, monkeypatch):
     results = await asyncio.gather(*calls)
     assert [r["text"] for r in results] == ["ok"] * 5
     assert max(peak) == 2
+
+
+# ── Claude Code errors that exit non-zero, and the model listing ─────────────
+
+@pytest.mark.parametrize("out, err, error, text", [
+    (b"", b"boom on stderr", RuntimeError, "boom on stderr"),
+    (b'{"is_error": true, "result": "overloaded"}', b"", RuntimeError, r"rc=1\): overloaded"),
+    (b"plain tail", b"", RuntimeError, "plain tail"),
+    (b'{"is_error": true, "result": "You have hit your usage limit"}', b"", NonRetryableLLMError, "usage limit reached"),
+    (b'{"is_error": true, "result": "You have hit your usage limit"}', b"warning: x", NonRetryableLLMError, "usage limit reached"),
+    (b'{"is_error": true, "result": "Not logged in"}', b"", NonRetryableLLMError, "not logged in"),
+    (b"", b'[claude-code:unrecognized_model] {"model":"gemini-3"}', NonRetryableLLMError,
+     "gemini-3.*pick another in Settings › Models"),
+])
+@pytest.mark.asyncio
+async def test_claude_code_exit_reports_its_reason(monkeypatch, out, err, error, text):
+    async def fake(cmd, stdin, env=None, **kw):
+        return 1, out, err
+
+    monkeypatch.setattr(runtime, "_run_cli", fake)
+    with pytest.raises(error, match=text) as caught:
+        await runtime.execute("claude_code", "p", "s", "gemini-3", 10, claude_token="sk-tok")
+    assert type(caught.value) is error
+
+
+@pytest.mark.asyncio
+async def test_claude_code_error_never_holds_the_token_even_cut(monkeypatch):
+    secret = "sk-ant-oat01-SECRETSECRET"
+
+    async def fake(cmd, stdin, env=None, **kw):
+        return 1, b"", ("x" * 290 + secret).encode()
+
+    monkeypatch.setattr(runtime, "_run_cli", fake)
+    with pytest.raises(RuntimeError) as caught:
+        await runtime.execute("claude_code", "p", "s", "m", 10, claude_token=secret)
+    assert "sk-ant" not in str(caught.value)
+
+
+def test_runner_models_endpoint_is_authenticated_and_validated(token, monkeypatch):
+    seen = []
+
+    async def listing(provider, *, account_id=None):
+        seen.append((provider, account_id))
+        return [{"id": "m", "name": "M"}]
+
+    monkeypatch.setattr(runtime, "list_models", listing)
+    account = uuid.uuid4()
+    with TestClient(create_app("antigravity_cli")) as client:
+        assert client.get("/v1/models").status_code == 401
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.get("/v1/models?account_id=../owner", headers=headers).status_code == 422
+        assert seen == []
+        assert client.get("/v1/models", headers=headers).json()["models"] == [{"id": "m", "name": "M"}]
+        client.get(f"/v1/models?account_id={account}", headers=headers)
+        assert seen == [("antigravity_cli", None), ("antigravity_cli", account)]
+        assert client.get("/v1/status", headers=headers).json()["active_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_backend_lists_models_through_the_runner(token, monkeypatch):
+    original = httpx.AsyncClient
+    app = create_app("antigravity_cli")
+    monkeypatch.setattr(runner_client.httpx, "AsyncClient",
+                        lambda **kw: original(transport=httpx.ASGITransport(app=app), **kw))
+    answer = [{"id": "m", "name": "M"}]
+
+    async def listing(provider, *, account_id=None):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(runtime, "list_models", listing)
+    assert await runner_client.list_models("antigravity_cli", uuid.uuid4()) == [{"id": "m", "name": "M"}]
+    answer = []
+    with pytest.raises(NonRetryableLLMError, match="incompatible"):
+        await runner_client.list_models("antigravity_cli")
+    answer = NonRetryableLLMError("not logged in")
+    with pytest.raises(NonRetryableLLMError, match="not logged in"):
+        await runner_client.list_models("antigravity_cli")
+    with pytest.raises(NonRetryableLLMError, match="cannot list"):
+        await runner_client.list_models("claude_code")

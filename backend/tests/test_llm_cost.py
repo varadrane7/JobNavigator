@@ -129,3 +129,13 @@ def test_free_providers_set():
     assert "opencode_go" in FREE_PROVIDERS
     assert "ollama" in FREE_PROVIDERS
     assert "lmstudio" in FREE_PROVIDERS
+
+
+def test_claude_55_generation_prices():
+    from backend.analyzer.llm_cost import PRICING
+    p = PRICING["claude_api"]
+    card = lambda m: tuple(p[m][f"{k}_per_mtok"] for k in ("input", "output", "cache_read", "cache_write"))   # noqa: E731
+    assert card("claude-fable-5-2") == (8.0, 40.0, 0.20, 10.0)
+    assert card("claude-sonnet-5-5") == (2.0, 10.0, 0.10, 2.50)
+    assert card("claude-haiku-5-5") == (0.10, 0.50, 0.01, 0.125)
+    assert card("claude-fable-5-1") == (10.0, 50.0, 0.25, 12.50)

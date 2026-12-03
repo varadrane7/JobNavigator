@@ -11,7 +11,7 @@ vi.mock('../api', () => ({
 }))
 globalThis.__APP_VERSION__ = 'test'
 const api = (await import('../api')).default
-const { default: Settings } = await import('../screens/Settings')
+const { default: Settings, ModelsModal } = await import('../screens/Settings')
 
 const OWNER = { id: 'o1', name: 'Jordan', color: '#2f6fed', role: 'owner', has_pin: false }
 const BASE = {
@@ -90,5 +90,20 @@ describe('Settings › Models', () => {
     expect(screen.getByLabelText('LM Studio address').getAttribute('placeholder')).toBe('http://host.docker.internal:1234/v1')
     expect(screen.getByLabelText('Ollama address').getAttribute('placeholder')).toBe('http://localhost:11434')
     expect(screen.getByLabelText('LM Studio address').value).toBe('')
+  })
+
+  it('Refresh models syncs the catalog and names a selected model that is no longer served', async () => {
+    api.post.mockResolvedValue({ data: {
+      providers: ['antigravity_cli'], added: [{ model: 'g-new' }], removed: [], errors: {},
+      unserved: [{ setting: 'llm_model', provider: 'antigravity_cli', model: 'g-old' }],
+    } })
+    api.get.mockResolvedValue({ data: { models: [] } })
+    const reload = vi.fn()
+    render(<ModelsModal S={{ llm_models_list: [] }} save={vi.fn()} reload={reload} onClose={vi.fn()} />)
+    fireEvent.click(screen.getByText('Refresh models'))
+    await waitFor(() => expect(screen.getByText(/g-old \(llm_model\): selected but no longer served/)).toBeTruthy())
+    expect(api.post).toHaveBeenCalledWith('/llm/models/refresh')
+    expect(screen.getByText('1 added · 0 removed')).toBeTruthy()
+    expect(reload).toHaveBeenCalled()
   })
 })

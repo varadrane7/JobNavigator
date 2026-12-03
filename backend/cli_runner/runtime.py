@@ -4,9 +4,12 @@ import logging
 import os
 import re
 import uuid
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Optional
-from .protocol import AGY_TIMEOUT, CLI_TIMEOUT, CLITimeoutError, NonRetryableLLMError
+from .protocol import (
+    AGY_TIMEOUT, CLI_TIMEOUT, MODELS_GATE_WAIT, MODELS_TIMEOUT, CLITimeoutError, NonRetryableLLMError,
+)
 
 logger = logging.getLogger("jobnavigator.runner")
 _execution_account = ContextVar("runner_account", default=None)
@@ -26,6 +29,40 @@ def _own_login_account():
 
 def _claude_code_token():
     return _execution_token.get()
+
+
+def _claude_envelope(raw: str):
+    """(envelope dict or None, its text): `claude -p --output-format json` prints one JSON object,
+    also when it exits with an error."""
+    import json as _json
+    try:
+        data = _json.loads(raw)
+    except ValueError:
+        return None, raw
+    if not isinstance(data, dict):
+        return None, raw
+    reason = (str(data.get("result") or "").strip() or str(data.get("error") or "").strip()
+              or str(data.get("subtype") or "").strip())
+    return data, reason
+
+
+def _claude_error(reason: str, model: str, fallback: str, context: str = "") -> Exception:
+    """The error for a failed Claude Code call. `fallback` labels one worth retrying; `context`
+    is further output that only helps to classify it."""
+    token = _claude_code_token()
+    if token:   # before the text is cut: a cut token would escape the server's redaction
+        reason, context = reason.replace(token, "[redacted]"), context.replace(token, "[redacted]")
+    text = f"{reason}\n{context}"
+    short = reason[:300]
+    if _CLAUDE_MODEL_RE.search(text):
+        return NonRetryableLLMError(
+            f"Unknown model '{model or 'default'}' for Claude Code: pick another in Settings › Models ({short})")
+    if _QUOTA_RE.search(text):
+        return NonRetryableLLMError(f"Claude Code usage limit reached: {short}")
+    if _CLAUDE_AUTH_RE.search(text):
+        return NonRetryableLLMError(
+            f"Claude Code is not logged in: set its token in Settings › Models ({short})")
+    return RuntimeError(f"{fallback}: {short}")
 
 
 async def _call_claude_code(prompt: str, system: str, model: str, max_tokens: int, effort: str = "") -> dict:
@@ -60,8 +97,13 @@ async def _call_claude_code(prompt: str, system: str, model: str, max_tokens: in
     rc, stdout, stderr = await _run_cli(cmd, full_prompt.encode(), env=env)
 
     if rc != 0:
+        # The JSON error envelope goes to stdout; stderr is often empty.
         error = stderr.decode(errors="replace").strip()
-        raise RuntimeError(f"claude-code subprocess failed (rc={rc}): {error}")
+        out = stdout.decode(errors="replace").strip()
+        envelope, reported = _claude_envelope(out)
+        reason = error or (reported if envelope is not None else out[-300:]) or "no output"
+        raise _claude_error(reason, model, f"claude-code subprocess failed (rc={rc})",
+                            context=reported if envelope is not None else "")
 
     raw = stdout.decode().strip()
     try:
@@ -76,9 +118,7 @@ async def _call_claude_code(prompt: str, system: str, model: str, max_tokens: in
     if isinstance(data, dict) and (data.get("is_error") or data.get("subtype") not in (None, "success")):
         reason = (str(text or "").strip() or str(data.get("error") or "").strip()
                   or str(data.get("subtype") or "").strip() or "no reason given")
-        if _QUOTA_RE.search(reason):
-            raise NonRetryableLLMError(f"Claude Code usage limit reached: {reason[:300]}")
-        raise RuntimeError(f"Claude Code reported an error: {reason[:300]}")
+        raise _claude_error(reason, model, "Claude Code reported an error")
     if not str(text or "").strip():
         # Retryable on purpose: an empty completion is a bad minute, not a bad setup.
         raise RuntimeError("Claude Code returned an empty reply")
@@ -98,6 +138,14 @@ async def _call_claude_code(prompt: str, system: str, model: str, max_tokens: in
 _codex_gate = asyncio.Semaphore(2)
 _CODEX_LOGIN_HINT = "run `docker compose run --rm codex-runner codex login --device-auth`"
 _QUOTA_RE = re.compile(r"usage limit|rate limit|quota|too many requests|\b429\b", re.I)
+# What each CLI says about a model id it does not know: no retry fixes that.
+_CLAUDE_MODEL_RE = re.compile(r"unrecognized_model|issue with the selected model", re.I)
+_AGY_MODEL_RE = re.compile(r"invalid model selection|\bmodel\b.{0,120}not recognized", re.I | re.S)
+_CLAUDE_AUTH_RE = re.compile(
+    r"not logged in|please run /login|invalid (api key|bearer token)|authentication_error|"
+    r"oauth token (has )?(expired|been revoked)|failed to authenticate", re.I)
+# `agy models` prints `slug<TAB>Name` lines after a "Fetching available models..." line.
+_AGY_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}", re.I)
 # agy refreshes one shared OAuth token file (per account home), so hold the same limit codex
 # gets; process-wide on purpose, see R5-12 above.
 _agy_gate = asyncio.Semaphore(2)
@@ -336,6 +384,49 @@ def _agy_discard(conversation_id: str) -> None:
             pass   # a leftover file is untidy, never a reason to fail a scored job
 
 
+def _agy_env() -> tuple:
+    """(env, login hint) of an agy process for the account in context. MT-15: a member with its
+    own models section runs agy with its own HOME, so the login and the state dir (deny list,
+    transcripts) are its own; owner and 'inherit' keep HOME."""
+    env = _safe_env()
+    account = _own_login_account()
+    if account is None:
+        return env, _AGY_LOGIN_HINT
+    from .paths import agy_home
+    home = agy_home(account)
+    os.makedirs(home, exist_ok=True)
+    env["HOME"] = home
+    return env, f"run `docker compose run --rm -it -e HOME={home} antigravity-runner agy` and sign in"
+
+
+async def _agy_models() -> list:
+    """What `agy models` serves this login, as [{id, name}]; never an empty list."""
+    import tempfile
+    env, login_hint = _agy_env()
+    try:
+        await asyncio.wait_for(_agy_gate.acquire(), MODELS_GATE_WAIT)
+    except asyncio.TimeoutError:
+        raise RuntimeError("Antigravity CLI is busy; list its models again when a call finishes") from None
+    try:
+        with tempfile.TemporaryDirectory(prefix="jobnavigator-agy-") as workdir:
+            rc, stdout, stderr = await _run_cli(["agy", "models"], b"", env=env,
+                                                timeout=MODELS_TIMEOUT, cwd=workdir)
+    finally:
+        _agy_gate.release()
+    out, err = stdout.decode(errors="replace"), stderr.decode(errors="replace").strip()
+    models = {}
+    for line in out.splitlines():
+        slug, tab, name = line.strip().partition("\t")
+        if tab and _AGY_SLUG_RE.fullmatch(slug):
+            models.setdefault(slug, name.strip()[:120] or slug)
+    if rc != 0 or not models:
+        reason = ((err or out.strip()).splitlines() or ["no output"])[-1][:300]
+        if _AGY_AUTH_RE.search(f"{out}\n{err}"):
+            raise NonRetryableLLMError(f"Antigravity CLI is not logged in — {login_hint} ({reason})")
+        raise RuntimeError(f"agy models failed (rc={rc}): {reason}")
+    return [{"id": slug, "name": name} for slug, name in models.items()]
+
+
 async def _call_antigravity_cli(prompt: str, system: str, model: str, max_tokens: int) -> dict:
     """Call Antigravity CLI on its Google subscription. The prompt rides on stdin as one NDJSON
     line because `-p` reads argv and argv caps near 128 KB. `max_tokens` is ignored: the CLI
@@ -343,19 +434,12 @@ async def _call_antigravity_cli(prompt: str, system: str, model: str, max_tokens
     confirmed from agy's own log afterwards — `--sandbox` restricts the terminal only, never
     the file tools."""
     # like ANTHROPIC_API_KEY for claude_code: the plan pays, never a key that happens to be set
-    env = _safe_env()
-    login_hint = _AGY_LOGIN_HINT
-    # MT-15: a member with its own models section runs agy with its own HOME, so the login and
-    # the state dir (deny list, transcripts) are its own; owner and 'inherit' keep HOME.
+    env, login_hint = _agy_env()
     account = _own_login_account()
     state_token = None
     if account is not None:
-        from .paths import agy_home, agy_state_dir
-        home = agy_home(account)
-        os.makedirs(home, exist_ok=True)
-        env["HOME"] = home
+        from .paths import agy_state_dir
         state_token = _agy_state_override.set(agy_state_dir(account))
-        login_hint = f"run `docker compose run --rm -it -e HOME={home} antigravity-runner agy` and sign in"
     try:
         return await _agy_run(prompt, system, model, env, login_hint)
     finally:
@@ -407,6 +491,10 @@ async def _agy_run(prompt: str, system: str, model: str, env: dict, login_hint: 
     if result.get("status") != "SUCCESS" or rc != 0:
         err_lines = stderr.decode(errors="replace").strip().splitlines()
         reason = str(result.get("error") or "") or (err_lines[-1] if err_lines else "no output")
+        if _AGY_MODEL_RE.search(reason + "\n" + "\n".join(err_lines)):
+            raise NonRetryableLLMError(
+                f"Unknown model '{model or 'default'}' for Antigravity CLI: pick another in "
+                f"Settings › Models ({reason[:300]})")
         if _AGY_AUTH_RE.search(reason):
             raise NonRetryableLLMError(f"Antigravity CLI is not logged in — {login_hint} ({reason})")
         if _QUOTA_RE.search(reason):
@@ -428,9 +516,9 @@ async def _agy_run(prompt: str, system: str, model: str, env: dict, login_hint: 
     }
 
 
-async def execute(provider, prompt, system, model, max_tokens, *, account_id=None,
-                  claude_token="", effort=""):
-    """Execute a resolved login context; inputs can never choose commands or paths."""
+@contextmanager
+def _login_context(provider, account_id, claude_token=""):
+    """Run the block as a resolved login; inputs can never choose commands or paths."""
     import shutil
     from .paths import account_home, deletion_marker
 
@@ -441,6 +529,19 @@ async def execute(provider, prompt, system, model, max_tokens, *, account_id=Non
     account_token = _execution_account.set(account)
     secret_token = _execution_token.set(claude_token)
     try:
+        yield
+    finally:
+        _execution_account.reset(account_token)
+        _execution_token.reset(secret_token)
+        # Deletion may occur while the CLI is completing. Never leave recreated state.
+        if home is not None and deletion_marker(home).exists():
+            shutil.rmtree(home, ignore_errors=True)
+
+
+async def execute(provider, prompt, system, model, max_tokens, *, account_id=None,
+                  claude_token="", effort=""):
+    """Execute one completion in a resolved login context."""
+    with _login_context(provider, account_id, claude_token):
         if provider == "claude_code":
             if not claude_token.strip():
                 raise NonRetryableLLMError("Claude Code is not logged in: set its token in Settings > Models")
@@ -450,9 +551,11 @@ async def execute(provider, prompt, system, model, max_tokens, *, account_id=Non
         if provider == "antigravity_cli":
             return await _call_antigravity_cli(prompt, system, model, max_tokens)
         raise NonRetryableLLMError("Unknown runner provider")
-    finally:
-        _execution_account.reset(account_token)
-        _execution_token.reset(secret_token)
-        # Deletion may occur while the CLI is completing. Never leave recreated state.
-        if home is not None and deletion_marker(home).exists():
-            shutil.rmtree(home, ignore_errors=True)
+
+
+async def list_models(provider, *, account_id=None) -> list:
+    """The models `provider`'s CLI serves the given login."""
+    if provider != "antigravity_cli":
+        raise NonRetryableLLMError("This runner cannot list models")
+    with _login_context(provider, account_id):
+        return await _agy_models()

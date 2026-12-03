@@ -1,5 +1,6 @@
 """One serialized lifecycle per allowed provider; never remove images or volumes."""
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -11,7 +12,9 @@ import time
 import httpx
 
 from backend.cli_runner.auth import read_token
-from backend.cli_runner.protocol import AGY_TIMEOUT, CLI_TIMEOUT, PROTOCOL_VERSION, SERVICES
+from backend.cli_runner.protocol import (
+    AGY_TIMEOUT, CLI_TIMEOUT, MODELS_GATE_WAIT, MODELS_TIMEOUT, PROTOCOL_VERSION, SERVICES,
+)
 from .docker import DockerError
 
 logger = logging.getLogger("jobnavigator.runner_manager")
@@ -274,8 +277,9 @@ class Controller:
                 state.failures += 1
                 state.retry_after = time.monotonic() + min(30 * 2 ** min(state.failures - 1, 3), 240)
 
-    async def complete(self, body):
-        provider = body.provider
+    @asynccontextmanager
+    async def _call(self, provider):
+        """Hold `provider`'s runner awake for one call; the connection failing is a DockerError."""
         state = self.states[provider]
         if state.desired and state.phase != "ready":
             # Asleep, or still starting (another call is waking it): wait up to 90 s.
@@ -288,18 +292,31 @@ class Controller:
                 raise DockerError("Runner selection changed; try again with the current settings")
             state.active += 1
             state.last_used = time.monotonic()
-        payload = body.model_dump(mode="json")
-        payload["claude_token"] = body.claude_token.get_secret_value()
-        limit = AGY_TIMEOUT if provider == "antigravity_cli" else CLI_TIMEOUT + 30
         try:
-            return await self.client.post(f"http://{SERVICES[provider]}:8000/v1/complete", json=payload,
-                                          headers={"Authorization": f"Bearer {read_token()}"},
-                                          timeout=httpx.Timeout(limit + 10, connect=5))
+            yield
         except httpx.HTTPError:
             raise DockerError("Connection to runner lost; execution outcome is unknown and was not replayed") from None
         finally:
             state.active -= 1
             state.last_used = time.monotonic()
+
+    async def complete(self, body):
+        provider = body.provider
+        payload = body.model_dump(mode="json")
+        payload["claude_token"] = body.claude_token.get_secret_value()
+        limit = AGY_TIMEOUT if provider == "antigravity_cli" else CLI_TIMEOUT + 30
+        async with self._call(provider):
+            return await self.client.post(f"http://{SERVICES[provider]}:8000/v1/complete", json=payload,
+                                          headers={"Authorization": f"Bearer {read_token()}"},
+                                          timeout=httpx.Timeout(limit + 10, connect=5))
+
+    async def models(self, provider, account_id=None):
+        """The runner's own model list; wakes a sleeping runner and counts as a running call."""
+        async with self._call(provider):
+            return await self.client.get(f"http://{SERVICES[provider]}:8000/v1/models",
+                                         params={"account_id": str(account_id)} if account_id else {},
+                                         headers={"Authorization": f"Bearer {read_token()}"},
+                                         timeout=httpx.Timeout(MODELS_GATE_WAIT + MODELS_TIMEOUT + 15, connect=5))
 
     def _sleep_message(self):
         return (f"Stopped after {self.catalog.idle_minutes} idle minutes to free memory; "
