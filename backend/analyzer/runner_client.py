@@ -17,7 +17,7 @@ import httpx
 
 from backend.cli_runner.auth import ensure_token
 from backend.cli_runner.protocol import (
-    AGY_TIMEOUT, CLI_TIMEOUT, PROTOCOL_VERSION, SERVICES, CLITimeoutError,
+    AGY_TIMEOUT, CLI_TIMEOUT, MODEL_LISTING, MODELS_GATE_WAIT, MODELS_TIMEOUT, PROTOCOL_VERSION, SERVICES, CLITimeoutError,
     RUNNER_SLOTS, NonRetryableLLMError,
 )
 
@@ -60,27 +60,59 @@ async def complete(provider, prompt, system, model, max_tokens, *, account_id=No
 
 async def _complete_once(provider, prompt, system, model, max_tokens, *, account_id=None,
                          claude_token="", effort=""):
-    from backend.runner_management import enabled, manager_url
     service = SERVICES[provider]
-    env_name = "JN_" + service.upper().replace("-", "_") + "_URL"
-    base = os.getenv(env_name, f"http://{service}:8000").rstrip("/")
-    if enabled():
-        base = manager_url()
     payload = {"protocol": PROTOCOL_VERSION, "provider": provider, "prompt": prompt, "system": system,
                "model": model, "max_tokens": max_tokens, "effort": effort,
                "account_id": str(account_id) if account_id is not None else None,
                "claude_token": claude_token}
     # Codex performs a login-status check (up to 30s) before the completion.
     limit = AGY_TIMEOUT if provider == "antigravity_cli" else CLI_TIMEOUT + 30
+    result = (await _request(provider, "POST", "/v1/complete", limit + 10, json=payload)).get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("text"), str) or not isinstance(result.get("usage"), dict):
+        raise _incompatible(service)
+    return result
+
+
+async def list_models(provider, account_id=None) -> list:
+    """[{id, name}] the provider's CLI serves the login of `account_id` (None = the install's).
+    Never empty: a listing that failed or named nothing raises."""
+    if provider not in MODEL_LISTING:
+        raise NonRetryableLLMError(f"{provider} cannot list its models")
+    params = {"provider": provider}
+    if account_id is not None:
+        params["account_id"] = str(account_id)
+    # The manager may first wake a sleeping runner (up to 90 s).
+    data = await _request(provider, "GET", "/v1/models", 90 + MODELS_GATE_WAIT + MODELS_TIMEOUT + 20, params=params)
+    models = data.get("models")
+    if (not isinstance(models, list) or not models
+            or not all(isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"] for m in models)):
+        raise _incompatible(SERVICES[provider])
+    return [{"id": m["id"], "name": str(m.get("name") or m["id"])} for m in models]
+
+
+def _incompatible(service):
+    return NonRetryableLLMError(
+        f"{service} returned an incompatible response; rebuild/pull the backend and runner together")
+
+
+async def _request(provider, method, path, limit, **kwargs) -> dict:
+    """One authenticated call to the provider's runner (through the manager when it is on);
+    the checked response body, or the runner's own error raised as its class."""
+    from backend.runner_management import enabled, manager_url
+    service = SERVICES[provider]
+    env_name = "JN_" + service.upper().replace("-", "_") + "_URL"
+    base = os.getenv(env_name, f"http://{service}:8000").rstrip("/")
+    if enabled():
+        base = manager_url()
     try:
         token = ensure_token()
     except (OSError, RuntimeError):
         raise NonRetryableLLMError("Cannot read or create the shared runner credential") from None
     try:
         # Never inherit a host HTTP proxy for this private service connection.
-        async with httpx.AsyncClient(timeout=httpx.Timeout(limit + 10, connect=5), trust_env=False) as client:
-            response = await client.post(f"{base}/v1/complete", json=payload,
-                                         headers={"Authorization": f"Bearer {token}"})
+        async with httpx.AsyncClient(timeout=httpx.Timeout(limit, connect=5), trust_env=False) as client:
+            response = await getattr(client, method.lower())(
+                f"{base}{path}", headers={"Authorization": f"Bearer {token}"}, **kwargs)
     except httpx.ConnectError:
         if enabled():
             raise NonRetryableLLMError(
@@ -106,10 +138,6 @@ async def _complete_once(provider, prompt, system, model, max_tokens, *, account
             if kind == "retryable":
                 raise RuntimeError(message)
             raise ValueError("unknown error")
-        result = data["result"]
-        if not isinstance(result, dict) or not isinstance(result.get("text"), str) or not isinstance(result.get("usage"), dict):
-            raise ValueError("invalid result")
-        return result
+        return data
     except (ValueError, KeyError, TypeError, AttributeError):
-        raise NonRetryableLLMError(
-            f"{service} returned an incompatible response; rebuild/pull the backend and runner together") from None
+        raise _incompatible(service) from None

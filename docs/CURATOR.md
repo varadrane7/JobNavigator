@@ -80,7 +80,7 @@ day.
 |---|---|---|
 | Fit scoring of unscored shortlist jobs | the **Scoring** model (your local one) | per job, there are many |
 | Embedding pre-filter | `curate_embed_model` on the local server | seconds for hundreds of JDs |
-| Outreach drafts | `curator_llm` → `curator_fallback_llm` → local | defaults: Antigravity `gemini-3.8-flash-medium`, then Claude Code `claude-sonnet-5`, then the local model. A model that fails or hits its limit is skipped for the rest of the run. `curate_concurrency` (4) calls run in parallel |
+| Outreach drafts | `curator_llm` → `curator_fallback_llm` → local | defaults: Antigravity `gemini-4-hydrogen-medium`, then Claude Code `claude-sonnet-5`, then the local model. A model that fails or hits its limit is skipped for the rest of the run. `curate_concurrency` (4) calls run in parallel |
 
 ## People to contact
 

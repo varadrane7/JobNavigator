@@ -3,7 +3,8 @@ import asyncio
 from contextlib import asynccontextmanager
 import hmac
 import os
-from typing import Literal
+import uuid
+from typing import Literal, Optional
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -87,6 +88,16 @@ def create_app(controller=None):
     async def complete(body: Completion, request: Request):
         try:
             response = await request.app.state.controller.complete(body)
+            return Response(content=response.content, status_code=response.status_code,
+                            media_type="application/json")
+        except DockerError as exc:
+            return error(503, str(exc))
+
+    @app.get("/v1/models")
+    async def models(provider: Literal["antigravity_cli"], request: Request,
+                     account_id: Optional[uuid.UUID] = None):
+        try:
+            response = await request.app.state.controller.models(provider, account_id)
             return Response(content=response.content, status_code=response.status_code,
                             media_type="application/json")
         except DockerError as exc:

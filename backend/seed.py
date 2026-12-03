@@ -177,7 +177,7 @@ DEFAULT_SETTINGS = {
     # first, Claude Code if that fails, then the local OpenAI-compatible model. Fit
     # scoring is not here: it stays on the Scoring model (local), since it runs per job.
     "curator_llm_provider": ("antigravity_cli", "Daily curator model (company research, outreach drafts)"),
-    "curator_llm_model": ("gemini-3.8-flash-medium", "Daily curator model"),
+    "curator_llm_model": ("gemini-4-hydrogen-medium", "Daily curator model"),
     "curator_llm_api_key": ("", "API key for the curator provider"),
     "curator_llm_effort": ("", "Reasoning effort for the curator model"),
     "curator_fallback_llm_provider": ("claude_code", "Curator fallback when the first model fails or hits a limit; the local model is the last resort"),
@@ -189,6 +189,7 @@ DEFAULT_SETTINGS = {
     "scoring_llm_model": ("", "Resume scoring model override (empty = use Primary)"),
     "scoring_llm_effort": ("", "Reasoning effort for the scoring override (empty = the Primary's on the same provider, else the model's default)"),
     "llm_models_list": (json.dumps([
+        {"provider": "claude_api", "model": "claude-sonnet-5-5"},
         {"provider": "claude_api", "model": "claude-sonnet-5"},
         {"provider": "claude_api", "model": "claude-sonnet-4-6"},
         {"provider": "claude_api", "model": "claude-opus-5-5"},
@@ -196,9 +197,12 @@ DEFAULT_SETTINGS = {
         {"provider": "claude_api", "model": "claude-opus-4-8"},
         {"provider": "claude_api", "model": "claude-opus-4-7"},
         {"provider": "claude_api", "model": "claude-opus-4-6"},
+        {"provider": "claude_api", "model": "claude-haiku-5-5"},
         {"provider": "claude_api", "model": "claude-haiku-4-5"},
+        {"provider": "claude_api", "model": "claude-fable-5-2"},
         {"provider": "claude_api", "model": "claude-fable-5-1"},
         {"provider": "claude_api", "model": "claude-fable-5"},
+        {"provider": "claude_code", "model": "claude-sonnet-5-5"},
         {"provider": "claude_code", "model": "claude-sonnet-5"},
         {"provider": "claude_code", "model": "claude-sonnet-4-6"},
         {"provider": "claude_code", "model": "claude-opus-5-5"},
@@ -206,9 +210,16 @@ DEFAULT_SETTINGS = {
         {"provider": "claude_code", "model": "claude-opus-4-8"},
         {"provider": "claude_code", "model": "claude-opus-4-7"},
         {"provider": "claude_code", "model": "claude-opus-4-6"},
+        {"provider": "claude_code", "model": "claude-haiku-5-5"},
         {"provider": "claude_code", "model": "claude-haiku-4-5"},
+        {"provider": "claude_code", "model": "claude-fable-5-2"},
         {"provider": "claude_code", "model": "claude-fable-5-1"},
         {"provider": "claude_code", "model": "claude-fable-5"},
+        # Aliases the CLI resolves to the latest model of the family.
+        {"provider": "claude_code", "model": "opus"},
+        {"provider": "claude_code", "model": "sonnet"},
+        {"provider": "claude_code", "model": "haiku"},
+        {"provider": "claude_code", "model": "fable"},
         {"provider": "codex_cli", "model": "gpt-6-astra"},
         {"provider": "codex_cli", "model": "gpt-6-sol"},
         {"provider": "codex_cli", "model": "gpt-6-luna"},
@@ -216,18 +227,12 @@ DEFAULT_SETTINGS = {
         {"provider": "codex_cli", "model": "gpt-5.6-terra"},
         {"provider": "codex_cli", "model": "gpt-5.6-luna"},
         {"provider": "codex_cli", "model": "gpt-5.5"},
-        # Antigravity CLI — Google subscription. Slugs carry the reasoning effort;
-        # `agy models` is the live catalog and it also serves non-Google models.
-        {"provider": "antigravity_cli", "model": "gemini-3.8-flash-high"},
-        {"provider": "antigravity_cli", "model": "gemini-3.8-flash-medium"},
-        {"provider": "antigravity_cli", "model": "gemini-3.8-flash-low"},
-        {"provider": "antigravity_cli", "model": "gemini-3.7-flash-medium"},
-        {"provider": "antigravity_cli", "model": "gemini-3.6-flash-medium"},
-        {"provider": "antigravity_cli", "model": "gemini-3.1-pro-high"},
-        {"provider": "antigravity_cli", "model": "gemini-3.1-pro-low"},
-        {"provider": "antigravity_cli", "model": "claude-sonnet-4-6"},
-        {"provider": "antigravity_cli", "model": "claude-opus-4-6-thinking"},
-        {"provider": "antigravity_cli", "model": "gpt-oss-120b-medium"},
+        # Antigravity CLI — Google subscription. Slugs carry the reasoning effort; `agy models`
+        # is the live catalog, and the daily model sync keeps the saved list to it.
+        {"provider": "antigravity_cli", "model": "gemini-4-hydrogen-low"},
+        {"provider": "antigravity_cli", "model": "gemini-4-hydrogen-medium"},
+        {"provider": "antigravity_cli", "model": "gemini-4-hydrogen-high"},
+        {"provider": "antigravity_cli", "model": "gemini-4-hydrogen-xhigh"},
         {"provider": "openai", "model": "gpt-6-astra"},
         {"provider": "openai", "model": "gpt-6-sol"},
         {"provider": "openai", "model": "gpt-6-luna"},
@@ -273,10 +278,13 @@ DEFAULT_SETTINGS = {
         {"provider": "opencode_go", "model": "qwen3.8-flash"},
         # OpenRouter — one key reaches every vendor; slugs are vendor-prefixed.
         # A popular starter set; the full ~420 are fetchable in Settings via the API.
+        {"provider": "openrouter", "model": "anthropic/claude-fable-5.2"},
         {"provider": "openrouter", "model": "anthropic/claude-fable-5.1"},
         {"provider": "openrouter", "model": "anthropic/claude-opus-5.5"},
         {"provider": "openrouter", "model": "anthropic/claude-opus-5"},
+        {"provider": "openrouter", "model": "anthropic/claude-sonnet-5.5"},
         {"provider": "openrouter", "model": "anthropic/claude-sonnet-5"},
+        {"provider": "openrouter", "model": "anthropic/claude-haiku-5.5"},
         {"provider": "openrouter", "model": "openai/gpt-6-sol"},
         {"provider": "openrouter", "model": "openai/gpt-6-luna"},
         {"provider": "openrouter", "model": "openai/gpt-5.6-luna"},
@@ -1408,7 +1416,7 @@ def migrate_llm_settings(db):
     # Defaults this release offers for the first time; they reach every list below.
     new_defaults = [d for d in default_list if mkey(d) not in seen_before]
 
-    def _merge(list_row):
+    def _merge(list_row, offered=frozenset()):
         try:
             current = json.loads(list_row.value)
         except (ValueError, TypeError):
@@ -1418,7 +1426,7 @@ def migrate_llm_settings(db):
         current = [m for m in current if isinstance(m, dict) and m.get("provider") != "openai_compat"]
         have = {mkey(m) for m in current}
         for d in new_defaults:
-            if mkey(d) not in have:   # new default the user never removed
+            if mkey(d) not in have and mkey(d) not in offered:   # new default the user never removed
                 current.append(d)
                 have.add(mkey(d))
         list_row.value = json.dumps(current)
@@ -1431,7 +1439,14 @@ def migrate_llm_settings(db):
     for member_row in db.query(Setting).filter(Setting.key == "llm_models_list",
                                                Setting.account_id.isnot(None)).all():
         if member_row.value:
-            _merge(member_row)
+            # what the model sync already offered this member, or removed from its list
+            own_seen = db.query(Setting).filter(Setting.key == "llm_seeded_models",
+                                                Setting.account_id == member_row.account_id).first()
+            try:
+                offered = set(json.loads(own_seen.value or "[]")) if own_seen else set()
+            except (ValueError, TypeError):
+                offered = set()
+            _merge(member_row, offered)
 
     provider_keys = ["llm_provider", "llm_fallback_provider", "email_llm_provider",
                      "cover_letter_llm_provider", "autofill_llm_provider",

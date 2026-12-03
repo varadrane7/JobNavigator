@@ -2,6 +2,8 @@
 import asyncio
 import hmac
 import os
+import uuid
+from typing import Optional
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -83,6 +85,23 @@ def create_app(provider=None):
                 return failure(500, "non_retryable", "Runner execution failed; check its installation")
             finally:
                 app.state.active_requests -= 1
+
+    @app.get("/v1/models")
+    async def models(account_id: Optional[uuid.UUID] = None):
+        app.state.active_requests += 1
+        try:
+            return {"protocol": PROTOCOL_VERSION,
+                    "models": await runtime.list_models(provider, account_id=account_id)}
+        except CLITimeoutError as exc:
+            return failure(504, "timeout", str(exc))
+        except NonRetryableLLMError as exc:
+            return failure(422, "non_retryable", str(exc))
+        except RuntimeError as exc:
+            return failure(502, "retryable", str(exc))
+        except Exception:
+            return failure(500, "non_retryable", "Runner execution failed; check its installation")
+        finally:
+            app.state.active_requests -= 1
 
     return app
 

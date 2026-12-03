@@ -91,8 +91,8 @@ def configure_scheduler():
 OVERDUE_DELAY = timedelta(minutes=2)
 
 
-def _last_scheduled_scrape():
-    """Start of the last scheduled scrape that ran or is running (a failed one, e.g. cut off
+def _last_scheduled_run(job_type):
+    """Start of the last scheduled `job_type` run that ran or is running (a failed one, e.g. cut off
     by a shutdown, does not count), or None."""
     from backend.accounts.context import unscoped
     from backend.models.db import JobRun
@@ -100,7 +100,7 @@ def _last_scheduled_scrape():
     try:
         with unscoped():   # the scheduled scrape's JobRun is the owner's; this is install-level
             row = (db.query(JobRun.started_at)
-                   .filter(JobRun.job_type == "scrape_all", JobRun.trigger == "scheduler",
+                   .filter(JobRun.job_type == job_type, JobRun.trigger == "scheduler",
                            JobRun.status.in_(("completed", "running")))
                    .order_by(JobRun.started_at.desc()).first())
     finally:
@@ -109,6 +109,25 @@ def _last_scheduled_scrape():
         return None
     ts = row[0]
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def _last_scheduled_scrape():
+    return _last_scheduled_run("scrape_all")
+
+
+MODEL_SYNC_DELAY = timedelta(minutes=5)
+
+
+def next_model_sync_time(now=None):
+    """A day after the last scheduled model sync, or five minutes from now when that is past."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        last = _last_scheduled_run("model_sync")
+    except Exception as e:
+        logger.error(f"Could not read the last model sync: {e}")
+        last = None
+    due = last + timedelta(days=1) if last else now
+    return max(due, now + MODEL_SYNC_DELAY)
 
 
 def next_scrape_time(interval_minutes: int, now=None):
@@ -208,6 +227,15 @@ def _register_jobs(scrape_interval, email_interval, backup_cron, digest_cron, h1
         id="telemetry_daily",
         replace_existing=True,
         next_run_time=next_telemetry_time(),
+    )
+
+    # Model catalog of the subscription CLIs (model_sync.py), per account that uses one.
+    scheduler.add_job(
+        run_model_sync,
+        IntervalTrigger(minutes=24 * 60),
+        id="model_sync",
+        replace_existing=True,
+        next_run_time=next_model_sync_time(),
     )
 
     # Cron-based jobs (empty = disabled)
@@ -583,6 +611,24 @@ async def run_network_scout():
     """Daily lead scout (backend/curator/scout.py): people to network with, from the persona's
     networking profile rather than today's jobs; once per account, in turn."""
     await for_each_account("network_scout", _scout_for_account)
+
+
+@scheduled_job
+async def run_model_sync():
+    """Daily model catalog sync (backend/model_sync.py), once per account, in turn."""
+    await for_each_account("model_sync", _model_sync_for_account)
+
+
+async def _model_sync_for_account():
+    from backend.job_monitor import tracked_run, JobAlreadyRunningError
+    from backend.model_sync import has_work, summary_text, sync_models
+    if not has_work():   # inherits the owner's list, or uses no subscription CLI
+        return
+    try:
+        async with tracked_run("model_sync", "scheduler") as run:
+            run.summary = summary_text(await sync_models())
+    except JobAlreadyRunningError:
+        logger.info("Model sync already running, skipping")
 
 
 @scheduled_job

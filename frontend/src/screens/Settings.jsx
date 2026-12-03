@@ -61,7 +61,7 @@ const PROVIDERS = [
 ]
 const PROVIDER_LABEL = Object.fromEntries(PROVIDERS)
 // providers whose catalog /api/llm/models can search live
-const SEARCHABLE = ['openrouter', 'openai', 'claude_api', 'claude_code', 'opencode_go']
+const SEARCHABLE = ['openrouter', 'openai', 'claude_api', 'claude_code', 'antigravity_cli', 'opencode_go']
 // providers that need no key
 const KEYLESS = ['claude_code', 'codex_cli', 'antigravity_cli', 'ollama', 'lmstudio', 'openai_local', '']
 // One API key per provider (backend accounts/settings.py PROVIDER_KEY_SETTINGS): every slot on a
@@ -1098,7 +1098,7 @@ export default function Settings() {
       </div>
 
       {editFor && <EditModal spec={editFor} S={S} defaults={defaults} onSave={save} onClose={() => setEditFor(null)} />}
-      {modelsOpen && <ModelsModal S={S} save={save} onClose={() => setModelsOpen(false)} />}
+      {modelsOpen && <ModelsModal S={S} save={save} reload={load} onClose={() => setModelsOpen(false)} />}
       {dialog && (dialog.kind === 'prompt' ? <PromptDialog {...dialog} /> : <ConfirmDialog {...dialog} />)}
       {adding && me && (
         <AddAccountModal accounts={acctData?.accounts || [me]} onClose={() => setAdding(false)} onCreated={created} />
@@ -1535,7 +1535,7 @@ function EditModal({ spec, S, defaults, onSave, onClose }) {
 }
 
 // ── model catalog ────────────────────────────────────────────────────────────
-function ModelsModal({ S, save, onClose }) {
+export function ModelsModal({ S, save, reload, onClose }) {
   const [provider, setProvider] = useState('openrouter')
   const [term, setTerm] = useState('')
   const [live, setLive] = useState([])
@@ -1587,6 +1587,20 @@ function ModelsModal({ S, save, onClose }) {
     return parts
   }
 
+  // Same sync as the daily job: the subscription CLIs this account uses.
+  const [syncing, setSyncing] = useState(false)
+  const [synced, setSynced] = useState(null)
+  const refresh = async () => {
+    setSyncing(true); setSynced(null); setErr('')
+    try {
+      const { data } = await api.post('/llm/models/refresh')
+      setSynced(data)
+      await reload?.()
+    } catch (e) {
+      setErr(errorText(e, 'Could not refresh the models'))
+    } finally { setSyncing(false) }
+  }
+
   const add = (slug) => {
     const model = (slug || term).trim()
     if (!model) return
@@ -1614,7 +1628,9 @@ function ModelsModal({ S, save, onClose }) {
         <HeaderRow variant="compact" align="center" style={{ gap: 10 }}>
           <Heading className="v2-dialogtitle">Model catalog</Heading>
           <Helper>available in every model picker</Helper>
-          <IconButton onClick={onClose} ariaLabel="Close the model catalog" style={{ marginLeft: 'auto' }}>✕</IconButton>
+          <Button size="sm" onClick={refresh} disabled={syncing} style={{ marginLeft: 'auto' }}
+            title="Update the Claude Code and Antigravity models this account uses">{syncing ? 'Refreshing…' : 'Refresh models'}</Button>
+          <IconButton onClick={onClose} ariaLabel="Close the model catalog">✕</IconButton>
         </HeaderRow>
         <HeaderRow pad="12px 22px" soft bg="page" align="center" style={{ gap: 8 }}>
           <Select value={provider} options={PROVIDERS} onPick={setProvider} width="150px" ariaLabel="Catalog provider" emptyText="no providers" />
@@ -1653,6 +1669,19 @@ function ModelsModal({ S, save, onClose }) {
           <Button size="sm" onClick={() => add()} ariaLabel="Add this model to the catalog">Add</Button>
         </HeaderRow>
         {err && <div style={{ padding: '8px 22px', fontSize: 11.5, color: 'var(--bad)' }}>{err}</div>}
+        {synced && (
+          <div role="status" style={{ padding: '8px 22px', fontSize: 11.5 }}>
+            {synced.providers?.length
+              ? <Helper>{synced.added?.length || 0} added · {synced.removed?.length || 0} removed</Helper>
+              : <Helper>No model slot uses Claude Code or Antigravity, so there is nothing to refresh.</Helper>}
+            {(synced.unserved || []).map((u) => (
+              <div key={u.setting} style={{ color: 'var(--bad)' }}>{u.model} ({u.setting}): selected but no longer served. Pick another model.</div>
+            ))}
+            {Object.entries(synced.errors || {}).map(([p, e]) => (
+              <div key={p} style={{ color: 'var(--bad)' }}>{PROVIDER_LABEL[p] || p}: {e}</div>
+            ))}
+          </div>
+        )}
         <div className="v2-scroll" style={{ flex: 1, overflow: 'auto', minHeight: 0, padding: '6px 22px 14px' }}>
           {list.map((m) => (
             <div key={`${m.provider}/${m.model}`} style={{ display: 'flex', alignItems: 'center', gap: 10, height: 36, borderBottom: '1px solid var(--line-soft)' }}>

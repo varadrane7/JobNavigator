@@ -47,6 +47,7 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("GET", "/api/cover-letters/templates"): "template files on disk, shared by every account",
     ("GET", "/api/llm/efforts"): "static reasoning-effort catalog",
     ("GET", "/api/llm/models"): "provider model catalog fetched over the network",
+    ("POST", "/api/llm/models/refresh"): "syncs the caller's own model list over the network; test_model_sync.py",
     ("GET", "/api/searches/countries"): "static country list",
     ("GET", "/api/updates"): "install-wide update check fetched over the network, no account data; test_update_check.py",
 

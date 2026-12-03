@@ -540,3 +540,42 @@ async def test_own_project_reads_the_compose_label(monkeypatch):
         raise DockerError("Docker operation failed (HTTP 500)")
     d.container = missing
     assert await d.own_project() is None
+
+
+@pytest.mark.asyncio
+async def test_model_listing_wakes_the_runner_and_counts_as_active(control):
+    c = control
+    provider = "antigravity_cli"
+    with pytest.raises(DockerError, match="not ready"):
+        await c.models(provider)
+    state = c.states[provider]
+    state.desired, state.phase = True, "sleeping"
+    woken = []
+
+    async def wake(name, timeout=90):
+        woken.append(name)
+        state.phase = "ready"
+
+    c.wake = wake
+
+    async def get(url, **kw):
+        assert url == "http://antigravity-runner:8000/v1/models"
+        assert kw["params"] == {"account_id": "abc"}
+        assert state.active == 1
+        return httpx.Response(200, json={"models": []})
+
+    c.client.get.side_effect = get
+    assert (await c.models(provider, "abc")).status_code == 200
+    assert woken == [provider] and state.active == 0
+
+
+def test_manager_models_route(monkeypatch):
+    from backend.runner_manager.server import create_app
+    monkeypatch.setattr("backend.runner_manager.server.read_token", lambda: "test")
+    c = Controller(FakeDocker(), Catalog("isolated"), AsyncMock())
+    with TestClient(create_app(c)) as client:
+        assert client.get("/v1/models?provider=antigravity_cli").status_code == 401
+        headers = {"Authorization": "Bearer test"}
+        assert client.get("/v1/models?provider=codex_cli", headers=headers).status_code == 422
+        assert client.get("/v1/models?provider=antigravity_cli&account_id=x", headers=headers).status_code == 422
+        assert client.get("/v1/models?provider=antigravity_cli", headers=headers).status_code == 503
