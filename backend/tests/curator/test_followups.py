@@ -65,7 +65,7 @@ def test_follow_up_1_is_due_on_day_4_and_2_on_day_9(test_db):
     i = followups.info(c)
     assert i["due"] and i["n"] == 1 and i["of"] == 2 and i["label"] == "follow-up 1 of 2 due"
     followups.record_sent(c)
-    assert c.follow_ups_sent == 1 and c.next_action_at is None
+    assert c.follow_ups_sent == 1 and c.next_action_at == TODAY + timedelta(days=5)   # day 9: the next one
     assert followups.info(c, TODAY + timedelta(days=4))["due"] is False         # 8 days after the first contact
     c.contacted_on = TODAY - timedelta(days=9)
     c.follow_up_sent_on = TODAY - timedelta(days=1)

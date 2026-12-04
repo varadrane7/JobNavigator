@@ -1,0 +1,385 @@
+"""Action items: the things the app keeps in front of someone until they are done.
+
+Two queues in one table (`ActionItem`):
+
+* Varad's ("Ask Varad"): steps only the user can take. The LinkedIn agent (Muse) raises them through
+  the connector (`ask_varad`): send a résumé to someone, send an email with attachments, decide how to
+  answer a reply, or anything else. The app raises one more kind itself: `app_follow_up`, an email
+  follow-up on an application with no reply after 5-7 business days, and again after 14. Each new ask is
+  pushed to Telegram with Done / Snooze 1 day buttons; open asks show on Today and in the morning plan.
+* Muse's: an `outreach` task per application that moves to applied (`queue_outreach_for_flush`, from a
+  before_flush listener in models/db.py, so every path counts: dashboard, extension, connector,
+  Telegram). Muse lists them with `muse_queue` and closes them with `complete_outreach`, linking the
+  leads it created.
+
+A snoozed item is open again on `snoozed_until`. Nothing is deleted; done items keep `result`.
+"""
+import logging
+import re
+from datetime import date, datetime, timedelta, timezone
+from typing import Optional
+
+from sqlalchemy import and_, or_
+from sqlalchemy import inspect as sa_inspect
+
+from backend.models.db import ActionItem, Application, Contact, Job, utcnow
+from backend.tz import local_today
+
+logger = logging.getLogger("jobnavigator.curator.actions")
+
+ASK_KINDS = ("send_resume", "send_email", "reply_decision", "other")
+APP_FOLLOW_UP = "app_follow_up"
+OUTREACH = "outreach"
+VARAD, MUSE = "varad", "muse"
+MAX_TEXT = 2000
+# Business days after applying when Varad emails a follow-up (course rule M07-151): the first between
+# 5 and 7, the second from 14 (only after a first). Applications already past a window when it is first
+# checked are left alone, so turning this on does not raise an ask for every old application at once.
+FOLLOW_UP_WINDOWS = ((1, 5, 7), (2, 14, 16))
+
+OUTREACH_TEXT = ("Find 2-4 people for this application: the hiring manager, the recruiter working this role, "
+                 "and 1-2 peers on the team or alumni (NJIT). Log each with add_lead (job_id set, agent muse), "
+                 "then complete_outreach with their lead ids.")
+
+
+class ActionError(ValueError):
+    """What was wrong with the request, in words for the caller."""
+
+
+# ── Reading ──────────────────────────────────────────────────────────────────
+
+def open_filter(today: Optional[date] = None):
+    """Open now: status open, or snoozed until today or earlier."""
+    today = today or local_today()
+    return or_(ActionItem.status == "open",
+               and_(ActionItem.status == "snoozed", ActionItem.snoozed_until <= today))
+
+
+def open_items(db, owner: str, today: Optional[date] = None, kinds=None) -> list:
+    q = db.query(ActionItem).filter(ActionItem.owner == owner, open_filter(today))
+    if kinds:
+        q = q.filter(ActionItem.kind.in_(kinds))
+    return q.order_by(ActionItem.created_at).all()
+
+
+def get_item(db, ref) -> ActionItem:
+    import uuid
+    try:
+        item_id = uuid.UUID(str(ref))
+    except (TypeError, ValueError):
+        raise ActionError("not an id")
+    item = db.query(ActionItem).filter(ActionItem.id == item_id).first()
+    if item is None:
+        raise ActionError("no such item")
+    return item
+
+
+_TEAM_RE = re.compile(r"\b(?:the|our|join)\s+((?:[A-Z][\w&+/.-]*\s+){0,3}[A-Z][\w&+/.-]*)\s+(?:team|group|org|organization)\b")
+_KEYWORDS = ("Python", "Java", "Go", "Golang", "TypeScript", "JavaScript", "React", "Node.js", "Next.js", "Kotlin",
+             "Scala", "C++", "C#", ".NET", "Rust", "Ruby", "SQL", "PostgreSQL", "Kafka", "Spark", "Airflow",
+             "AWS", "GCP", "Azure", "Kubernetes", "Docker", "Terraform", "microservices", "distributed systems",
+             "GraphQL", "REST", "LLM", "RAG", "machine learning", "MLOps", "GenAI", "agents", "payments",
+             "trading", "risk", "fraud", "data pipelines", "streaming", "full-stack", "backend", "frontend",
+             "platform", "infrastructure", "security", "mobile", "iOS", "Android")
+
+
+def jd_hints(description: Optional[str], limit: int = 8) -> dict:
+    """{"team": ..., "keywords": [...]} from the posting, for finding the right people. Pure."""
+    text = description or ""
+    team = None
+    m = _TEAM_RE.search(text)
+    if m:
+        team = m.group(1).strip()
+    low = text.lower()
+    found = []
+    for k in _KEYWORDS:      # whole words only: "REST" is not in "interest", nor "Scala" in "scalable"
+        n = len(re.findall(r"(?<![a-z0-9])" + re.escape(k.lower()) + r"(?![a-z0-9])", low))
+        if n:
+            found.append((n, k))
+    found.sort(key=lambda x: -x[0])
+    return {"team": team, "keywords": [k for _, k in found[:limit]]}
+
+
+def _job_bits(job: Optional[Job]) -> dict:
+    if job is None:
+        return {}
+    return {"job_id": str(job.id), "job_no": job.short_id, "company": job.company, "title": job.title,
+            "job_url": job.apply_url or job.url}
+
+
+def row(db, item: ActionItem, full: bool = False) -> dict:
+    """The item as the tools and the dashboard show it."""
+    job = db.query(Job).filter(Job.id == item.job_id).first() if item.job_id else None
+    lead = db.query(Contact).filter(Contact.id == item.lead_id).first() if item.lead_id else None
+    out = {"id": str(item.id), "kind": item.kind, "status": item.status, "text": item.text,
+           "created": item.created_at.isoformat() if item.created_at else None,
+           **_job_bits(job),
+           "lead_id": str(item.lead_id) if item.lead_id else None,
+           "lead": f"{lead.name} ({lead.company})" if lead and lead.company else (lead.name if lead else None),
+           "resume": item.resume_name, "attachments": item.attachments or None, "link": item.link,
+           "agent": item.agent, "snoozed_until": item.snoozed_until.isoformat() if item.snoozed_until else None,
+           "result": item.result, "lead_ids": item.lead_ids or None}
+    if item.kind == OUTREACH and job is not None and full:
+        out.update(jd_hints(job.description))
+        linked = (db.query(Contact).filter(Contact.job_id == job.id).count())
+        out["leads_logged_for_job"] = linked
+    return out
+
+
+# ── Writing ──────────────────────────────────────────────────────────────────
+
+def _short_text(value, what: str, required: bool = False) -> Optional[str]:
+    text = str(value).strip() if value is not None else ""
+    if required and not text:
+        raise ActionError(f"{what} is required")
+    if len(text) > MAX_TEXT:
+        raise ActionError(f"{what} is longer than {MAX_TEXT} characters")
+    return text or None
+
+
+def create_ask(db, data: dict) -> ActionItem:
+    """A new ask for Varad from an agent. Keys: kind, text, lead_id, job_id (a Job), resume, attachments,
+    link, agent. Does not commit."""
+    kind = str(data.get("kind") or "").strip()
+    if kind not in ASK_KINDS:
+        raise ActionError("kind must be one of " + ", ".join(ASK_KINDS))
+    text = _short_text(data.get("text"), "text", required=True)
+    attachments = data.get("attachments")
+    if attachments is not None and (not isinstance(attachments, list) or not all(isinstance(a, str) for a in attachments)):
+        raise ActionError("attachments must be a list of file names")
+    lead_id = None
+    if data.get("lead_id"):
+        lead_id = get_lead_id(db, data["lead_id"])
+    job: Optional[Job] = data.get("job")
+    item = ActionItem(owner=VARAD, kind=kind, status="open", text=text, lead_id=lead_id,
+                      job_id=job.id if job is not None else None,
+                      resume_name=_short_text(data.get("resume"), "resume"),
+                      attachments=[a.strip() for a in attachments if a.strip()] if attachments else None,
+                      link=_short_text(data.get("link"), "link"),
+                      agent=(_short_text(data.get("agent"), "agent") or "")[:40] or None)
+    db.add(item)
+    return item
+
+
+def get_lead_id(db, ref):
+    import uuid
+    try:
+        lead_id = uuid.UUID(str(ref))
+    except (TypeError, ValueError):
+        raise ActionError("lead_id is not an id")
+    if db.query(Contact.id).filter(Contact.id == lead_id).first() is None:
+        raise ActionError("no such lead")
+    return lead_id
+
+
+def resolve(db, item: ActionItem, action: str, days: int = 1, note: Optional[str] = None,
+            today: Optional[date] = None) -> ActionItem:
+    """done or snooze (for `days`, 1 to 30). Does not commit."""
+    today = today or local_today()
+    if action == "done":
+        item.status = "done"
+        item.done_at = utcnow()
+        item.snoozed_until = None
+    elif action == "snooze":
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            raise ActionError("days must be a whole number")
+        if not 1 <= days <= 30:
+            raise ActionError("days must be from 1 to 30")
+        item.status = "snoozed"
+        item.snoozed_until = today + timedelta(days=days)
+    else:
+        raise ActionError("action must be done or snooze")
+    if note:
+        item.result = _short_text(note, "note")
+    return item
+
+
+def complete_outreach(db, item: ActionItem, lead_ids=None, note: Optional[str] = None,
+                      skip: bool = False) -> ActionItem:
+    """Muse found the people (or there was nobody to find): close the task with the leads it logged."""
+    if item.kind != OUTREACH:
+        raise ActionError("not an outreach task")
+    ids = []
+    for ref in lead_ids or []:
+        ids.append(str(get_lead_id(db, ref)))
+    item.lead_ids = ids or item.lead_ids
+    item.status = "done"
+    item.done_at = utcnow()
+    item.result = _short_text(note, "note") or ("skipped" if skip else None)
+    return item
+
+
+# ── Applied -> outreach task ─────────────────────────────────────────────────
+
+def _became_applied(app: Application, is_new: bool) -> bool:
+    if app.status != "applied":
+        return False
+    if is_new:
+        return True
+    hist = sa_inspect(app).attrs.status.history
+    return bool(hist.added) and hist.added[0] == "applied" and (not hist.deleted or hist.deleted[0] != "applied")
+
+
+def queue_outreach_for_flush(session) -> None:
+    """before_flush: every application that is new as applied or just moved to applied gets one open
+    outreach task for its job (one per job, ever: re-applying does not queue it again)."""
+    apps = [(o, True) for o in session.new if isinstance(o, Application)]
+    apps += [(o, False) for o in session.dirty if isinstance(o, Application)]
+    pending = {o.dedupe_key for o in session.new if isinstance(o, ActionItem)}
+    for app, is_new in apps:
+        try:
+            if not _became_applied(app, is_new) or app.job_id is None:
+                continue
+            key = f"{OUTREACH}:{app.job_id}"
+            if key in pending:
+                continue
+            with session.no_autoflush:
+                if session.query(ActionItem.id).filter(ActionItem.dedupe_key == key).first() is not None:
+                    continue
+            item = ActionItem(owner=MUSE, kind=OUTREACH, status="open", text=OUTREACH_TEXT,
+                              job_id=app.job_id, dedupe_key=key)
+            if app.account_id is not None:
+                item.account_id = app.account_id
+            session.add(item)
+            pending.add(key)
+        except Exception as e:      # never block the application write itself
+            logger.warning(f"could not queue outreach for application {getattr(app, 'id', None)}: {e}")
+
+
+# ── Application follow-ups (Varad's email) ───────────────────────────────────
+
+def business_days(start: date, end: date) -> int:
+    """Weekdays after `start` up to and including `end`. Pure."""
+    if end <= start:
+        return 0
+    days = (end - start).days
+    weeks, rest = divmod(days, 7)
+    n = weeks * 5
+    for i in range(1, rest + 1):
+        if (start + timedelta(days=weeks * 7 + i)).weekday() < 5:
+            n += 1
+    return n
+
+
+def raise_app_follow_ups(db, today: Optional[date] = None) -> list:
+    """Raise the application follow-up asks that have come due (no reply, still applied, inside a window).
+    Returns the new items; does not commit. Idempotent: one item per application and round."""
+    from backend.curator.followups import local_date
+    today = today or local_today()
+    since = datetime.now(timezone.utc) - timedelta(days=30)
+    rows = (db.query(Application, Job).join(Job, Job.id == Application.job_id)
+            .filter(Application.status == "applied", Application.applied_at >= since,
+                    Application.last_email_received.is_(None)).all())
+    new = []
+    for app, job in rows:
+        applied_on = local_date(app.applied_at)
+        if applied_on is None:
+            continue
+        age = business_days(applied_on, today)
+        for n, low, high in FOLLOW_UP_WINDOWS:
+            if not low <= age <= high:
+                continue
+            key = f"{APP_FOLLOW_UP}:{app.id}:{n}"
+            if db.query(ActionItem.id).filter(ActionItem.dedupe_key == key).first() is not None:
+                continue
+            if n == 2:
+                # the second email follows a first one: an application that never had round 1 raised (it was
+                # older than the window when this started) gets none, and a first still open is replaced
+                if db.query(ActionItem.id).filter(ActionItem.dedupe_key == f"{APP_FOLLOW_UP}:{app.id}:1").first() is None:
+                    continue
+                for old in db.query(ActionItem).filter(ActionItem.dedupe_key == f"{APP_FOLLOW_UP}:{app.id}:1",
+                                                       ActionItem.status != "done").all():
+                    old.status, old.done_at, old.result = "done", utcnow(), "replaced by the second follow-up"
+            text = (f"Email a follow-up on your application to {job.company or 'this company'} "
+                    f"({job.title or 'the role'}): {age} business days, no reply."
+                    + (" Second and last follow-up." if n == 2 else " Send it to the recruiter or hiring manager."))
+            item = ActionItem(owner=VARAD, kind=APP_FOLLOW_UP, status="open", text=text, job_id=job.id,
+                              application_id=app.id, dedupe_key=key)
+            db.add(item)
+            new.append(item)
+    return new
+
+
+# ── Telegram ─────────────────────────────────────────────────────────────────
+
+KIND_LABEL = {"send_resume": "Send résumé", "send_email": "Send email", "reply_decision": "Reply needs a decision",
+              "other": "Ask", APP_FOLLOW_UP: "Application follow-up", OUTREACH: "Outreach"}
+CB_DONE, CB_SNOOZE = "askdone_", "asksnz_"
+CALLBACK_PREFIXES = (CB_DONE, CB_SNOOZE)
+
+
+def ask_line(r: dict, html_mode: bool = True) -> str:
+    """One line for an ask, as Telegram and the plan show it."""
+    import html as _h
+    esc = (lambda s: _h.escape(str(s), quote=False)) if html_mode else str
+    parts = [esc(r["text"] or "")]
+    if r.get("lead"):
+        parts.append("to " + esc(r["lead"]))
+    if r.get("resume"):
+        parts.append("résumé: " + esc(r["resume"]))
+    if r.get("attachments"):
+        parts.append("attach: " + esc(", ".join(r["attachments"])))
+    return " · ".join(parts)
+
+
+def ask_message(r: dict) -> tuple[str, dict]:
+    """(HTML text, inline keyboard) for one ask."""
+    import html as _h
+    lines = [f"🙋 <b>Ask Varad · {_h.escape(KIND_LABEL.get(r['kind'], r['kind']))}</b>", ask_line(r)]
+    if r.get("company") and r["kind"] != APP_FOLLOW_UP:
+        lines.append(f"Job: {_h.escape(r['company'])} · {_h.escape(r.get('title') or '')}")
+    link = r.get("link") or (r.get("job_url") if r["kind"] == APP_FOLLOW_UP else None)
+    if link:
+        lines.append(_h.escape(link, quote=False))
+    if r.get("agent"):
+        lines.append(f"<i>from {_h.escape(r['agent'])}</i>")
+    kb = {"inline_keyboard": [[{"text": "✅ Done", "callback_data": CB_DONE + r["id"]},
+                               {"text": "💤 Snooze 1 day", "callback_data": CB_SNOOZE + r["id"]}]]}
+    return "\n".join(lines), kb
+
+
+def push_ask_sync(db, item: ActionItem) -> bool:
+    """Send one ask to the current account's chat now (called from a sync tool or route, in a worker
+    thread or with no event loop running). Never raises: an ask is recorded even when Telegram is off."""
+    try:
+        from backend.notifier import telegram as tg
+        if not tg.feature_on("telegram_digest"):
+            return False
+        chat_id, token = tg.resolve_target()
+        if not chat_id:
+            return False
+        text, kb = ask_message(row(db, item))
+
+        async def _go():
+            return await tg._send_message(chat_id, text, reply_markup=kb, **tg._bot(token))
+        try:
+            import anyio.from_thread
+            return bool(anyio.from_thread.run(_go))      # a worker thread of the running app
+        except RuntimeError:
+            import asyncio
+            try:
+                asyncio.get_running_loop()
+                return False                              # on the loop itself: use push_ask
+            except RuntimeError:
+                return bool(asyncio.run(_go()))           # no loop at all (a script)
+    except Exception as e:
+        logger.warning(f"ask push failed: {e}")
+        return False
+
+
+async def push_ask(db, item: ActionItem) -> bool:
+    """The async twin of push_ask_sync, for code already on the event loop."""
+    try:
+        from backend.notifier import telegram as tg
+        if not tg.feature_on("telegram_digest"):
+            return False
+        chat_id, token = tg.resolve_target()
+        if not chat_id:
+            return False
+        text, kb = ask_message(row(db, item))
+        return bool(await tg._send_message(chat_id, text, reply_markup=kb, **tg._bot(token)))
+    except Exception as e:
+        logger.warning(f"ask push failed: {e}")
+        return False

@@ -86,6 +86,7 @@ PARAM_MODELS = {
     "persona_id": "persona",
     "contact_id": "contact",
     "post_id": "hiring_post",
+    "action_id": "action_item",
 }
 PLURAL_PARAMS = {"job_ids": "job", "resume_ids": "resume", "company_ids": "company",
                  "search_ids": "search", "app_ids": "application",
@@ -155,7 +156,7 @@ def _ids():
     return {k: uuid.uuid4() for k in (
         "search", "company", "job", "job_new", "application", "interview", "resume", "tailored",
         "cover_letter", "tracer_link", "click", "tracer_link_cl", "click_cl", "activity", "llm", "job_run", "scrape_log",
-        "location", "contact", "hiring_post")}
+        "location", "contact", "hiring_post", "action_item")}
 
 
 def _seed(db, account_id, ids, text, token, persona_id):
@@ -226,6 +227,8 @@ def _seed(db, account_id, ids, text, token, persona_id):
                       email=f"{token}@example.com", note=text, email_draft=text, status="new"),
             m.HiringPost(id=ids["hiring_post"], post_url=f"https://{token}.example/posts/{text}", text=text,
                          summary=text, author_name=text, company=text, email=f"{token}@example.com"),
+            m.ActionItem(id=ids["action_item"], owner="varad", kind="other", status="open", text=text,
+                         job_id=ids["job"], link=f"https://{token}.example/thread/{text}", agent=text),
             m.CompanyPeople(id=uuid.uuid4(), company_key=text.lower(), li_url=f"https://{token}.example/in/{text}",
                             kind="recruiter", signals={"name": text}, found_on=now.date()),
             m.ScrapeLog(id=ids["scrape_log"], search_id=ids["search"], company_id=ids["company"],

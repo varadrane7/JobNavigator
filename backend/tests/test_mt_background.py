@@ -95,7 +95,7 @@ async def test_digest_runs_per_account_with_only_its_own_counts(test_db, account
     with use_account(b):
         for _ in range(3):
             make_job(test_db, status="new", discovered_at=_old(0))
-        make_job(test_db, status="new", discovered_at=_old(0), best_cv_score=90)
+        make_job(test_db, status="new", discovered_at=_old(0), best_cv_score=90, loc_country="US")
         _make_app(test_db, status="interview", applied_days_ago=3)
 
     sent = []
@@ -113,9 +113,9 @@ async def test_digest_runs_per_account_with_only_its_own_counts(test_db, account
 
     assert [acc for acc, _ in sent] == [a, b]
     a_text, b_text = sent[0][1], sent[1][1]
-    assert "New jobs: 2" in a_text and "Strong matches: 0" in a_text and "Active apps: 0" in a_text
-    # B: 3 new + the strong one (its interview job is status "applied", not new)
-    assert "New jobs: 4" in b_text and "Strong matches: 1" in b_text and "Active apps: 1" in b_text
+    # the morning plan's apply list: fresh, US, at or above the fit threshold; only B has one
+    assert "Plan ·" in a_text and "(0 fresh" in a_text
+    assert "(1 fresh" in b_text
 
     runs = _runs(test_db, "daily_digest")
     assert set(runs) == {a, b}
@@ -125,7 +125,7 @@ async def test_digest_runs_per_account_with_only_its_own_counts(test_db, account
     with unscoped():
         logs = test_db.query(ActivityLog).filter(ActivityLog.type == "telegram").all()
     assert sorted(str(l.account_id) for l in logs) == sorted([str(a), str(b)])
-    assert {l.account_id: l.message for l in logs}[b].startswith("Daily digest sent: 4 new jobs")
+    assert {l.account_id: l.message for l in logs}[b].startswith("Daily digest sent: morning plan, 1 jobs")
 
 
 @pytest.mark.asyncio

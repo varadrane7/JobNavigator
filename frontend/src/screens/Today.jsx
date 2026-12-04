@@ -47,7 +47,8 @@ function JobCard({ j, onStatus, onCoverLetter }) {
           </Helper>
         </div>
         {j.best_score != null && <Tag tone={scoreTone(j.best_score)} title={`Résumé fit (${j.best_cv || 'best'})`}>{Math.round(j.best_score)}</Tag>}
-        {j.h1b_lca_count ? <Tag tone="accent" title="H-1B LCAs filed by this company">H-1B {j.h1b_lca_count}</Tag> : null}
+        {j.h1b_lca_count ? <Tag tone="accent" title="H-1B LCAs filed by this company">H-1B {j.h1b_lca_count}</Tag>
+          : j.h1b_verdict && j.h1b_verdict !== 'unknown' ? <Tag tone={j.h1b_verdict === 'likely' ? 'good' : 'neutral'} title="Sponsor record">H-1B {j.h1b_verdict}</Tag> : null}
         {(j.parts || {}).tracked ? <Tag tone="accent" title="On your Companies list">Your list</Tag> : null}
         {done
           ? <Tag tone={j.status === 'applied' ? 'good' : 'neutral'}>{j.status}</Tag>
@@ -100,6 +101,57 @@ function ContactCard({ c, job, onStatus, push }) {
   )
 }
 
+const ASK_LABEL = { send_resume: 'Send résumé', send_email: 'Send email', reply_decision: 'Reply needs a decision', other: 'Ask', app_follow_up: 'Application follow-up' }
+
+// The morning plan (backend/curator/plan.py, also sent to Telegram at 9): open asks from Muse and the
+// app, today's fresh apply list with sponsor record and base résumé, and the outreach waiting for Muse.
+function MorningPlan({ plan, onResolve }) {
+  if (!plan) return null
+  const { apply = [], asks = [], outreach = [] } = plan
+  return (
+    <section style={{ width: '100%', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+      <div style={{ flex: '2 1 560px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <Heading strong={600} size={16}>Fresh to apply · {apply.length}</Heading>
+        <Helper size="xs">New, under 48 hours, US, at or above the fit threshold; best fit first, then freshest.</Helper>
+        {apply.length === 0 && <Helper>Nothing fresh above the threshold right now.</Helper>}
+        {apply.map((j) => (
+          <Card key={j.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 14px', minWidth: 0 }}>
+            <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column' }}>
+              <Link href={j.url} target="_blank" rel="noreferrer" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{j.title}</Link>
+              <Helper size="xs" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {j.company}{j.posted_at ? ` · ${agoShort(j.posted_at)} ago` : ''} · {j.lane} → {j.base_resume || `no ${j.lane} base yet`}
+              </Helper>
+            </div>
+            {j.score != null && <Tag tone={scoreTone(j.score)} title="Best résumé fit">{Math.round(j.score)}</Tag>}
+            <Tag tone={j.h1b_verdict === 'likely' ? 'good' : j.h1b_verdict === 'unlikely' ? 'warn' : 'neutral'} title="Sponsor record (H-1B data)">{j.sponsor}</Tag>
+          </Card>
+        ))}
+      </div>
+      <div style={{ flex: '1 1 340px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <Heading strong={600} size={16}>Asks for you · {asks.length}</Heading>
+        {asks.length === 0 && <Helper>Nothing waiting on you.</Helper>}
+        {asks.map((a) => (
+          <Card key={a.id} style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 14px' }}>
+            <Label size="xs">{ASK_LABEL[a.kind] || a.kind}{a.agent ? ` · from ${a.agent}` : ''}</Label>
+            <div style={{ fontSize: 13 }}>{a.text}</div>
+            {(a.lead || a.resume || a.attachments) && (
+              <Helper size="xs">{[a.lead && `to ${a.lead}`, a.resume && `résumé: ${a.resume}`, a.attachments && `attach: ${a.attachments.join(', ')}`].filter(Boolean).join(' · ')}</Helper>
+            )}
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              {(a.link || a.job_url) && <Link href={a.link || a.job_url} target="_blank" rel="noreferrer">Open</Link>}
+              <Button size="xs" variant="primary" style={{ marginLeft: 'auto' }} onClick={() => onResolve(a, 'done')}>Done</Button>
+              <Button size="xs" variant="ghost" onClick={() => onResolve(a, 'snooze')}>Snooze 1 day</Button>
+            </div>
+          </Card>
+        ))}
+        <Helper size="xs" style={{ marginTop: 6 }}>
+          {outreach.length ? `Muse outreach waiting: ${outreach.length} (${[...new Set(outreach.map((o) => o.company).filter(Boolean))].slice(0, 6).join(', ')})` : 'No outreach waiting for Muse.'}
+        </Helper>
+      </div>
+    </section>
+  )
+}
+
 export default function Today() {
   const navigate = useNavigate()
   const { toasts, push, dismiss } = useToasts()
@@ -109,6 +161,19 @@ export default function Today() {
   const [err, setErr] = useState(null)
   const [running, setRunning] = useState(false)
   const [due, setDue] = useState(null)
+  const [plan, setPlan] = useState(null)
+
+  const loadPlan = useCallback(() => {
+    api.get('/plan/today').then(({ data }) => setPlan(data)).catch(() => setPlan(null))
+  }, [])
+  useEffect(() => { loadPlan() }, [loadPlan])
+  const resolveAsk = async (a, action) => {
+    try {
+      await api.post(`/actions/${a.id}/resolve`, { action, days: 1 })
+      setPlan((p) => ({ ...p, asks: p.asks.filter((x) => x.id !== a.id) }))
+      push({ kind: 'success', msg: action === 'done' ? 'Done' : 'Snoozed until tomorrow' })
+    } catch { push({ kind: 'error', msg: 'Could not update the ask' }) }
+  }
 
   useEffect(() => {
     api.get('/contacts', { params: { due: true, limit: 200 } }).then(({ data }) => setDue((data || []).length)).catch(() => setDue(null))
@@ -210,6 +275,7 @@ export default function Today() {
 
       <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '16px 30px 40px', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
         {err && <Notice tone="bad" style={{ width: '100%' }}>{err}</Notice>}
+        <MorningPlan plan={plan} onResolve={resolveAsk} />
         {!data && !err && <Spinner />}
         {data && (
           <>

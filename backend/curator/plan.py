@@ -1,0 +1,228 @@
+"""The day's two Telegram messages (they replace the old digest and nag texts; the plumbing is the same:
+`digest_cron` sends the morning plan through telegram.send_digest, `nag_cron` sends the scorecard through
+nag.send_nag).
+
+Morning plan (09:00): today's apply list (status new, posted in the last 48 hours, in the US, fit at or
+above `fit_score_threshold`, best fit then freshest, `nag_apply_target` of them), each with its sponsor
+record and the base résumé of its lane; follow-ups due (Muse's leads, Varad's application emails); open
+asks; outreach tasks waiting for Muse. On Sundays, a line asking for the weekly review with Claude.
+
+Scorecard (22:00): applied today against the target, connection requests and messages logged today
+(Muse's share), replies, open asks, overdue follow-ups.
+"""
+import html
+import re
+from datetime import date, datetime, timedelta, timezone
+from typing import Optional
+
+from sqlalchemy import func
+
+from backend.models.db import Application, Contact, Job, Resume
+from backend.tz import day_start, local_today
+
+FRESH_HOURS = 48
+LANES = ("Full-stack/AI", "Fintech/Banks", "Backend")
+_FINTECH = re.compile(r"\b(bank\w*|fintech|financ\w*|payments?|trading|capital|securities|brokerage|wealth|"
+                      r"asset management|invest\w*|lending|credit|insurance|jpmorgan|goldman|citi\w*|morgan stanley|"
+                      r"barclays|hsbc|blackrock|fidelity|vanguard|schwab|stripe|plaid|visa|mastercard|amex|"
+                      r"american express|capital one|bloomberg|nasdaq|nyse)\b", re.I)
+_FULLSTACK_AI = re.compile(r"\b(full[\s-]?stack|front[\s-]?end|react|ai|a\.i\.|ml|machine learning|llm|gen\s?ai|"
+                           r"applied scientist|data scien\w*|agent\w*)\b", re.I)
+_RESUME_LANE = (("Fintech/Banks", re.compile(r"fin|bank", re.I)),
+                ("Backend", re.compile(r"back", re.I)),
+                ("Full-stack/AI", re.compile(r"full|\bai\b|\bml\b|stack", re.I)))
+
+
+def _int_setting(db, key: str, default: int) -> int:
+    from backend.accounts.settings import get_setting
+    try:
+        return int(str(get_setting(db, key) or default).strip())
+    except ValueError:
+        return default
+
+
+def lane(job: Job) -> str:
+    """Full-stack/AI, Fintech/Banks or Backend, from the company, the title and the posting. Pure."""
+    head = f"{job.company or ''} {job.title or ''}"
+    if _FINTECH.search(head) or len(_FINTECH.findall((job.description or "")[:4000])) >= 3:
+        return "Fintech/Banks"
+    if _FULLSTACK_AI.search(job.title or ""):
+        return "Full-stack/AI"
+    return "Backend"
+
+
+def base_resumes_by_lane(db) -> dict:
+    """{lane: base résumé name} for the base résumés whose names say their lane (first match wins)."""
+    out = {}
+    for (name,) in db.query(Resume.name).filter(Resume.is_base.is_(True)).order_by(Resume.created_at).all():
+        for ln, rx in _RESUME_LANE:
+            if rx.search(name or "") and ln not in out:
+                out[ln] = name
+                break
+    return out
+
+
+def sponsor_flag(job: Job) -> str:
+    v = (job.h1b_verdict or "unknown").lower()
+    mark = {"likely": "H-1B ✓", "possible": "H-1B ~", "unlikely": "H-1B ✗"}.get(v, "H-1B ?")
+    if job.h1b_company_lca_count:
+        mark += f" {job.h1b_company_lca_count} LCA"
+    return mark
+
+
+def _posted(job: Job) -> Optional[datetime]:
+    ts = job.posted_at or job.discovered_at
+    if ts is not None and ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts
+
+
+def apply_list(db, limit: Optional[int] = None, now: Optional[datetime] = None) -> list:
+    """Today's apply list: new, posted in the last 48 h, US, fit at or above the threshold; best fit, then freshest."""
+    now = now or datetime.now(timezone.utc)
+    threshold = _int_setting(db, "fit_score_threshold", 60)
+    limit = limit or _int_setting(db, "nag_apply_target", 15)
+    posted = func.coalesce(Job.posted_at, Job.discovered_at)
+    return (db.query(Job).filter(Job.status == "new", Job.loc_country == "US", posted >= now - timedelta(hours=FRESH_HOURS),
+                                 Job.best_cv_score >= threshold)
+            .order_by(Job.best_cv_score.desc(), posted.desc()).limit(limit).all())
+
+
+def _age(job: Job, now: datetime) -> str:
+    ts = _posted(job)
+    if ts is None:
+        return "?"
+    hours = max(0, int((now - ts).total_seconds() // 3600))
+    return f"{hours}h" if hours < 48 else f"{hours // 24}d"
+
+
+def job_line(job: Job, resumes: dict, now: datetime) -> str:
+    ln = lane(job)
+    base = resumes.get(ln)
+    score = f"{round(job.best_cv_score)}" if job.best_cv_score is not None else "?"
+    e = lambda s: html.escape(str(s or ""), quote=False)
+    url = job.apply_url or job.url
+    head = f"<b>{e(job.company)}</b> · {e(job.title)}"
+    if url:
+        head = f'<a href="{html.escape(url, quote=True)}">{e(job.company)} · {e(job.title)}</a>'
+    return (f"{head}\n    {score} · {_age(job, now)} · {sponsor_flag(job)} · {ln} → "
+            f"{e(base) if base else '<i>no ' + e(ln) + ' base yet</i>'}")
+
+
+def _counts(db, today: date) -> dict:
+    from backend.curator import actions, followups
+    muse_due = len(followups.due_leads(db, today))
+    asks = actions.open_items(db, actions.VARAD, today)
+    outreach = actions.open_items(db, actions.MUSE, today, kinds=(actions.OUTREACH,))
+    return {"muse_due": muse_due, "asks": asks, "outreach": outreach,
+            "app_fu": [a for a in asks if a.kind == actions.APP_FOLLOW_UP]}
+
+
+MAX_ASK_BUTTONS = 8
+
+
+def morning_plan(db, today: Optional[date] = None, now: Optional[datetime] = None) -> tuple[str, Optional[dict]]:
+    """(HTML text, inline keyboard or None)."""
+    from backend.curator import actions
+    today = today or local_today()
+    now = now or datetime.now(timezone.utc)
+    target = _int_setting(db, "nag_apply_target", 15)
+    jobs = apply_list(db, target, now)
+    resumes = base_resumes_by_lane(db)
+    c = _counts(db, today)
+    lines = [f"☀️ <b>Plan · {today.strftime('%a %b %d')}</b>"]
+    lines.append(f"\n<b>Apply today</b> ({len(jobs)} fresh, target {target}): new, under {FRESH_HOURS}h, US, fit ≥ "
+                 f"{_int_setting(db, 'fit_score_threshold', 60)}")
+    if jobs:
+        lines += [f"{i}. {job_line(j, resumes, now)}" for i, j in enumerate(jobs, 1)]
+    else:
+        lines.append("Nothing fresh above the threshold. Search the boards yourself (past 24h).")
+    lines.append(f"\n<b>Follow-ups due</b>: Muse {c['muse_due']} lead{'s' if c['muse_due'] != 1 else ''} · "
+                 f"you {len(c['app_fu'])} application email{'s' if len(c['app_fu']) != 1 else ''}")
+    # agent asks first (each in full), then the application follow-up emails (one short line each)
+    asks = sorted(c["asks"], key=lambda a: a.kind == actions.APP_FOLLOW_UP)
+    kb_rows = []
+    if asks:
+        lines.append(f"\n<b>Open asks</b> ({len(asks)})")
+        for i, a in enumerate(asks, 1):
+            r = actions.row(db, a)
+            if a.kind == actions.APP_FOLLOW_UP:
+                rnd = "2nd" if (a.dedupe_key or "").endswith(":2") else "1st"
+                lines.append(f"{i}. ✉️ {rnd} follow-up email: {html.escape(r.get('company') or '?')} · "
+                             f"{html.escape((r.get('title') or '')[:60])}")
+            else:
+                label = actions.KIND_LABEL.get(a.kind, a.kind)
+                lines.append(f"{i}. <i>{html.escape(label)}</i>: {actions.ask_line(r)}")
+            if i <= MAX_ASK_BUTTONS:
+                kb_rows.append([{"text": f"✅ {i}", "callback_data": actions.CB_DONE + r["id"]},
+                                {"text": f"💤 {i}", "callback_data": actions.CB_SNOOZE + r["id"]}])
+        if len(asks) > MAX_ASK_BUTTONS:
+            lines.append(f"<i>Buttons for 1-{MAX_ASK_BUTTONS}; the rest on Today.</i>")
+    else:
+        lines.append("\n<b>Open asks</b>: none")
+    if c["outreach"]:
+        names = ", ".join(sorted({actions.row(db, o).get("company") or "?" for o in c["outreach"]})[:6])
+        lines.append(f"<b>Muse outreach waiting</b>: {len(c['outreach'])} job{'s' if len(c['outreach']) != 1 else ''} "
+                     f"({html.escape(names)})")
+    else:
+        lines.append("<b>Muse outreach waiting</b>: none")
+    if today.weekday() == 6:
+        lines.append("\n🗓 <b>Sunday</b>: run the weekly review with Claude (reply and interview rates by lane, "
+                     "résumé and source; adjust searches and targets).")
+    return "\n".join(lines), ({"inline_keyboard": kb_rows} if kb_rows else None)
+
+
+def scorecard_numbers(db, today: Optional[date] = None) -> dict:
+    from backend.curator import actions, followups
+    today = today or local_today()
+    start = day_start(today)
+    applied = db.query(Application).filter(Application.applied_at >= start).count()
+    req_q = db.query(Contact).filter(Contact.invited_on == today)
+    requests = req_q.count()
+    muse = Contact.source.like("agent:muse%")
+    requests_muse = req_q.filter(muse).count()
+    msg_q = db.query(Contact).filter(Contact.contacted_on == today, Contact.status == "messaged")
+    messages = msg_q.count()
+    messages_muse = msg_q.filter(muse).count()
+    follow_ups = db.query(Contact).filter(Contact.follow_up_sent_on == today).count()
+    replies = (db.query(Contact).filter(Contact.status.in_(("replied", "referral")),
+                                        Contact.last_action_at >= start).count())
+    emails = db.query(Application).filter(Application.last_email_received >= start).count()
+    asks = actions.open_items(db, actions.VARAD, today)
+    overdue_apps = [a for a in asks if a.kind == actions.APP_FOLLOW_UP and a.created_at is not None
+                    and followups.local_date(a.created_at) < today]
+    overdue_leads = len([c for c in followups.due_leads(db, today)
+                         if c.status in followups.ACTIVE and c.next_action_at is not None and c.next_action_at < today])
+    return {"applied": applied, "requests": requests, "requests_muse": requests_muse, "messages": messages,
+            "messages_muse": messages_muse, "follow_ups": follow_ups, "replies": replies, "emails": emails,
+            "open_asks": len(asks), "overdue_app_follow_ups": len(overdue_apps), "overdue_lead_follow_ups": overdue_leads,
+            "outreach_waiting": len(actions.open_items(db, actions.MUSE, today, kinds=(actions.OUTREACH,)))}
+
+
+def scorecard(db, today: Optional[date] = None) -> str:
+    today = today or local_today()
+    n = scorecard_numbers(db, today)
+    apply_t = _int_setting(db, "nag_apply_target", 15)
+    req_t = _int_setting(db, "nag_request_target", 20)
+    mark = lambda have, want: "✅" if have >= want else "❌"
+    lines = [f"🌙 <b>Scorecard · {today.strftime('%a %b %d')}</b>",
+             f"{mark(n['applied'], apply_t)} Applied {n['applied']}/{apply_t}",
+             f"{mark(n['requests'], req_t)} Connection requests {n['requests']}/{req_t} (Muse {n['requests_muse']})",
+             f"✉️ Messages {n['messages']} (Muse {n['messages_muse']}) · follow-ups {n['follow_ups']}",
+             f"💬 Replies {n['replies']} · application emails {n['emails']}",
+             f"🙋 Open asks {n['open_asks']} · Muse outreach waiting {n['outreach_waiting']}",
+             f"⏰ Overdue follow-ups: {n['overdue_lead_follow_ups']} leads, {n['overdue_app_follow_ups']} application emails"]
+    if n["applied"] < apply_t:
+        lines.append(f"{apply_t - n['applied']} applications short. The list is on Today.")
+    return "\n".join(lines)
+
+
+def daily_upkeep(db, today: Optional[date] = None) -> dict:
+    """What the lead scout used to do each morning plus the application follow-ups: close leads that ran out of
+    follow-ups, put due ones on today's list, raise application follow-up asks. Commits."""
+    from backend.curator import actions, followups
+    today = today or local_today()
+    due = followups.mark_due(db, today, commit=False)
+    new = actions.raise_app_follow_ups(db, today)
+    db.commit()
+    return {"lead_follow_ups_due": due, "app_follow_ups_raised": len(new)}

@@ -415,56 +415,31 @@ async def send_email_alert(data: dict):
 
 
 async def send_digest():
-    """Send daily digest. Returns True when a message went out, False when it was skipped
-    (Telegram off, or this account has no chat id) - QA F9 / T3-02."""
-    if not feature_on("telegram_digest"):
-        return False
-
-    chat_id, token = resolve_target()
-    if not chat_id:
-        return False
-
+    """Send the morning plan (curator/plan.py; it replaced the old digest counts). First does the day's
+    upkeep (lead follow-ups closed or put on the due list, application follow-up asks raised), whether or
+    not Telegram is on. Returns True when a message went out, False when it was skipped (Telegram off,
+    or this account has no chat id) - QA F9 / T3-02."""
+    from backend.curator import plan
     db = SessionLocal()
     try:
-        from backend.tz import day_start, local_today
-        today = local_today()
-        yesterday_start = day_start(today - timedelta(days=1))
-
-        # Count genuinely-new jobs: discovered in the window AND still untriaged
-        # (status='new') — excludes ones already saved/skipped/applied.
-        new_jobs = db.query(Job).filter(
-            Job.discovered_at >= yesterday_start,
-            Job.status == "new",
-        ).count()
-
-        # Strong matches (score >= threshold)
-        threshold = int(get_setting(db, "fit_score_threshold", "60"))
-
-        from sqlalchemy import text as sa_text
-        strong = db.query(Job).filter(
-            Job.discovered_at >= yesterday_start,
-        ).filter(sa_text(STRONG_MATCH_SQL).bindparams(threshold=threshold)).count()
-
-        active_statuses = ["applied", "interview"]
-        active_apps = db.query(Application).filter(Application.status.in_(active_statuses)).count()
-
-        responses = db.query(Application).filter(
-            Application.last_email_received >= yesterday_start,
-        ).count()
-
-        text = (
-            f"📊 <b>JobNavigator Daily — {today.strftime('%b %d')}</b>\n"
-            f"🆕 New jobs: {new_jobs}  |  ⭐ Strong matches: {strong}\n"
-            f"📬 Responses: {responses}  |  📋 Active apps: {active_apps}\n"
-        )
-
-        await _send_message(chat_id, text, **_bot(token))
+        try:
+            plan.daily_upkeep(db)
+        except Exception as e:      # the plan still goes out
+            logger.warning(f"daily upkeep failed: {e}")
+            db.rollback()
+        if not feature_on("telegram_digest"):
+            return False
+        chat_id, token = resolve_target()
+        if not chat_id:
+            return False
+        text, keyboard = plan.morning_plan(db)
+        await _send_message(chat_id, text, reply_markup=keyboard, **_bot(token))
 
         from backend.activity import log_activity
-        log_activity("telegram", f"Daily digest sent: {new_jobs} new jobs, {strong} strong matches", db=db)
+        jobs = text.count("\n    ")      # one detail line per job on the apply list
+        log_activity("telegram", f"Daily digest sent: morning plan, {jobs} jobs to apply to", db=db)
         db.commit()
         return True
-
     finally:
         db.close()
 
@@ -821,6 +796,21 @@ def _callback_account(callback_data: str):
     """The account that owns the job a button names (MT-6). The webhook is public (no
     session, only the bot's webhook secret), so the job is looked up across accounts; the
     webhook then checks it against the chat's account (MT-17)."""
+    from backend.curator.actions import CALLBACK_PREFIXES
+    for prefix in CALLBACK_PREFIXES:          # an ask's Done / Snooze: the account that owns the ask
+        if callback_data.startswith(prefix):
+            try:
+                item_id = uuid.UUID(callback_data[len(prefix):])
+            except ValueError:
+                return _MALFORMED
+            from backend.models.db import ActionItem
+            db = SessionLocal()
+            try:
+                row = (db.query(ActionItem.account_id).execution_options(jn_unscoped=True)
+                       .filter(ActionItem.id == item_id).first())
+                return row[0] if row else None
+            finally:
+                db.close()
     for prefix in _JOB_ACTIONS:
         if callback_data.startswith(prefix):
             try:
@@ -847,12 +837,14 @@ async def handle_callback(callback_data: str, message_id: int = None):
     if account is _MALFORMED:
         return "Unknown action"     # a job id that is not a UUID names no job
     chat_account = _chat_account.get()
-    if chat_account is not _NO_CHAT and callback_data.startswith(_JOB_ACTIONS):
+    from backend.curator.actions import CALLBACK_PREFIXES
+    if chat_account is not _NO_CHAT and callback_data.startswith(_JOB_ACTIONS + CALLBACK_PREFIXES):
         if chat_account is NOT_LINKED:
             return "This chat is not linked to a JobNavigator account."
         if account is None or account != chat_account:
-            logger.warning("Telegram button refused: job not in the chat's account")
-            return "That job is not in this chat's account."
+            logger.warning("Telegram button refused: item not in the chat's account")
+            return ("That ask is not in this chat's account." if callback_data.startswith(CALLBACK_PREFIXES)
+                    else "That job is not in this chat's account.")
     with (use_account(account) if account is not None else nullcontext()):
         return await _handle_callback(callback_data, message_id)
 
@@ -890,6 +882,19 @@ async def _handle_callback(callback_data: str, message_id: int = None):
                     db.add(app)
                 db.commit()
                 return "Marked as applied!"
+
+        else:
+            from backend.curator import actions
+            if callback_data.startswith(actions.CALLBACK_PREFIXES):
+                done = callback_data.startswith(actions.CB_DONE)
+                ref = callback_data[len(actions.CB_DONE if done else actions.CB_SNOOZE):]
+                try:
+                    item = actions.get_item(db, ref)
+                except actions.ActionError:
+                    return "That ask is gone."
+                actions.resolve(db, item, "done" if done else "snooze", days=1)
+                db.commit()
+                return "Done ✓" if done else "Snoozed until tomorrow"
 
         return "Unknown action"
     finally:
