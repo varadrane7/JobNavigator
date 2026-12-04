@@ -15,7 +15,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 
 from backend.models.db import Application, Contact, Job, Resume
 from backend.tz import day_start, local_today
@@ -80,7 +80,8 @@ def _posted(job: Job) -> Optional[datetime]:
 def apply_list(db, limit: Optional[int] = None, now: Optional[datetime] = None) -> list:
     """Today's apply list: new, posted in the last 48 h, US, fit at or above the threshold; best fit, then freshest.
     Postings a visa holder cannot take (no sponsorship, citizenship or clearance required) are left out (course
-    rule: skip "no sponsorship" postings)."""
+    rule: skip "no sponsorship" postings). Companies with no sponsor record (H-1B unlikely) come after every other
+    job, in the same fit order among themselves (course rule: target sponsors)."""
     from backend.curator.scoring import jd_blocker
     now = now or datetime.now(timezone.utc)
     threshold = _int_setting(db, "fit_score_threshold", 60)
@@ -88,7 +89,8 @@ def apply_list(db, limit: Optional[int] = None, now: Optional[datetime] = None) 
     posted = func.coalesce(Job.posted_at, Job.discovered_at)
     rows = (db.query(Job).filter(Job.status == "new", Job.loc_country == "US", posted >= now - timedelta(hours=FRESH_HOURS),
                                  Job.best_cv_score >= threshold)
-            .order_by(Job.best_cv_score.desc(), posted.desc()).limit(limit * 4).all())
+            .order_by(case((Job.h1b_verdict == "unlikely", 1), else_=0), Job.best_cv_score.desc(), posted.desc())
+            .limit(limit * 4).all())
     return [j for j in rows if not jd_blocker(j.description or "")][:limit]
 
 

@@ -259,3 +259,73 @@ def test_the_apply_list_skips_postings_a_visa_holder_cannot_take(test_db):
          description="Build APIs in Python.", external_id="op")
     names = [j.company for j in plan.apply_list(test_db, now=now)]
     assert names == ["Open"]
+
+
+# ── REST: asks, the curator switch, Undo of Applied ─────────────────────────
+
+def test_rest_create_and_list_asks(api_client, test_db):
+    j = _job(test_db)
+    r = api_client.post("/api/actions", json={"kind": "send_email", "text": "Email Asha the résumé",
+                                              "job_id": str(j.short_id or j.id), "attachments": ["cv.pdf"],
+                                              "agent": "muse"})
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["status"] == "open" and body["agent"] == "muse" and body["company"] == "Acme"
+    assert api_client.post("/api/actions", json={"kind": "fax", "text": "x"}).status_code == 422
+    assert api_client.post("/api/actions", json={"kind": "other", "text": "x", "job_id": "999999"}).status_code == 404
+    listed = api_client.get("/api/actions", params={"status": "open"}).json()
+    assert listed["total"] == 1 and listed["asks"][0]["id"] == body["id"]
+    api_client.post(f"/api/actions/{body['id']}/resolve", json={"action": "done"})
+    assert api_client.get("/api/actions").json()["total"] == 0
+    assert api_client.get("/api/actions", params={"status": "done"}).json()["total"] == 1
+
+
+def test_today_says_whether_the_curator_runs(api_client, test_db):
+    put_setting(test_db, "curate_cron", "")
+    test_db.commit()
+    assert api_client.get("/api/curator/today").json()["curator_on"] is False
+    put_setting(test_db, "curate_cron", "30 4 * * *")
+    test_db.commit()
+    assert api_client.get("/api/curator/today").json()["curator_on"] is True
+
+
+def test_undoing_applied_takes_back_the_untouched_outreach_task(test_db):
+    j = _job(test_db)
+    a = Application(job_id=j.id, status="applied")
+    test_db.add(a)
+    test_db.commit()
+    assert test_db.query(ActionItem).filter(ActionItem.kind == "outreach").count() == 1
+    test_db.delete(a)
+    test_db.commit()
+    assert test_db.query(ActionItem).filter(ActionItem.kind == "outreach").count() == 0
+
+
+def test_muse_over_rest_queue_and_complete(api_client, test_db):
+    j = _job(test_db, company="Stripe", description="Join the Payments Platform team.")
+    test_db.add(Application(job_id=j.id, status="applied"))
+    test_db.commit()
+    q = api_client.get("/api/muse/queue").json()
+    task = q["outreach_tasks"]["tasks"][0]
+    assert task["company"] == "Stripe" and "invites" in q and "follow_ups_due" in q
+    lead = api_client.post("/api/contacts", json={"name": "HM", "company": "Stripe", "job_id": str(j.id),
+                                                  "status": "requested", "agent": "muse"}).json()
+    lead_id = (lead[0] if isinstance(lead, list) else lead)["id"]
+    r = api_client.post(f"/api/muse/outreach/{task['id']}/complete", json={"lead_ids": [lead_id], "note": "HM"})
+    assert r.status_code == 200 and r.json()["status"] == "done" and r.json()["lead_ids"] == [lead_id]
+    assert api_client.get("/api/muse/queue").json()["outreach_tasks"]["total"] == 0
+    assert api_client.post("/api/muse/outreach/not-an-id/complete", json={}).status_code == 404
+
+
+def test_companies_with_no_sponsor_record_come_last(test_db):
+    from backend.curator import plan
+    put_setting(test_db, "fit_score_threshold", "80")
+    test_db.commit()
+    now = datetime.now(timezone.utc)
+    _job(test_db, company="Maven", title="SWE", loc_country="US", best_cv_score=95, posted_at=now,
+         h1b_verdict="unlikely", external_id="m")
+    _job(test_db, company="Spons", title="SWE", loc_country="US", best_cv_score=85, posted_at=now,
+         h1b_verdict="likely", external_id="s")
+    _job(test_db, company="Unk", title="SWE", loc_country="US", best_cv_score=82, posted_at=now, external_id="u")
+    _job(test_db, company="Nope", title="SWE", loc_country="US", best_cv_score=90, posted_at=now,
+         h1b_verdict="unlikely", external_id="n")
+    assert [j.company for j in plan.apply_list(test_db, now=now)] == ["Spons", "Unk", "Maven", "Nope"]

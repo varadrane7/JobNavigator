@@ -5,6 +5,7 @@ import { useToasts, ToastStack } from '../Toast'
 import { Button, Card, HeaderRow, Helper, Label, Link, Meter, Mono, PageTitle, Select, Tag, Heading, Notice, Spinner, scoreTone } from '../ui'
 import { agoShort, tzDateKey, TZ_SHORT } from '../time'
 import { fetchRunOutcome, runFailed, runFailureReason } from '../hooks'
+import TailorPanel from './TailorPanel'
 import '../theme.css'
 
 // Today: the daily curator's ranked Top list (backend/curator), the people to
@@ -105,17 +106,18 @@ const ASK_LABEL = { send_resume: 'Send résumé', send_email: 'Send email', repl
 
 // The morning plan (backend/curator/plan.py, also sent to Telegram at 9): open asks from Muse and the
 // app, today's fresh apply list with sponsor record and base résumé, and the outreach waiting for Muse.
-function MorningPlan({ plan, onResolve }) {
+function MorningPlan({ plan, onResolve, onApplied, onSkip, onTailor }) {
   if (!plan) return null
   const { apply = [], asks = [], outreach = [] } = plan
   return (
     <section style={{ width: '100%', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
       <div style={{ flex: '2 1 560px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
         <Heading strong={600} size={16}>Fresh to apply · {apply.length}</Heading>
-        <Helper size="xs">New, under 48 hours, US, at or above the fit threshold; best fit first, then freshest.</Helper>
+        <Helper size="xs">Apply in this order: new, under 48 hours, US, at or above the fit threshold; best fit first, then freshest.</Helper>
         {apply.length === 0 && <Helper>Nothing fresh above the threshold right now.</Helper>}
-        {apply.map((j) => (
+        {apply.map((j, i) => (
           <Card key={j.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 14px', minWidth: 0 }}>
+            <Mono size="lg" style={{ flex: '0 0 24px', textAlign: 'right' }}>{i + 1}</Mono>
             <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column' }}>
               <Link href={j.url} target="_blank" rel="noreferrer" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{j.title}</Link>
               <Helper size="xs" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -124,6 +126,9 @@ function MorningPlan({ plan, onResolve }) {
             </div>
             {j.score != null && <Tag tone={scoreTone(j.score)} title="Best résumé fit">{Math.round(j.score)}</Tag>}
             <Tag tone={j.h1b_verdict === 'likely' ? 'good' : j.h1b_verdict === 'unlikely' ? 'warn' : 'neutral'} title="Sponsor record (H-1B data)">{j.sponsor}</Tag>
+            <Button size="xs" variant="ai" onClick={() => onTailor(j)} title="Pick-only tailoring from the point bank">Tailor</Button>
+            <Button size="xs" variant="primary" onClick={() => onApplied(j)}>Applied</Button>
+            <Button size="xs" variant="ghost" onClick={() => onSkip(j)}>Skip</Button>
           </Card>
         ))}
       </div>
@@ -167,6 +172,34 @@ export default function Today() {
     api.get('/plan/today').then(({ data }) => setPlan(data)).catch(() => setPlan(null))
   }, [])
   useEffect(() => { loadPlan() }, [loadPlan])
+  const [tailorJob, setTailorJob] = useState(null)
+  // Applied / Skip on the fresh list: the same PATCH as the Feed (Applied creates the Application, which queues
+  // Muse's outreach task), the job leaves the list, and Undo puts it back like the Feed's Undo does.
+  const dropFromPlan = (j) => setPlan((p) => (p ? { ...p, apply: p.apply.filter((x) => x.id !== j.id) } : p))
+  const planUndo = (j, msg, created) => push({ kind: 'undo', msg, action: 'Undo', onAction: async () => {
+    try {
+      if (created?.appId) await api.delete(`/applications/${created.appId}`)
+      if (created?.coId) await api.delete(`/companies/${created.coId}`)
+      await api.patch(`/jobs/${j.id}`, { status: 'new', saved: false })
+      loadPlan()
+      window.dispatchEvent(new CustomEvent('jn:counts-changed'))
+    } catch { push({ kind: 'error', msg: `Couldn't undo that — "${j.title}" is unchanged` }); loadPlan() }
+  } })
+  const applyPlanJob = async (j) => {
+    try {
+      const { data: res } = await api.patch(`/jobs/${j.id}`, { status: 'applied' })
+      dropFromPlan(j)
+      window.dispatchEvent(new CustomEvent('jn:counts-changed'))
+      planUndo(j, `Applied to "${j.title}"`, { appId: res?.created_application_id || null, coId: res?.created_company_id || null })
+    } catch { push({ kind: 'error', msg: `Couldn't update "${j.title}"` }) }
+  }
+  const skipPlanJob = async (j) => {
+    try {
+      await api.patch(`/jobs/${j.id}`, { status: 'skip', saved: false })
+      dropFromPlan(j)
+      planUndo(j, `Skipped "${j.title}"`)
+    } catch { push({ kind: 'error', msg: `Couldn't update "${j.title}"` }) }
+  }
   const resolveAsk = async (a, action) => {
     try {
       await api.post(`/actions/${a.id}/resolve`, { action, days: 1 })
@@ -254,6 +287,7 @@ export default function Today() {
   const doneContacts = useMemo(() => allContacts.filter((c) => CONTACT_DONE.has(c.status)).sort(byJob),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [allContacts, pos])
+  const curatorOn = data?.curator_on !== false     // older backends send nothing: keep the list
   const dayOpts = useMemo(() => {
     const ds = new Set([tzDateKey(), ...(data?.days || [])])
     return [...ds].sort().reverse().map((d) => [d, d === tzDateKey() ? `Today · ${d}` : d])
@@ -264,22 +298,25 @@ export default function Today() {
       <HeaderRow as="header" variant="screen" align="flex-end" style={{ gap: 18 }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
           <PageTitle>Today</PageTitle>
-          <Helper>{allJobs.length ? `${allJobs.length} picks · ${applied} applied · ${allContacts.length} people · ranked in ${TZ_SHORT}` : 'The curator runs every morning and saves the best jobs here'}</Helper>
+          <Helper>{curatorOn
+            ? (allJobs.length ? `${allJobs.length} picks · ${applied} applied · ${allContacts.length} people · ranked in ${TZ_SHORT}` : 'The curator runs every morning and saves the best jobs here')
+            : `Fresh jobs to apply to, asks for you and Muse's outreach · ${TZ_SHORT}`}</Helper>
         </div>
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10 }}>
           {due ? <Button variant="ghost" onClick={() => navigate('/people')} title="People whose next step is due">{due} network action{due === 1 ? '' : 's'} due</Button> : null}
-          <Select value={day} options={dayOpts} onPick={setDay} width="170px" ariaLabel="Day" />
-          <Button variant="ai" busy={running} onClick={runNow} disabled={running}>{running ? 'Curating…' : 'Run now'}</Button>
+          {curatorOn && <Select value={day} options={dayOpts} onPick={setDay} width="170px" ariaLabel="Day" />}
+          {curatorOn && <Button variant="ai" busy={running} onClick={runNow} disabled={running}>{running ? 'Curating…' : 'Run now'}</Button>}
         </div>
       </HeaderRow>
 
       <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '16px 30px 40px', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
         {err && <Notice tone="bad" style={{ width: '100%' }}>{err}</Notice>}
-        <MorningPlan plan={plan} onResolve={resolveAsk} />
+        <MorningPlan plan={plan} onResolve={resolveAsk} onApplied={applyPlanJob} onSkip={skipPlanJob} onTailor={setTailorJob} />
         {!data && !err && <Spinner />}
         {data && (
           <>
-            <section style={{ flex: '2 1 560px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {/* the curator's ranked list: hidden while the curator is off (curate_cron empty) */}
+            {curatorOn && <section style={{ flex: '2 1 560px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Heading strong={600} size={16}>{sort === 'rank' ? 'Apply in this order' : 'Jobs'}</Heading>
                 {allJobs.length > 0 && (
@@ -298,8 +335,8 @@ export default function Today() {
                   {doneJobs.map((j) => <JobCard key={j.id} j={j} onStatus={setJobStatus} onCoverLetter={openCoverLetter} />)}
                 </>
               )}
-            </section>
-            <section style={{ flex: '1 1 340px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            </section>}
+            {(curatorOn || allContacts.length > 0) && <section style={{ flex: '1 1 340px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
               <Heading strong={600} size={16}>People to contact</Heading>
               {jobContacts.length === 0 && <Helper>Nobody found for {day} yet.</Helper>}
               {contacts.map((c) => <ContactCard key={c.id} c={c} job={jobById[c.job_id]} onStatus={setContactStatus} push={push} />)}
@@ -316,10 +353,11 @@ export default function Today() {
                   {doneContacts.map((c) => <ContactCard key={c.id} c={c} job={jobById[c.job_id]} onStatus={setContactStatus} push={push} />)}
                 </>
               )}
-            </section>
+            </section>}
           </>
         )}
       </div>
+      {tailorJob && <TailorPanel job={tailorJob} onClose={() => setTailorJob(null)} pushToast={push} />}
       <ToastStack toasts={toasts} onClose={dismiss} />
     </div>
   )
