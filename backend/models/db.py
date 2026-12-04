@@ -717,6 +717,36 @@ def revert_transition(app, back_to: str) -> bool:
 
 
 # ── Scrape Log ───────────────────────────────────────────────────────────────
+class ActionItem(AccountScoped, Base):
+    """One thing to do that the app tracks until someone says it is done (curator/actions.py).
+
+    `owner` "varad": an "Ask Varad" item, a step only the user can take (send a résumé, an email with
+    attachments, decide a reply; raised by an agent through the connector), or an application follow-up
+    email the app raises itself. `owner` "muse": an outreach task for the LinkedIn agent, queued when an
+    application moves to applied (find the hiring manager, the recruiter and 1-2 peers or alumni).
+    A snoozed item is open again on `snoozed_until`."""
+    __tablename__ = "action_items"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner = Column(String(16), nullable=False, default="varad")      # varad | muse
+    kind = Column(String(32), nullable=False)       # send_resume | send_email | reply_decision | other | app_follow_up | outreach
+    status = Column(String(16), nullable=False, default="open", index=True)   # open | snoozed | done
+    text = Column(Text, nullable=True)
+    lead_id = Column(UUID(as_uuid=True), ForeignKey("contacts.id", ondelete="SET NULL"), nullable=True)
+    job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True, index=True)
+    application_id = Column(UUID(as_uuid=True), ForeignKey("applications.id", ondelete="SET NULL"), nullable=True)
+    resume_name = Column(String, nullable=True)
+    attachments = Column(JSON, nullable=True)       # ["résumé.pdf", ...]: names only, never files
+    link = Column(String, nullable=True)            # LinkedIn thread or profile
+    agent = Column(String(40), nullable=True)       # who raised it (muse), None = the app
+    dedupe_key = Column(String, nullable=True, index=True)   # outreach:<job id>, app_follow_up:<application id>:<n>
+    lead_ids = Column(JSON, nullable=True)          # leads an outreach task produced
+    result = Column(Text, nullable=True)            # what was done (a note from whoever closed it)
+    snoozed_until = Column(Date, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    done_at = Column(DateTime(timezone=True), nullable=True)
+
+
 class ScrapeLog(AccountScoped, Base):
     __tablename__ = "scrape_log"
     __table_args__ = (Index("ix_scrape_log_acct_company", "account_id", "company_id"),)   # QA F9 / T6-01
@@ -1060,6 +1090,19 @@ def create_tables():
             "ALTER TABLE searches ADD COLUMN IF NOT EXISTS exclude_active_companies BOOLEAN DEFAULT FALSE"
         ))
         conn.commit()
+
+
+# ── Applied -> outreach task ────────────────────────────────────────────────
+# An application that moves to applied (any path: the dashboard, the extension, the connector,
+# a Telegram button) queues an outreach task for the LinkedIn agent (curator/actions.py).
+# Registered before the scoping listener, so the new task is stamped with the account too.
+from sqlalchemy.orm import Session as _ActionsSession  # noqa: E402
+
+
+@event.listens_for(_ActionsSession, "before_flush")
+def _queue_outreach_on_applied(session, flush_context, instances):
+    from backend.curator.actions import queue_outreach_for_flush
+    queue_outreach_for_flush(session)
 
 
 # ── Account scoping listeners (MT-2) ─────────────────────────────────────────

@@ -45,10 +45,12 @@ machine `http://localhost/mcp` works too. A token is shown once and lasts a year
 | `list_hiring_posts` | Fresh LinkedIn hiring posts on the Emails screen (see [HIRING_POSTS.md](HIRING_POSTS.md)) |
 | `add_hiring_post`, `update_hiring_post` | Only with **update** access: add a hiring post an agent found, or mark one emailed or skipped |
 | `update_lead`, `add_lead`, `update_application`, `log_note` | Only with **update** access: a journal note, lead status, notes and drafts, new or already-contacted people, application status and notes |
+| `list_asks`, `muse_queue` | Asks waiting for the user; an outreach agent's queue: outreach tasks from applied jobs, lead follow-ups due, the invite budget |
+| `ask_varad`, `resolve_ask`, `complete_outreach` | Only with **update** access: raise an ask (pushed to Telegram with Done / Snooze), close or snooze one, close an outreach task with the leads it produced |
 
 Lists are short rows with ids; a `get_` tool returns one item in full, so an answer costs few
 tokens. A connection sees one account's data. It cannot change settings, run scrapes, send
-anything, delete anything, or read demographics answers.
+anything (an ask only reaches the user's own Telegram), delete anything, or read demographics answers.
 
 ## Logging people other agents contact
 
@@ -98,6 +100,33 @@ curl -s https://jobs.example.com/api/contacts -H "X-API-Key: <install key>" \
 
 A token belongs to one profile. To log people on a second profile, make the token while that
 profile is the one open in the dashboard.
+
+## Asks and the outreach queue
+
+An outreach agent (for example one working LinkedIn) never handles files or sends email. When a
+step needs the user, it raises an **ask**; the user gets it on Telegram at once with **Done** and
+**Snooze 1 day** buttons, and sees it on Today and in the 9:00 morning plan.
+
+| Tool | Arguments |
+| --- | --- |
+| `ask_varad` | `kind` (`send_resume`, `send_email`, `reply_decision`, `other`) and `text` (required); `lead_id`, `job_id` (id or number), `resume` (name), `attachments` (list of file names), `link` (LinkedIn thread or profile), `agent` |
+| `list_asks` | `status` (`open` by default, `snoozed`, `done`, `all`), `limit` |
+| `resolve_ask` | `ask_id`, `action` (`done` or `snooze`), `days` (1-30, default 1), `note` |
+| `muse_queue` | `limit` |
+| `complete_outreach` | `task_id`; `lead_ids` (the leads logged for it), `note`, `skip` (nobody suitable found) |
+
+The app raises two things itself. When an application moves to **applied** (from the dashboard,
+the extension, a Telegram button or `update_application`), an **outreach task** for its job goes on
+`muse_queue`, with the company, title, link, and the team and keywords from the posting: find the
+hiring manager, the recruiter on the role and 1-2 peers or alumni (2-4 people), log each with
+`add_lead` and `job_id`, then `complete_outreach`. When an application has had no reply for 5-7
+business days, and again at 14, an `app_follow_up` ask reminds the user to email a follow-up.
+
+Follow-ups on leads run on the install's schedule (`followup_days`, `followup_max`,
+`followup_close_after_days`; this install: 7, 14 and 21 days, then closed a week later). A message
+to an accepted connection gets at most 2. Recording a request or message with `add_lead` or
+`update_lead` sets the lead's `next_action_at` to its first follow-up; `update_lead` with
+`follow_up_sent=true` moves it to the next. Leads due today are in `muse_queue`.
 
 ## Disconnect
 

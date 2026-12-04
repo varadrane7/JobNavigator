@@ -556,7 +556,8 @@ def update_lead(db, args):
             invites.mark_invited(c, status)
             followups.on_status_change(c, status, sched=followups.schedule(db))
             if "next_action_at" not in args:
-                c.next_action_at = local_today() + timedelta(days=_SNOOZE_DAYS) if status == "snoozed" else None
+                c.next_action_at = (local_today() + timedelta(days=_SNOOZE_DAYS) if status == "snoozed"
+                                    else c.next_action_at if status in followups.ACTIVE else None)
     if args.get("follow_up_sent"):      # a follow-up went out: counts toward followup_max, not toward the invite cap
         try:
             followups.record_sent(c, followups.schedule(db))
@@ -627,6 +628,83 @@ def update_application(db, args):
     a.updated_at = utcnow()
     db.commit()
     return get_application(db, {"application_id": str(a.id)})
+
+
+# ── Ask Varad and Muse's queue (curator/actions.py) ─────────────────────────
+
+def _action(db, ref, what="ask_id"):
+    from backend.curator import actions
+    try:
+        return actions.get_item(db, ref)
+    except actions.ActionError as exc:
+        raise ToolError(f"{what}: {exc}")
+
+
+def ask_varad(db, args):
+    from backend.curator import actions
+    data = dict(args)
+    if data.get("job_id"):
+        data["job"] = _job(db, data["job_id"])
+    try:
+        item = actions.create_ask(db, data)
+    except actions.ActionError as exc:
+        raise ToolError(str(exc))
+    db.commit()
+    pushed = actions.push_ask_sync(db, item)
+    return {**actions.row(db, item), "sent_to_telegram": pushed}
+
+
+def list_asks(db, args):
+    from backend.curator import actions
+    from backend.models.db import ActionItem
+    status = args.get("status") or "open"
+    if status == "open":
+        items = actions.open_items(db, actions.VARAD)
+    else:
+        q = db.query(ActionItem).filter(ActionItem.owner == actions.VARAD)
+        if status != "all":
+            q = q.filter(ActionItem.status == status)
+        items = q.order_by(ActionItem.created_at.desc()).limit(_limit(args, 20)).all()
+    items = items[:_limit(args, 20)]
+    return {"total": len(items), "asks": [actions.row(db, i) for i in items]}
+
+
+def resolve_ask(db, args):
+    from backend.curator import actions
+    item = _action(db, args.get("ask_id"))
+    if item.owner != actions.VARAD:
+        raise ToolError("ask_id is not an ask (use complete_outreach for outreach tasks)")
+    try:
+        actions.resolve(db, item, args.get("action"), args.get("days", 1), args.get("note"))
+    except actions.ActionError as exc:
+        raise ToolError(str(exc))
+    db.commit()
+    return actions.row(db, item)
+
+
+def muse_queue(db, args):
+    from backend.curator import actions, followups
+    plan = invites.plan(db)
+    carried = set(plan["carried"])
+    tasks = actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))
+    due = [c for c in followups.due_leads(db) if c.id not in carried]
+    limit = _limit(args, 20)
+    return {"outreach_tasks": {"total": len(tasks), "instructions": actions.OUTREACH_TEXT,
+                               "tasks": [actions.row(db, t, full=True) for t in tasks[:limit]]},
+            "follow_ups_due": {"total": len(due), "leads": [_lead_row(c) for c in due[:limit]]},
+            "open_asks_for_varad": len(actions.open_items(db, actions.VARAD)),
+            "invites": _invites(db)}
+
+
+def complete_outreach(db, args):
+    from backend.curator import actions
+    item = _action(db, args.get("task_id"), "task_id")
+    try:
+        actions.complete_outreach(db, item, args.get("lead_ids"), args.get("note"), bool(args.get("skip")))
+    except actions.ActionError as exc:
+        raise ToolError(str(exc))
+    db.commit()
+    return actions.row(db, item)
 
 
 # ── Hiring posts (the Emails screen) ─────────────────────────────────────────
@@ -802,6 +880,39 @@ TOOLS: tuple[Tool, ...] = (
                   "append_note": {"type": "string"}, "next": {"type": "string"},
                   "next_date": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"}},
                  ["application_id"]), update_application, write=True, title="Update an application"),
+    Tool("ask_varad", "Ask Varad to do something only he can do, and push it to his Telegram at once with Done and "
+         "Snooze buttons: kind send_resume (send a résumé to someone on LinkedIn), send_email (an email, with "
+         "attachments), reply_decision (a reply needs his decision), other. text says exactly what to do and why. "
+         "Give lead_id or job_id when it is about one, resume (the résumé's name) and attachments (file names) when "
+         "files are involved, link (the LinkedIn thread or profile), and agent (your name). Never send files yourself.",
+         _schema({"kind": {"type": "string", "enum": ["send_resume", "send_email", "reply_decision", "other"]},
+                  "text": {"type": "string", "maxLength": 2000}, "lead_id": {"type": "string"},
+                  "job_id": {"type": "string", "description": "A job's id or number"},
+                  "resume": {"type": "string", "description": "The résumé to send, by name"},
+                  "attachments": {"type": "array", "items": {"type": "string"}},
+                  "link": {"type": "string", "description": "LinkedIn thread or profile URL"},
+                  "agent": {"type": "string"}}, ["kind", "text"]),
+         ask_varad, write=True, title="Ask Varad"),
+    Tool("list_asks", "Asks waiting for Varad (open by default; status done, snoozed or all for others), including "
+         "the application follow-up emails the app raises after 5-7 and 14 business days with no reply.",
+         _schema({"status": {"type": "string", "enum": ["open", "snoozed", "done", "all"]}, "limit": _LIMIT}),
+         list_asks, title="List asks"),
+    Tool("resolve_ask", "Close an ask (action done) or put it off (action snooze, days 1-30, default 1); note says "
+         "what happened. Only when Varad really did it or asked you to snooze it.",
+         _schema({"ask_id": {"type": "string"}, "action": {"type": "string", "enum": ["done", "snooze"]},
+                  "days": {"type": "integer", "minimum": 1, "maximum": 30}, "note": {"type": "string"}},
+                 ["ask_id", "action"]), resolve_ask, write=True, title="Resolve an ask"),
+    Tool("muse_queue", "Muse's work queue: outreach tasks (one per application Varad marked applied: job, company, "
+         "title, link, team and keywords from the posting; find the hiring manager, the recruiter on the role and "
+         "1-2 peers or NJIT alumni, 2-4 people), the leads whose follow-up is due today (weekly x 3; an accepted "
+         "connection that never answered gets 2), the number of asks open for Varad, and today's invite budget.",
+         _schema({"limit": _LIMIT}), muse_queue, title="Muse's queue"),
+    Tool("complete_outreach", "Close an outreach task from muse_queue once its people are logged (add_lead with "
+         "job_id): lead_ids are the leads you created or used; note says what you did. skip=true when nobody "
+         "suitable could be found.",
+         _schema({"task_id": {"type": "string"}, "lead_ids": {"type": "array", "items": {"type": "string"}},
+                  "note": {"type": "string"}, "skip": {"type": "boolean"}}, ["task_id"]),
+         complete_outreach, write=True, title="Complete an outreach task"),
     Tool("list_hiring_posts", "Fresh LinkedIn hiring posts on the Emails screen, newest first, as short rows: "
          "company, poster, email if known, summary, likes and age. fresh=true keeps posts under a day old. Filter by "
          "status (new, emailed, skipped), text, or the last N hours.",
@@ -828,7 +939,9 @@ INSTRUCTIONS = (
     "(add_hiring_post). List tools return short rows with ids; "
     "call a get tool with an id for the full item. Call overview first for questions about progress. Before "
     "drafting outreach in the user's voice, read get_profile and the lead (get_lead). Change a lead's status "
-    "only after the step was really taken."
+    "only after the step was really taken. An outreach agent works from muse_queue, logs every person with "
+    "add_lead and every step with update_lead, and raises steps only the user can take (files, emails, "
+    "decisions) with ask_varad."
 )
 
 
@@ -840,7 +953,7 @@ def listing(can_write: bool) -> list:
         out.append({"name": t.name, "title": t.title or t.name, "description": t.description,
                     "inputSchema": t.schema,
                     "annotations": {"title": t.title or t.name, "readOnlyHint": not t.write,
-                                    "destructiveHint": False, "idempotentHint": not t.write or t.name not in ("add_lead", "log_note", "add_hiring_post"),
+                                    "destructiveHint": False, "idempotentHint": not t.write or t.name not in ("add_lead", "log_note", "add_hiring_post", "ask_varad"),
                                     "openWorldHint": False}})
     return out
 

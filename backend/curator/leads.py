@@ -150,7 +150,8 @@ def log_lead(db, data: dict, default_source: str = "api") -> tuple[Contact, bool
             followups.on_status_change(lead, status, contacted_on, followups.schedule(db))
             lead.last_action_at = (datetime.combine(contacted_on, time(12), tzinfo=timezone.utc)
                                    if contacted_on else utcnow())
-            lead.next_action_at = None     # the scout's follow-up pass sets the next one
+            if status not in followups.ACTIVE:     # a sequence keeps the first follow-up's day on_status_change set
+                lead.next_action_at = None
     if next_action_at is not None:
         lead.next_action_at = next_action_at
     return lead, created

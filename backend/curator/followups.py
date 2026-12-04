@@ -1,4 +1,5 @@
-"""Follow-ups: two nudges at day 4 and day 9 after the first contact, then a wait, then stop.
+"""Follow-ups: nudges on set days after the first contact (default 4 and 9; this install runs the course cadence,
+weekly x 3: followup_days 7,14,21, followup_max 3), then a wait, then stop.
 
 A lead with an open request (`requested`) or a message sent (`messaged`) and no answer is due for follow-up n
 when n-1 follow-ups have been sent and `followup_days[n-1]` days have passed since the first contact. After
@@ -8,7 +9,9 @@ sets) with `message_stage` "closed_no_reply", and it stops appearing as due. A l
 older than the last follow-up day plus the close wait is closed the same way without further follow-ups
 (that is how leads already open before this schedule existed enter it, with no flood on the first day).
 A reply, an acceptance or any other move out of requested/messaged stops the sequence (acceptance leads to
-the after-acceptance message instead, due the day it is accepted). Sending is by hand, so a follow-up is
+the after-acceptance message instead, due the day it is accepted). A message to an accepted connection gets at
+most ACCEPTED_MAX (2) follow-ups. Entering a sequence and recording a follow-up set `next_action_at` to the day
+the next follow-up is due, so the lead's date always says when it comes up. Sending is by hand, so a follow-up is
 recorded with `record_sent`; it never touches `invited_on`, so follow-ups do not count against the invite cap.
 
 Reading never writes: `info`, `is_due` and `due_leads` are pure, so the Due list and the read-only tools
@@ -114,6 +117,25 @@ def anchor(c: Contact) -> Optional[date]:
     return local_date(c.last_action_at) or c.found_on
 
 
+ACCEPTED_MAX = 2     # an accepted connection that was messaged and never answered gets at most 2 follow-ups
+
+
+def sequence_length(c: Contact, count: int) -> int:
+    """Follow-ups this lead gets: the schedule's, but at most ACCEPTED_MAX after a message to an accepted
+    connection (a lead that was invited and is now messaged)."""
+    if c.status == "messaged" and c.invited_on is not None:
+        return min(count, ACCEPTED_MAX)
+    return count
+
+
+def next_due(c: Contact, sched: Optional[Schedule] = None, today: Optional[date] = None) -> Optional[date]:
+    """The date the lead's next follow-up is due, or None (not in a sequence, all sent, or closed). Pure."""
+    i = info(c, today, sched)
+    if not i or i.get("closed") or i.get("waiting") or not i.get("due_on"):
+        return None
+    return date.fromisoformat(i["due_on"])
+
+
 def info(c: Contact, today: Optional[date] = None, sched: Optional[Schedule] = None) -> Optional[dict]:
     """The follow-up state of a lead, or None when it is not in a sequence (not requested/messaged, or
     follow-ups are off). {"n", "of", "due", "due_on", "label"} while follow-ups remain;
@@ -121,6 +143,7 @@ def info(c: Contact, today: Optional[date] = None, sched: Optional[Schedule] = N
     if c.status not in ACTIVE:
         return None
     count, days, close_after = (sched or DEFAULT_SCHEDULE)[:3]
+    count = sequence_length(c, count)
     if count <= 0:
         return None
     start = anchor(c)
@@ -208,6 +231,8 @@ def on_status_change(c: Contact, new_status: Optional[str], on: Optional[date] =
     if new_status in ACTIVE or new_status in ("connected", "new"):
         c.message_draft = None            # a draft written for the earlier stage is stale
     c.message_stage = next_stage(c, sched)
+    if new_status in ACTIVE:              # the first follow-up's day, so the lead shows when it is due
+        c.next_action_at = next_due(c, sched)
 
 
 def previous_text(c: Contact) -> Optional[str]:
@@ -238,7 +263,7 @@ def record_sent(c: Contact, sched: Optional[Schedule] = None, today: Optional[da
     c.follow_ups_sent = sent + 1
     c.follow_up_sent_on = today
     c.last_action_at = utcnow()
-    c.next_action_at = None
+    c.next_action_at = next_due(c, sched, today)      # the next one, or None after the last
     if c.message_draft:
         c.last_sent_text = c.message_draft
     c.message_draft = None

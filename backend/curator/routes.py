@@ -126,6 +126,42 @@ def today(day: Optional[date] = None, db: Session = Depends(get_db)):
             "jobs": [_job_out(j, resume_ids, resumes, general_id, tailored) for j in jobs], "contacts": [_contact_out(c, **ctx) for c in contacts]}
 
 
+@router.get("/plan/today", summary="The morning plan's lists: apply list, open asks, Muse's outreach queue")
+def plan_today(db: Session = Depends(get_db)):
+    from datetime import datetime, timezone
+    from backend.curator import actions, plan
+    now = datetime.now(timezone.utc)
+    resumes = plan.base_resumes_by_lane(db)
+    jobs = []
+    for j in plan.apply_list(db, now=now):
+        ln = plan.lane(j)
+        jobs.append({"id": str(j.id), "short_id": j.short_id, "company": j.company, "title": j.title,
+                     "url": j.apply_url or j.url, "score": j.best_cv_score,
+                     "posted_at": (j.posted_at or j.discovered_at).isoformat() if (j.posted_at or j.discovered_at) else None,
+                     "h1b_verdict": j.h1b_verdict, "h1b_lca_count": j.h1b_company_lca_count,
+                     "sponsor": plan.sponsor_flag(j), "lane": ln, "base_resume": resumes.get(ln)})
+    return {"apply": jobs, "asks": [actions.row(db, a) for a in actions.open_items(db, actions.VARAD)],
+            "outreach": [actions.row(db, o) for o in actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))]}
+
+
+class ActionResolve(BaseModel):
+    action: str                 # done | snooze
+    days: int = 1
+    note: Optional[str] = None
+
+
+@router.post("/actions/{action_id}/resolve", summary="Mark an ask or an outreach task done, or snooze it")
+def resolve_action(action_id: str, body: ActionResolve, db: Session = Depends(get_db)):
+    from backend.curator import actions
+    try:
+        item = actions.get_item(db, action_id)
+        actions.resolve(db, item, body.action, body.days, body.note)
+    except actions.ActionError as e:
+        raise HTTPException(404 if "no such" in str(e) or "not an id" in str(e) else 422, str(e))
+    db.commit()
+    return actions.row(db, item)
+
+
 class ContactPatch(BaseModel):
     status: Optional[str] = None
     email: Optional[str] = None
@@ -158,7 +194,8 @@ def patch_contact(contact_id: str, body: ContactPatch, db: Session = Depends(get
             # a step taken clears what was due; snoozing brings it back later; the scout's
             # follow-up pass (curator/scout.py) sets the next one when nothing happens
             data["next_action_at"] = (local_today() + timedelta(days=_SNOOZE_DAYS)
-                                      if data["status"] == "snoozed" else None)
+                                      if data["status"] == "snoozed"
+                                      else c.next_action_at if data["status"] in followups.ACTIVE else None)
     for k, v in data.items():
         setattr(c, k, v)
     if follow_up_sent:          # a nudge that went out; it is not a request, so the invite cap is untouched
@@ -272,7 +309,7 @@ def list_contacts(status: Optional[str] = None, kind: Optional[str] = None, due:
 
 @router.get("/contacts/invites", summary="Connection requests sent today against the daily cap")
 def contact_invites(db: Session = Depends(get_db)):
-    """sent_today, cap (setting invites_daily_cap, 8 by default, at most 12), remaining, over_cap_by,
+    """sent_today, cap (setting invites_daily_cap, 8 by default, at most 25), remaining, over_cap_by,
     and how many new leads are carried to tomorrow because the cap is used up."""
     plan = invites.plan(db)
     return {k: plan[k] for k in ("sent_today", "cap", "remaining", "over_cap_by")} | {

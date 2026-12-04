@@ -18,11 +18,11 @@ from backend.models.db import Contact
 from backend.tz import local_today
 
 DEFAULT_CAP = 8
-MAX_CAP = 12
+MAX_CAP = 25      # 20/day by the LinkedIn agent stays well under LinkedIn's weekly invite limit
 
 
 def clamp_cap(raw) -> int:
-    """The setting's value as a usable cap: invalid, zero or negative -> 8; above 12 -> 12."""
+    """The setting's value as a usable cap: invalid, zero or negative -> 8; above 25 -> 25."""
     try:
         value = int(str(raw).strip())
     except (TypeError, ValueError):

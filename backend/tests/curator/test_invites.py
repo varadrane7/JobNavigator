@@ -20,7 +20,7 @@ def _lead(db, name, status="new", score=50, due=True, **kw):
 
 # ── the setting ─────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("raw,want", [(None, 8), ("", 8), ("8", 8), ("5", 5), ("12", 12), ("13", 12), ("99", 12),
+@pytest.mark.parametrize("raw,want", [(None, 8), ("", 8), ("8", 8), ("5", 5), ("12", 12), ("25", 25), ("26", 25), ("99", 25),
                                       ("0", 8), ("-3", 8), ("abc", 8), ("4.5", 8), (" 10 ", 10), (7, 7)])
 def test_clamp(raw, want):
     assert invites.clamp_cap(raw) == want
@@ -28,9 +28,9 @@ def test_clamp(raw, want):
 
 def test_default_is_8_and_the_setting_is_read_per_account(test_db):
     assert invites.cap(test_db) == 8
-    put_setting(test_db, "invites_daily_cap", "20")
+    put_setting(test_db, "invites_daily_cap", "40")
     test_db.commit()
-    assert invites.cap(test_db) == 12
+    assert invites.cap(test_db) == 25
 
 
 # ── invited_on, set once through one helper ─────────────────────────────────
@@ -192,43 +192,16 @@ def test_mcp_list_leads_and_today_show_the_cap(test_db):
     assert tools.today(test_db, {})["invites"]["sent_today"] == 0
 
 
-# ── the nag ─────────────────────────────────────────────────────────────────
+# ── the scorecard ───────────────────────────────────────────────────────────
 
-NAG_CFG = {"apply_t": 10, "req_t": 5, "calendar": {}, "url": "https://jn.example"}
-
-
-def test_nag_stats_carry_the_invite_numbers_and_leave_carried_leads_out_of_due(test_db):
-    from backend.curator.nag import stats
-    put_setting(test_db, "invites_daily_cap", "1")
+def test_scorecard_counts_every_request_recorded_today_and_names_muses_share(test_db):
+    from backend.curator.plan import scorecard_numbers
+    _lead(test_db, "A", status="requested", due=False, invited_on=local_today())
+    m = _lead(test_db, "B", status="requested", due=False, invited_on=local_today())
+    m.source = "agent:muse"
     test_db.commit()
-    _lead(test_db, "A", score=60)
-    _lead(test_db, "B", score=40)
-    s = stats(local_today())
-    assert (s["invited"], s["invite_cap"], s["due"]) == (0, 1, 1)
-
-
-def test_nag_stops_asking_for_requests_at_the_cap():
-    from backend.curator.nag import compose
-    s = {"picks": 3, "apps": 2, "reqs": 8, "due": 1, "streak": 2, "invited": 8, "invite_cap": 8}
-    text = compose(s, NAG_CFG, 14, date(2026, 11, 16), random.Random(1))
-    assert "Invite cap reached: 8/8" in text
-    assert "requests short" not in text
-
-
-def test_nag_request_target_never_exceeds_the_cap():
-    from backend.curator.nag import compose
-    s = {"picks": 3, "apps": 2, "reqs": 1, "due": 1, "streak": 2, "invited": 1, "invite_cap": 3}
-    cfg = {**NAG_CFG, "req_t": 5}
-    for seed in range(12):
-        text = compose(s, cfg, 18, date(2026, 11, 16), random.Random(seed))
-        assert "/5 " not in text and "of 5" not in text
-    assert "Invites today: 1/3, 2 left to send." in compose(s, cfg, 14, date(2026, 11, 16), random.Random(1))
-
-
-def test_nag_is_unchanged_without_invite_numbers():
-    from backend.curator.nag import compose
-    s = {"picks": 5, "apps": 3, "reqs": 1, "due": 2, "streak": 3}
-    assert "Invite" not in compose(s, NAG_CFG, 18, date(2026, 11, 16), random.Random(2))
+    n = scorecard_numbers(test_db, local_today())
+    assert (n["requests"], n["requests_muse"]) == (2, 1)
 
 
 # ── backfill, scoping, re-entry ─────────────────────────────────────────────
@@ -277,9 +250,9 @@ def test_two_accounts_keep_separate_invite_counts_and_caps(test_db):
         assert invites.state(test_db) == {"sent_today": 2, "cap": 8, "remaining": 6, "over_cap_by": 0}
 
 
-def test_the_nag_counts_per_account_and_matches_the_chip(test_db):
+def test_the_scorecard_counts_per_account_and_matches_the_chip(test_db):
     from backend.accounts.context import use_account
-    from backend.curator.nag import stats
+    from backend.curator.plan import scorecard_numbers
     from backend.models.db import Account
     owner = test_db.query(Account).filter(Account.role == "owner").one()
     member = Account(name="Partner", role="member", color="#2e9e6b")
@@ -287,10 +260,9 @@ def test_the_nag_counts_per_account_and_matches_the_chip(test_db):
     test_db.commit()
     with use_account(owner.id):
         _lead(test_db, "O1", status="requested", due=False, invited_on=local_today())
-        owner_stats = stats(local_today())
-        assert owner_stats["reqs"] == owner_stats["invited"] == invites.sent_today(test_db) == 1
+        assert scorecard_numbers(test_db, local_today())["requests"] == invites.sent_today(test_db) == 1
     with use_account(member.id):
-        assert stats(local_today())["reqs"] == 0
+        assert scorecard_numbers(test_db, local_today())["requests"] == 0
 
 
 def test_a_moved_on_lead_keeps_its_first_invite_date_when_requested_again(test_db):
