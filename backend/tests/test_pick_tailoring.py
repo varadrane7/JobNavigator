@@ -79,9 +79,8 @@ def test_every_bullet_and_summary_sentence_is_verbatim_from_bank_or_base(picks):
     assert set(bullets) <= ok_bullets
     assert set(sents) <= ok_sents
     assert pt.verify_pick_only(tailored, BANK, BASE) == []
-    # each role keeps the base's bullet count; one wording per point
-    for e, b in zip(tailored["experience"], BASE["experience"]):
-        assert len(e["bullets"]) == len(b["bullets"])
+    # FieldWorker (floor 4) and Kotak (floor 4) take everything this small bank and base offer: 3 each
+    assert [len(e["bullets"]) for e in tailored["experience"]] == [3, 3]
     assert not {"fw-a.a", "fw-a.b"} <= set(used["bullet_ids"])
 
 
@@ -89,7 +88,8 @@ def test_picks_are_ordered_and_grouped_by_role():
     tailored, used = pt.assemble(BASE, BANK, {"summary_id": "sum-be", "bullet_ids": ["k-a.a", "fw-b.a", "fw-a.b"],
                                               "project_ids": ["p-x.a"]}, JD)
     fw, kotak = tailored["experience"]
-    assert fw["bullets"] == [BANK["points"][1]["wordings"][0]["text"], BANK["points"][0]["wordings"][1]["text"]]
+    assert fw["bullets"] == [BANK["points"][1]["wordings"][0]["text"], BANK["points"][0]["wordings"][1]["text"],
+                             "A base-only FieldWorker bullet."]
     assert kotak["bullets"][0].startswith("Raised peak capacity")
     assert tailored["summary"] == BANK["summaries"][0]["text"]
     assert tailored["projects"][0]["name"] == "LazyCurl" and tailored["projects"][0]["url"].endswith("lazycurl")
@@ -167,6 +167,11 @@ def test_route_builds_the_copy_from_stored_text_only(client, test_db, monkeypatc
 
     monkeypatch.setattr(llm, "call_tailor_llm", fake_llm)
     monkeypatch.setattr(rr, "_html_page_count", one_page)
+
+    async def fake_scores(job, jd, base_json, tailored):
+        seen["scored"] = (base_json, json.loads(json.dumps(tailored)))
+        return {"base": 70, "tailored": 74, "recommend": "tailored", "depth": "light"}
+    monkeypatch.setattr(rr, "_score_base_and_tailored", fake_scores)
     r = client.post("/api/resumes/pick-tailor", json={"base_resume_id": str(base.id), "job_id": str(job.id)})
     assert r.status_code == 200, r.text
     out = r.json()
@@ -180,6 +185,8 @@ def test_route_builds_the_copy_from_stored_text_only(client, test_db, monkeypatc
     rep = out["report"]
     assert rep["not_from_bank"] == [] and "Wrote an invented bullet." in rep["used"]["dropped_ids"]
     assert {t["term"] for t in rep["coverage"]["missing_not_have"]} >= {"Kubernetes"}
+    assert rep["scores"] == {"base": 70, "tailored": 74, "recommend": "tailored", "depth": "light"}
+    assert seen["scored"][0] == BASE and "_tailor_report" not in seen["scored"][1]
     assert seen["system"] == pt.SYSTEM_RULES and JD in seen["prompt"] and JD not in seen["prefix"]
     assert Resume and test_db.query(Resume).filter(Resume.parent_id == base.id).count() == 1
 
@@ -209,3 +216,63 @@ def test_suggest_defaults_to_the_lane_base(client, test_db):
     assert out["has_bank"] is False
     if out["lane"] is not None:        # the morning plan's lane() is present
         assert out["lane"] == "Fintech/Banks" and names[out["default_base_id"]] == "Fintech & Banks"
+
+
+def _kotak_bank(n=7):
+    pts = [{"id": f"k-{i}", "section": "experience", "entry": "Kotak Securities", "wordings": [
+        {"id": f"k-{i}.a", "text": f"Kotak point {i} with Go." if i == 5 else f"Kotak point {i}.", "lanes": ["backend"], "keywords": []}]}
+        for i in range(n)]
+    return {**BANK, "points": BANK["points"] + pts}
+
+
+def test_kotak_always_gets_at_least_four_bullets_and_jd_points_rank_first():
+    bank = _kotak_bank()
+    base = {**BASE, "experience": [BASE["experience"][0], {**BASE["experience"][1], "bullets": ["Kotak point 0."]}]}
+    tailored, used = pt.assemble(base, bank, {"bullet_ids": ["k-1.a"]}, JD, lane="backend")
+    kotak = tailored["experience"][1]["bullets"]
+    assert len(kotak) == 4
+    assert kotak[:2] == ["Kotak point 1.", "Kotak point 0."]          # model pick, then the base
+    assert "Kotak point 5 with Go." in kotak                          # names a JD skill: ranked before plain points
+
+
+def test_guard_keeps_base_bullets_that_name_jd_terms():
+    bank = _kotak_bank()
+    jd_bullet = "Cut p95 latency from 237 ms to 145 ms on production SQL."   # base bullet naming SQL
+    tailored, used = pt.assemble(BASE, bank, {"bullet_ids": ["k-0.a", "k-1.a", "k-2.a", "k-3.a", "k-4.a", "k-6.a"]},
+                                 "We use SQL and Go.")
+    kotak = tailored["experience"][1]["bullets"]
+    assert jd_bullet in kotak and len(kotak) <= 6
+    assert "Kotak point 6." not in kotak                              # lowest-ranked pick made room
+
+
+def test_fill_page_adds_until_the_page_is_full_and_never_overflows():
+    import asyncio
+    bank = _kotak_bank()
+    tailored, _ = pt.assemble(BASE, bank, {}, JD)
+    start = sum(len(e["bullets"]) for e in tailored["experience"])
+
+    async def pages(d):                      # a page holds 10 bullets + projects
+        return 1 if sum(len(e["bullets"]) for e in d["experience"]) + len(d.get("projects") or []) <= 10 else 2
+
+    cands = pt.fill_candidates(tailored, bank, {}, JD)
+    out = asyncio.run(pt.fill_page(tailored, cands, pages))
+    total = sum(len(e["bullets"]) for e in tailored["experience"]) + len(tailored["projects"])
+    assert out["pages"] == 1 and total == 10 and out["added"] and start < 10
+    assert len(tailored["experience"][1]["bullets"]) <= 6
+    assert pt.verify_pick_only(tailored, bank, BASE) == []
+
+
+def test_fill_page_swaps_in_shorter_wordings_when_the_floors_still_overflow():
+    import asyncio
+    bank = {**BANK, "points": BANK["points"] + [
+        {"id": "k-long", "section": "experience", "entry": "Kotak Securities", "wordings": [
+            {"id": "k-long.a", "text": "A very long Kotak bullet " + "x" * 200, "lanes": [], "keywords": []},
+            {"id": "k-long.s", "text": "Short Kotak bullet.", "lanes": [], "keywords": []}]}]}
+    data = {"experience": [{"company": "Kotak Securities", "bullets": ["A very long Kotak bullet " + "x" * 200]}],
+            "projects": []}
+
+    async def pages(d):
+        return 2 if any(len(b) > 100 for e in d["experience"] for b in e["bullets"]) else 1
+
+    out = asyncio.run(pt.fill_page(data, [], pages, bank=bank))
+    assert out["pages"] == 1 and out["shortened"] == 1 and data["experience"][0]["bullets"] == ["Short Kotak bullet."]

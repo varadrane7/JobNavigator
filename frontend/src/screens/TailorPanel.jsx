@@ -97,7 +97,7 @@ export default function TailorPanel({ job, onClose, onDone, pushToast }) {
               {(info.bases || []).map((b) => <option key={b.id} value={b.id}>{b.name}{b.id === info.default_base_id ? ' (lane default)' : ''}</option>)}
             </select>
             {!info.has_bank && <Helper style={{ color: 'var(--dot-bad)' }}>The persona has no point bank yet, so tailoring cannot run.</Helper>}
-            {busy && <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}><Spinner /> <Helper>Picking bullets for this job… this takes up to a minute.</Helper></span>}
+            {busy && <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}><Spinner /> <Helper>Picking bullets, filling the page and scoring base vs tailored… this takes a minute or two.</Helper></span>}
           </div>
         )}
         {error && <Helper style={{ color: 'var(--dot-bad)' }}>{error}</Helper>}
@@ -106,8 +106,16 @@ export default function TailorPanel({ job, onClose, onDone, pushToast }) {
           <>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <Tag tone="ai">✦ {result.name}</Tag>
-              <Helper>Coverage {cov.coverage_pct}% of JD terms{rep.used?.trimmed ? ` · ${rep.used.trimmed} bullet(s) trimmed for one page` : ''}</Helper>
+              <Helper>Coverage {cov.coverage_pct}% of JD terms{rep.used?.added?.length ? ` · ${rep.used.added.length} point(s) added to fill the page` : ''}{rep.used?.trimmed ? ` · ${rep.used.trimmed} trimmed` : ''}</Helper>
             </div>
+            {rep.scores && rep.scores.base != null && rep.scores.tailored != null ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 13.5 }}>
+                <span>Fit score: base <b>{rep.scores.base}</b> → tailored <b>{rep.scores.tailored}</b></span>
+                {rep.scores.tailored >= rep.scores.base
+                  ? <Tag tone="good">use the tailored copy</Tag>
+                  : <Tag tone="warn">tailored scored lower: send the base résumé</Tag>}
+              </div>
+            ) : <Helper>Fit score: not available (scoring did not answer)</Helper>}
             <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
               <Link onClick={() => navigate(`/resumes/${result.id}`)}>Open in editor ↗</Link>
               <Link onClick={openPdf}>Open PDF ↗</Link>

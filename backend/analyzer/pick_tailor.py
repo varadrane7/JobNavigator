@@ -193,10 +193,157 @@ def core_skills(jd: str, bank: dict, limit: int = 12) -> list:
     return [h["name"] for h in find_inventory_terms(jd, (bank or {}).get("skills_inventory") or [])][:limit]
 
 
-def assemble(base_json: dict, bank: dict, picks: dict, jd: str) -> tuple[dict, dict]:
-    """The tailored json_data and a record of what was used. Unknown ids are dropped; each base
-    role keeps as many bullets as the base résumé gives it, filled from the base where the picks
-    run short."""
+# Bullets per role (min, max). Kotak is the longest role and always carries at least 4.
+ROLE_QUOTAS = {"fieldworker": (4, 5), "kotaksecurities": (4, 6), "newjerseyinstituteoftechnology": (1, 1)}
+
+
+def role_quota(entry: dict) -> tuple[int, int]:
+    q = ROLE_QUOTAS.get(_entry_key(entry.get("company")))
+    if q:
+        return q
+    n = max(1, len(entry.get("bullets") or []))
+    return n, n
+
+
+def jd_hits(text: str, bank: dict, jd_names: set, keywords=()) -> int:
+    """How many of the JD's inventory skills a wording names (its text, plus its keywords if given)."""
+    if not jd_names:
+        return 0
+    found = find_inventory_terms(" ".join([text or "", *keywords]), (bank or {}).get("skills_inventory") or [])
+    return len({h["name"] for h in found} & jd_names)
+
+
+def _best_wording(point: dict, bank: dict, jd_names: set, lane: str | None):
+    """The wording of a point that names the most JD skills; ties go to the lane's, then the shortest."""
+    ws = point.get("wordings") or []
+    if not ws:
+        return None
+    return max(ws, key=lambda w: (jd_hits(w["text"], bank, jd_names), bool(lane and lane in (w.get("lanes") or [])),
+                                  -len(w["text"])))
+
+
+def ranked_points(bank: dict, entry: str, jd_names: set, lane: str | None, exclude=()) -> list:
+    """(point, wording) for one role or project, best first: JD skills named (text and keywords),
+    then lane fit, then bank order."""
+    out = []
+    for order, p in enumerate((bank or {}).get("points") or []):
+        if _entry_key(p.get("entry")) != _entry_key(entry) or p["id"] in exclude:
+            continue
+        w = _best_wording(p, bank, jd_names, lane)
+        if not w:
+            continue
+        rel = max(jd_hits(x["text"], bank, jd_names, x.get("keywords") or ()) for x in p["wordings"])
+        lane_fit = any(lane in (x.get("lanes") or []) for x in p["wordings"]) if lane else False
+        out.append((-rel, not lane_fit, order, p, w))
+    out.sort(key=lambda t: t[:3])
+    return [(p, w) for *_k, p, w in out]
+
+
+def fill_candidates(tailored: dict, bank: dict, picks: dict, jd: str, lane: str | None = None) -> list:
+    """What can still go on the page, best first: ("exp", company, text, id) and ("proj", project head
+    with one bullet, id). The model's leftover picks come first, then the bank by JD relevance, lane
+    and bank order; each role stays within its quota and each point appears once."""
+    idx = wording_index(bank)
+    jd_names = set(core_skills(jd, bank, limit=999)) if jd else set()
+    by_text = {_norm(w["text"]): p["id"] for (p, w) in idx.values()}
+    used_points = {by_text.get(_norm(b)) for sec in ("experience", "projects")
+                   for e in tailored.get(sec) or [] for b in e.get("bullets") or []} - {None}
+    cands, seen = [], set(used_points)
+    exp = {_entry_key(e.get("company")): e for e in tailored.get("experience") or []}
+    for wid in (picks or {}).get("bullet_ids") or []:
+        hit = idx.get(wid)
+        if hit and hit[0].get("section") == "experience" and hit[0]["id"] not in seen \
+                and _entry_key(hit[0].get("entry")) in exp:
+            cands.append(("exp", exp[_entry_key(hit[0]["entry"])]["company"], hit[1]["text"], wid))
+            seen.add(hit[0]["id"])
+    ranked = []
+    for e in exp.values():
+        for rank, (p, w) in enumerate(ranked_points(bank, e.get("company"), jd_names, lane, exclude=seen)):
+            rel = max(jd_hits(x["text"], bank, jd_names, x.get("keywords") or ()) for x in p["wordings"])
+            ranked.append((-rel, rank, ("exp", e["company"], w["text"], w["id"])))
+    ranked.sort(key=lambda t: t[:2])
+    cands += [c for *_k, c in ranked]
+    have_proj = {_entry_key(p.get("name")) for p in tailored.get("projects") or []}
+    for order, p in enumerate((bank or {}).get("points") or []):
+        if p.get("section") != "projects" or _entry_key(p.get("entry")) in have_proj:
+            continue
+        w = _best_wording(p, bank, jd_names, lane)
+        if w and (not lane or lane in (w.get("lanes") or [])):
+            cands.append(("proj", dict(p.get("project") or {"name": p["entry"]}, bullets=[w["text"]]), w["id"]))
+    return cands
+
+
+def _apply(tailored: dict, cand) -> bool:
+    if cand[0] == "exp":
+        e = next((x for x in tailored.get("experience") or [] if x.get("company") == cand[1]), None)
+        if e is None or len(e.get("bullets") or []) >= role_quota(e)[1]:
+            return False
+        e["bullets"] = [*(e.get("bullets") or []), cand[2]]
+        return True
+    tailored["projects"] = [*(tailored.get("projects") or []), copy.deepcopy(cand[1])]
+    return True
+
+
+def _undo(tailored: dict, cand) -> None:
+    if cand[0] == "exp":
+        e = next(x for x in tailored["experience"] if x.get("company") == cand[1])
+        e["bullets"] = e["bullets"][:-1]
+    else:
+        tailored["projects"] = tailored["projects"][:-1]
+
+
+def shorten_one(tailored: dict, bank: dict) -> bool:
+    """Swap the longest bullet that has a shorter wording of the same point for that wording.
+    False when no bullet can get shorter."""
+    idx = wording_index(bank)
+    by_text = {_norm(w["text"]): p for (p, w) in idx.values()}
+    best = None
+    for sec in ("experience", "projects"):
+        for e in tailored.get(sec) or []:
+            for i, b in enumerate(e.get("bullets") or []):
+                p = by_text.get(_norm(b))
+                if not p:
+                    continue
+                short = min(p["wordings"], key=lambda w: len(w["text"]))
+                if len(short["text"]) < len(b) and (best is None or len(b) > best[0]):
+                    best = (len(b), e, i, short["text"])
+    if best is None:
+        return False
+    _n, e, i, text = best
+    e["bullets"][i] = text
+    return True
+
+
+async def fill_page(tailored: dict, candidates: list, page_count, pages: int = 1, bank: dict | None = None) -> dict:
+    """Fill to exactly `pages`: while it overflows, trim (never under a role's floor), then swap long
+    wordings for shorter ones of the same point; then add the candidates one at a time, keeping each
+    only if it still fits. `page_count` is an async callable json_data -> pages.
+    Returns {"added": [ids], "trimmed": n, "shortened": n, "pages": n}."""
+    added, trimmed, shortened = [], 0, 0
+    n = await page_count(tailored)
+    while n > pages and trim_one(tailored):
+        trimmed += 1
+        n = await page_count(tailored)
+    while n > pages and bank and shorten_one(tailored, bank):
+        shortened += 1
+        n = await page_count(tailored)
+    if n > pages:
+        return {"added": added, "trimmed": trimmed, "shortened": shortened, "pages": n}
+    for cand in candidates:
+        if not _apply(tailored, cand):
+            continue
+        if await page_count(tailored) > pages:
+            _undo(tailored, cand)
+        else:
+            added.append(cand[-1])
+    return {"added": added, "trimmed": trimmed, "shortened": shortened, "pages": await page_count(tailored)}
+
+
+def assemble(base_json: dict, bank: dict, picks: dict, jd: str, lane: str | None = None) -> tuple[dict, dict]:
+    """The tailored json_data and a record of what was used. Unknown ids are dropped. Each role gets
+    its quota (ROLE_QUOTAS; other roles keep the base's count): the model's picks in its order, every
+    base bullet that names JD skills (unless a wording of the same point naming as many is picked),
+    then base bullets and the bank's best points up to the floor."""
     out = copy.deepcopy(base_json or {})
     idx = wording_index(bank)
     sums = summary_index(bank)
@@ -211,35 +358,65 @@ def assemble(base_json: dict, bank: dict, picks: dict, jd: str) -> tuple[dict, d
 
     by_text = {_norm(w["text"]): (p, w) for (p, w) in idx.values()}
 
-    # experience
+    # experience: the model's picks per role, the JD guard, then the role quotas
+    jd_names = set(core_skills(jd, bank, limit=999)) if jd else set()
+    picked = {}
     seen_points = set()
-    per_entry = {}
     for wid in (picks or {}).get("bullet_ids") or []:
         hit = idx.get(wid)
         if not hit or hit[0].get("section") != "experience" or hit[0]["id"] in seen_points:
             used["dropped_ids"].append(wid)
             continue
         seen_points.add(hit[0]["id"])
-        per_entry.setdefault(_entry_key(hit[0].get("entry")), []).append(hit)
+        picked.setdefault(_entry_key(hit[0].get("entry")), []).append(hit)
+    used["guard_kept"] = []
     for e in out.get("experience") or []:
+        key = _entry_key(e.get("company"))
         base_bullets = list(e.get("bullets") or [])
-        cap = max(1, len(base_bullets))
-        chosen = per_entry.get(_entry_key(e.get("company")), [])[:cap]
-        bullets = [w["text"] for (_p, w) in chosen]
-        used["bullet_ids"] += [w["id"] for (_p, w) in chosen]
-        points_here = {p["id"] for (p, _w) in chosen}
+        lo, hi = role_quota(e)
+        # rows: [point id or None, text, wording id or None, guarded]
+        rows = [[p["id"], w["text"], w["id"], False] for (p, w) in picked.get(key, [])]
+        # Guard: a base bullet that names JD terms stays, unless a wording of the same point that names
+        # at least as many JD terms is already in.
         for b in base_bullets:
-            if len(bullets) >= cap:
+            hits_b = jd_hits(b, bank, jd_names)
+            if not hits_b:
+                continue
+            hit = by_text.get(_norm(b))
+            pid = hit[0]["id"] if hit else None
+            same = next((r for r in rows if pid and r[0] == pid), None)
+            if same is not None:
+                if jd_hits(same[1], bank, jd_names) < hits_b:
+                    same[1], same[2] = b, hit[1]["id"]
+                    used["guard_kept"].append(same[2])
+                same[3] = True
+            elif not any(r[1] == b for r in rows):
+                rows.append([pid, b, hit[1]["id"] if hit else None, True])
+                used["guard_kept"].append(hit[1]["id"] if hit else b[:40])
+        # over the cap: drop the lowest-ranked unguarded rows first
+        while len(rows) > hi:
+            drop = next((i for i in range(len(rows) - 1, -1, -1) if not rows[i][3]), len(rows) - 1)
+            rows.pop(drop)
+        # under the floor: base bullets first, then the bank's best points for this role
+        have = {r[0] for r in rows if r[0]}
+        for b in base_bullets:
+            if len(rows) >= lo:
                 break
             hit = by_text.get(_norm(b))
-            if hit and hit[0]["id"] in points_here:
+            if (hit and hit[0]["id"] in have) or any(r[1] == b for r in rows):
                 continue
-            if b not in bullets:
-                bullets.append(b)
-                used["filled_from_base"] += 1
-                if hit:
-                    points_here.add(hit[0]["id"])
-        e["bullets"] = bullets
+            rows.append([hit[0]["id"] if hit else None, b, hit[1]["id"] if hit else None, False])
+            used["filled_from_base"] += 1
+            if hit:
+                have.add(hit[0]["id"])
+        for p, w in ranked_points(bank, e.get("company"), jd_names, lane, exclude=have):
+            if len(rows) >= lo:
+                break
+            rows.append([p["id"], w["text"], w["id"], False])
+            have.add(p["id"])
+            used["filled_from_bank"] = used.get("filled_from_bank", 0) + 1
+        e["bullets"] = [r[1] for r in rows]
+        used["bullet_ids"] += [r[2] for r in rows if r[2]]
 
     # projects
     base_projects = list(out.get("projects") or [])
@@ -286,14 +463,18 @@ def assemble(base_json: dict, bank: dict, picks: dict, jd: str) -> tuple[dict, d
 
 
 def trim_one(json_data: dict) -> bool:
-    """Drop one bullet to save space: the last bullet of the role with the most bullets (never a
-    role's only bullet). False when nothing can go."""
-    exp = [e for e in json_data.get("experience") or [] if len(e.get("bullets") or []) > 1]
-    if not exp:
-        return False
-    e = max(exp, key=lambda x: len(x["bullets"]))
-    e["bullets"] = e["bullets"][:-1]
-    return True
+    """Drop one bullet to save space: the last bullet of the role with the most bullets above its
+    floor (ROLE_QUOTAS; never a role's only bullet), else the last project. False when nothing can go."""
+    floor = lambda e: ROLE_QUOTAS.get(_entry_key(e.get("company")), (1, 0))[0]  # noqa: E731
+    exp = [e for e in json_data.get("experience") or [] if len(e.get("bullets") or []) > max(1, floor(e))]
+    if exp:
+        e = max(exp, key=lambda x: len(x["bullets"]) - floor(x))
+        e["bullets"] = e["bullets"][:-1]
+        return True
+    if len(json_data.get("projects") or []) > 1:
+        json_data["projects"] = json_data["projects"][:-1]
+        return True
+    return False
 
 
 # ── Reports ──────────────────────────────────────────────────────────────────
