@@ -201,9 +201,12 @@ async def _fetcher(fetch):
         # the feed reached with li_at) answers before any job is asked about.
         await page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=30000)
         from backend.scraper.sources.linkedin_personal import _is_logged_in
+        from backend.notifier import session_alerts
         if not await _is_logged_in(page, context):
+            await session_alerts.report_down("linkedin_mock", "the feed redirected to the login page")
             yield None, "the LinkedIn mock session is signed out: sign it in again in Settings › LinkedIn"
             return
+        await session_alerts.report_up("linkedin_mock")
 
         async def fetch_one(lid):
             # the raw answer, with its HTTP status (a 404 is an answer: the job was deleted)

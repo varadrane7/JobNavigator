@@ -848,7 +848,14 @@ async def run(search: Search) -> dict:
             collections_to_scrape = list(ALL_COLLECTIONS.keys())
 
         pw, browser, context, page = await _get_linkedin_browser()
-        await _ensure_logged_in(page, context, email, password)
+        from backend.notifier import session_alerts
+        try:
+            await _ensure_logged_in(page, context, email, password)
+        except Exception as login_err:
+            if session_alerts.looks_like_auth(login_err):     # a timeout or a network error is not a sign-out
+                await session_alerts.report_down("linkedin_main", str(login_err))
+            raise
+        await session_alerts.report_up("linkedin_main")
 
         # Scrape each collection (errors per collection are non-fatal)
         all_jobs = []
@@ -859,7 +866,8 @@ async def run(search: Search) -> dict:
             try:
                 coll_jobs = await _scrape_collection(page, coll_url, coll_name)
                 all_jobs.extend(coll_jobs)
-            except LinkedInSessionExpiredError:
+            except LinkedInSessionExpiredError as expired:
+                await session_alerts.report_down("linkedin_main", str(expired))
                 raise
             except Exception as coll_err:
                 logger.warning(f"Collection '{coll_name}' error (continuing): {coll_err}")

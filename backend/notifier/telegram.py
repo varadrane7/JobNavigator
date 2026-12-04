@@ -77,7 +77,7 @@ def _is_enabled() -> bool:
 # One switch per kind of message (Settings › Notifications), under the master `telegram_enabled`.
 # Unset reads as on, so an install keeps what it had until the user turns one off.
 FEATURES = ("telegram_job_alerts", "telegram_digest", "telegram_reply_alerts", "telegram_curator_summary",
-            "telegram_nag", "telegram_scrape_health")
+            "telegram_nag", "telegram_scrape_health", "telegram_session_alerts")
 
 
 def feature_on(key: str) -> bool:
@@ -124,12 +124,12 @@ def _bot(token) -> dict:
     return {"token": token} if token else {}
 
 
-async def send_system_alert(text: str) -> bool:
-    """Install-level alert (scrape health): the owner's chat on the household bot only,
-    whoever is running. Install values = the owner's switch and chat."""
+async def send_system_alert(text: str, feature: str = "telegram_scrape_health") -> bool:
+    """Install-level alert (scrape health; lost sign-ins with feature `telegram_session_alerts`): the
+    owner's chat on the household bot only, whoever is running. Install values = the owner's switch and chat."""
     from backend.accounts.context import unscoped
     with unscoped():
-        if not feature_on("telegram_scrape_health"):
+        if not feature_on(feature):
             return False
         chat_id = _get_chat_id()
     if not chat_id:
