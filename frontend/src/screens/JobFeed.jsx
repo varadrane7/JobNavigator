@@ -9,6 +9,7 @@ import { isShortcut, track } from '../telemetry'
 import { Button, Card, Check as UICheck, CheckGlyph, CrossGlyph, Dot, FooterRow, GlyphBadge, HeaderRow, Heading, Helper, IconButton, Input, kb, Label, Link, Menu, MenuItem, Meter, ModalPanel, NavLink, PageTitle, Pill, Row, Rule, ScoreRing, SearchInput, SectionHead, Segmented, Spinner, TableHead, TableRow, Tag, ZOOM_MAX, ZOOM_MIN, ZoomFloater } from '../ui'
 import { ANALYZE, NO_BASES_HINT, SCORE_RESUME, TAILOR, activityText, noScoreSource,feedActivity, flightDetail, flightTypes, ghostTabs, tabBusy, tabBusyHint, tailorMarkTitle } from './feedActivity'
 import { PICK_KEY, clickMods, clickSelection } from './rowSelect'
+import TailorPanel from './TailorPanel'
 import { useApifyBoards, apifySourceLabel } from '../apifyBoards'
 
 const FILTERS_KEY = 'v2_feed_filters'
@@ -264,6 +265,7 @@ export default function V2JobFeed() {
   const [resumesLoaded, setResumesLoaded] = useState(false)   // V-05: the base list answered
   const [stats, setStats] = useState({ arrived_today: 0, unscored: 0 })
   const [picker, setPicker] = useState(null)      // {jobs:[...]} — opens the Create-copy modal
+  const [tailorJob, setTailorJob] = useState(null) // the job the pick-only Tailor panel is open for
   const [cvBase, setCvBase] = useState(null)      // selected base résumé id
   const [rowMenu, setRowMenu] = useState(null)
   const [headMenu, setHeadMenu] = useState(false)
@@ -753,8 +755,8 @@ export default function V2JobFeed() {
   // key with preventDefault() even when it closes nothing, and the global Welcome /
   // sign-in overlays above the shell then never see it (R4-E2E-01).
   // No INPUT guard here, so Escape still works from inside a filter menu's search box.
-  const escOpen = menu != null || rowMenu != null || headMenu || shortcutsOpen || picker != null || rescoreJob != null
-  useEscape(() => { setMenu(null); setRowMenu(null); setHeadMenu(false); setShortcutsOpen(false); setPicker(null); setRescoreJob(null) }, !confirm && escOpen)
+  const escOpen = menu != null || rowMenu != null || headMenu || shortcutsOpen || picker != null || rescoreJob != null || tailorJob != null
+  useEscape(() => { setMenu(null); setRowMenu(null); setHeadMenu(false); setShortcutsOpen(false); setPicker(null); setRescoreJob(null); setTailorJob(null) }, !confirm && escOpen)
 
   // keyboard
   useEffect(() => {
@@ -1473,6 +1475,8 @@ export default function V2JobFeed() {
                     {openLink(d) && <Button variant="secondary" size="sm" href={openLink(d)} target="_blank" title={openLink(d)} onClick={() => opened(d)} style={{ height: headOpen ? 36 : 30 }}>Open ↗</Button>}
                     {/* Routed through Button (not hand-drawn) so it reads --btn-shadow/--btn-weight/--btn-primary-bg/-ink
                         and the hover/pressed rules; the style override only restores height/padding/line-height, which track the collapsing header. */}
+                    <Button variant="secondary" size="sm" onClick={() => setTailorJob(d)} title="Tailor a résumé for this job from approved wordings, with a keyword coverage report"
+                      style={{ height: headOpen ? 36 : 30 }}>✦ Tailor</Button>
                     {d.tailored_resume_id && (
                       <Button variant="ai" size="sm" onClick={() => openTailored(d)}
                         style={{ height: headOpen ? 36 : 30, padding: '0 19px', lineHeight: 'inherit' }}>✦ Open tailored ↗</Button>
@@ -1802,6 +1806,9 @@ export default function V2JobFeed() {
           )}
         </section>
       </div>
+
+      {/* pick-only tailoring: base pick, run, coverage report */}
+      {tailorJob && <TailorPanel job={tailorJob} onClose={() => setTailorJob(null)} pushToast={pushToast} />}
 
       {/* create résumé copy modal — base pick */}
       {picker && (() => {

@@ -843,6 +843,32 @@ async def _html_page_count(json_data: dict, template: str, page_format: str, db)
     return max(1, pdf.count(b"/Type /Page") - pdf.count(b"/Type /Pages"))
 
 
+# The morning plan's lane names (curator/plan.py) and the words a base résumé's name uses for each.
+_LANE_RESUME_WORDS = (("Fintech/Banks", re.compile(r"fin|bank", re.I)),
+                      ("Backend", re.compile(r"back", re.I)),
+                      ("Full-stack/AI", re.compile(r"full|\bai\b|\bml\b|stack", re.I)))
+
+
+@router.get("/pick-tailor/suggest")
+def pick_tailor_suggest(job_id: str, db: Session = Depends(get_db)):
+    """The base résumés to tailor from and the default one for this job: the base whose name says the
+    job's lane, with the lane worked out as the morning plan does (curator/plan.py); null when the plan
+    module is not there or no base names that lane."""
+    job = get_owned_or_404(db, Job, job_id)
+    bases = db.query(Resume).filter(Resume.is_base.is_(True)).order_by(Resume.created_at).all()
+    lane = None
+    try:
+        from backend.curator.plan import lane as _plan_lane
+        lane = _plan_lane(job)
+    except Exception as e:  # the plan module is optional here
+        logger.info(f"pick-tailor suggest: no lane ({e})")
+    rx = dict(_LANE_RESUME_WORDS).get(lane)
+    default = next((r for r in bases if rx and rx.search(r.name or "")), None)
+    return {"lane": lane, "default_base_id": str(default.id) if default else None,
+            "bases": [{"id": str(r.id), "name": r.name} for r in bases],
+            "has_bank": bool(_account_persona(db).resume_bank)}
+
+
 @router.post("/pick-tailor")
 async def pick_tailor_resume(body: dict, db: Session = Depends(get_db)):
     """Pick-only tailoring (analyzer/pick_tailor.py): the model chooses and orders bullet ids from
@@ -867,6 +893,9 @@ async def pick_tailor_resume(body: dict, db: Session = Depends(get_db)):
         picks, call = await pt.pick(bank, base.name, base_json, job.title, job.company, jd)
     except ModelReplyError as e:
         raise HTTPException(502, str(e))
+    except Exception as e:  # provider down or signed out: say so instead of a bare 500
+        logger.warning(f"pick-tailor model call failed: {e}")
+        raise HTTPException(502, f"The tailoring model could not be reached: {e}")
     tailored, used = pt.assemble(base_json, bank, picks, jd)
 
     used["trimmed"] = 0
