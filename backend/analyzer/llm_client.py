@@ -192,6 +192,25 @@ async def call_cover_letter_llm(prompt: str, system: str, max_tokens: int = 1500
     return {**res, "provider": provider, "model": model}
 
 
+async def call_tailor_llm(prompt: str, system: str, max_tokens: int = 1500,
+                          cached_prefix: str | None = None) -> dict:
+    """Route pick-only tailoring (analyzer/pick_tailor.py): the `tailor_llm_*` slot when one is set,
+    else the scoring slot, since picking bullets for a JD is the same kind of judgement as scoring."""
+    db = SessionLocal()
+    try:
+        feature = "tailor" if _get_setting(db, "tailor_llm_provider", "") else "scoring"
+        cfg = resolve_llm_config(feature, db=db)
+    finally:
+        db.close()
+    provider, model = cfg["provider"], cfg["model"]
+    logger.info(f"Tailor LLM call: provider={provider}, model={model}, "
+                f"caching={'on' if cached_prefix and provider == 'claude_api' else 'off'}")
+    with llm_feature("tailor"):
+        res = await _dispatch(provider, model, cfg["api_key"], prompt, system, max_tokens,
+                              cached_prefix=cached_prefix, effort=cfg["effort"])
+    return {**res, "provider": provider, "model": model}
+
+
 async def call_autofill_llm(prompt: str, system: str, max_tokens: int = 400,
                             cached_prefix: str | None = None) -> dict:
     """Route to autofill-specific LLM provider; the persona + qa_bank prefix caches on Claude API so regenerating with a different length/company only pays for the per-question suffix."""

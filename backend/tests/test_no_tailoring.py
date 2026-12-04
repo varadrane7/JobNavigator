@@ -1,4 +1,7 @@
-"""Per-job résumé tailoring is gone, and no seeded prompt may tell a model to make facts up."""
+"""The old free-writing tailor is gone and no seeded prompt may tell a model to make facts up.
+
+Tailoring now only picks stored wordings (analyzer/pick_tailor.py); its verbatim guarantee is
+proved in test_pick_tailoring.py."""
 import re
 
 from backend.tests.r4_support import client, _clear_running_state, _no_outbound  # noqa: F401
@@ -19,11 +22,15 @@ def test_no_seeded_default_permits_invented_facts():
     assert bad == []
 
 
-def test_the_tailor_route_and_worker_are_removed():
+def test_the_free_writing_tailor_is_removed_and_only_pick_tailor_remains():
     import backend.api.routes_resumes as rr
+    from backend.analyzer import pick_tailor
     assert not hasattr(rr, "tailor_resume") and not hasattr(rr, "_tailor_impl")
-    paths = {(r.path, tuple(sorted(r.methods or ()))) for r in rr.router.routes}
-    assert not [p for p in paths if p[0].endswith("/tailor")]
+    paths = {r.path for r in rr.router.routes}
+    assert not [p for p in paths if p.endswith("/tailor")]
+    assert "/resumes/pick-tailor" in paths
+    # the model is told to answer with ids only, never résumé text
+    assert "You never write résumé text" in pick_tailor.SYSTEM_RULES
 
 
 def test_an_old_tailored_resume_still_lists_and_opens(client, test_db):
