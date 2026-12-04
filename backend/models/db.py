@@ -929,6 +929,10 @@ class Persona(AccountScoped, Base):
     # Who the user is to the people they network with (curator/scout.py): every project with what it
     # shows, pitch, affinities (schools, past employers), asks, visa note. Projects sync from GitHub.
     networking = Column(JSON, default=dict)
+    # Approved résumé wordings for pick-only tailoring (analyzer/pick_tailor.py): {points: [{id, entry,
+    # wordings: [{id, text, lanes, keywords}]}], summaries: [{id, lanes, text}], skills_inventory, do_not_claim}.
+    # Tailoring only selects ids from here; no model-written text reaches a résumé.
+    resume_bank = Column(JSON, default=dict)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

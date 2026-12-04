@@ -16,7 +16,7 @@ from fastapi.responses import HTMLResponse, Response, JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from backend.accounts.owned import get_owned, get_owned_or_404, owned_id_or_404
+from backend.accounts.owned import get_owned, get_owned_or_404, owned_id_or_404, get_persona as _account_persona
 from backend.models.db import get_db, Resume, TracerLink, TracerClickEvent, Job, Application, SessionLocal, utcnow
 from backend.accounts.settings import get_setting
 from backend.api._input import str_field, uuid_filter
@@ -831,6 +831,64 @@ def copy_resume_for_job(body: dict, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(copy)
     return _resume_to_dict(copy, include_json_data=True)
+
+
+async def _html_page_count(json_data: dict, template: str, page_format: str, db) -> int:
+    """Pages the résumé renders to (HTML templates; LaTeX ones are not measured here and report 0)."""
+    if template_engine(template) == "latex":
+        return 0
+    html = _render_html(json_data, template, page_format, db)
+    pdf = await _render_pdf(html, format="A4" if (page_format or "").lower() == "a4" else "Letter",
+                            print_background=True, margin={"top": "0", "right": "0", "bottom": "0", "left": "0"})
+    return max(1, pdf.count(b"/Type /Page") - pdf.count(b"/Type /Pages"))
+
+
+@router.post("/pick-tailor")
+async def pick_tailor_resume(body: dict, db: Session = Depends(get_db)):
+    """Pick-only tailoring (analyzer/pick_tailor.py): the model chooses and orders bullet ids from
+    the persona's point bank plus a summary variant; code builds the copy from stored text, adds a
+    Core skills line from JD terms in the skills inventory, trims to the base résumé's page count,
+    and stores a coverage report under json_data["_tailor_report"]. No model-written text."""
+    from backend.analyzer import pick_tailor as pt
+    from backend.analyzer.model_json import ModelReplyError
+    base_resume_id, job_id = body.get("base_resume_id"), body.get("job_id")
+    if not base_resume_id or not job_id:
+        raise HTTPException(400, "base_resume_id and job_id are required")
+    base = get_owned_or_404(db, Resume, base_resume_id, "Base resume not found")
+    job = get_owned_or_404(db, Job, job_id)
+    bank = _account_persona(db).resume_bank or {}
+    if not pt.wording_index(bank):
+        raise HTTPException(400, "The persona has no point bank (persona.resume_bank) to pick from")
+    jd = await _resolve_generation_jd(job, db)
+    if not jd.strip():
+        raise HTTPException(400, "This job has no description to tailor against")
+    base_json = base.json_data or {}
+    try:
+        picks, call = await pt.pick(bank, base.name, base_json, job.title, job.company, jd)
+    except ModelReplyError as e:
+        raise HTTPException(502, str(e))
+    tailored, used = pt.assemble(base_json, bank, picks, jd)
+
+    used["trimmed"] = 0
+    try:
+        limit = await _html_page_count(base_json, base.template, base.page_format, db)
+        while limit and await _html_page_count(tailored, base.template, base.page_format, db) > limit:
+            if not pt.trim_one(tailored):
+                break
+            used["trimmed"] += 1
+    except Exception as e:  # a render failure must not lose the picks
+        logger.warning(f"pick-tailor page check skipped: {e}")
+
+    report = pt.build_report(jd, picks, used, tailored, bank, base_json, call)
+    tailored["_tailor_report"] = report
+    job_name = f"{job.company} — {job.title}" if job.company else job.title or ""
+    copy = Resume(name=f"{base.name} → {job_name}", is_base=False, parent_id=base.id, job_id=job.id,
+                  template=base.template, page_format=base.page_format, json_data=tailored)
+    db.add(copy)
+    db.commit()
+    db.refresh(copy)
+    return {**_resume_to_dict(copy, include_json_data=True), "report": report,
+            "report_markdown": pt.report_markdown(report, job_name)}
 
 
 def _persist_job_description(job_id, description: str) -> None:
