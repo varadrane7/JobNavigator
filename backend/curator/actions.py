@@ -225,6 +225,7 @@ def _became_applied(app: Application, is_new: bool) -> bool:
 def queue_outreach_for_flush(session) -> None:
     """before_flush: every application that is new as applied or just moved to applied gets one open
     outreach task for its job (one per job, ever: re-applying does not queue it again)."""
+    _drop_outreach_of_deleted(session)
     apps = [(o, True) for o in session.new if isinstance(o, Application)]
     apps += [(o, False) for o in session.dirty if isinstance(o, Application)]
     pending = {o.dedupe_key for o in session.new if isinstance(o, ActionItem)}
@@ -246,6 +247,25 @@ def queue_outreach_for_flush(session) -> None:
             pending.add(key)
         except Exception as e:      # never block the application write itself
             logger.warning(f"could not queue outreach for application {getattr(app, 'id', None)}: {e}")
+
+
+def _drop_outreach_of_deleted(session) -> None:
+    """An application deleted (the dashboard's Undo of Applied, a delete) takes back the outreach task it
+    queued, while Muse has not started it (still open, no leads linked) and no other application is left."""
+    gone = [o for o in session.deleted if isinstance(o, Application) and o.job_id is not None]
+    for app in gone:
+        try:
+            with session.no_autoflush:
+                others = (session.query(Application.id)
+                          .filter(Application.job_id == app.job_id, Application.id != app.id).first())
+                if others is not None:
+                    continue
+                for item in session.query(ActionItem).filter(ActionItem.dedupe_key == f"{OUTREACH}:{app.job_id}",
+                                                             ActionItem.status == "open").all():
+                    if not item.lead_ids:
+                        session.delete(item)
+        except Exception as e:
+            logger.warning(f"could not take back the outreach task of application {getattr(app, 'id', None)}: {e}")
 
 
 # ── Application follow-ups (Varad's email) ───────────────────────────────────

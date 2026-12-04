@@ -115,6 +115,22 @@ step needs the user, it raises an **ask**; the user gets it on Telegram at once 
 | `muse_queue` | `limit` |
 | `complete_outreach` | `task_id`; `lead_ids` (the leads logged for it), `note`, `skip` (nobody suitable found) |
 
+The same asks over the REST API (the dashboard's credentials: `X-API-Key` and `X-Account-Token`,
+as for `/api/contacts` below), for an agent that is not connected over MCP:
+
+| Route | Body / query | Answer |
+| --- | --- | --- |
+| `POST /api/actions` | JSON with the `ask_varad` fields: `kind`, `text` (required), `lead_id`, `job_id` (id or number), `resume`, `attachments`, `link`, `agent` | `201` with the ask (`id`, `kind`, `status`, `text`, job and lead details, `sent_to_telegram`); `422` for a bad kind or a missing text, `404` for an unknown job or lead |
+| `GET /api/actions` | `status` (`open` by default, `snoozed`, `done`, `all`), `limit` (1-200) | `{"total", "asks": [...]}` |
+| `POST /api/actions/{id}/resolve` | `{"action": "done" or "snooze", "days": 1, "note": "..."}` | the ask |
+
+```sh
+curl -s https://jobs.example.com/api/actions -H "X-API-Key: <install key>" \
+  -H "X-Account-Token: <account token>" -H "Content-Type: application/json" \
+  -d '{"kind":"send_resume","text":"Asha asked for your résumé","resume":"Backend",
+       "link":"https://www.linkedin.com/messaging/thread/...","agent":"muse"}'
+```
+
 The app raises two things itself. When an application moves to **applied** (from the dashboard,
 the extension, a Telegram button or `update_application`), an **outreach task** for its job goes on
 `muse_queue`, with the company, title, link, and the team and keywords from the posting: find the
@@ -127,6 +143,60 @@ Follow-ups on leads run on the install's schedule (`followup_days`, `followup_ma
 to an accepted connection gets at most 2. Recording a request or message with `add_lead` or
 `update_lead` sets the lead's `next_action_at` to its first follow-up; `update_lead` with
 `follow_up_sent=true` moves it to the next. Leads due today are in `muse_queue`.
+
+## Muse over REST
+
+An agent that cannot use MCP does the same work over the REST API. Every call carries the
+dashboard's credentials: `X-API-Key: <install key>` and `X-Account-Token: <account token>` (the
+profile's API token, from `POST /api/auth/verify-pin`), as `/api/contacts` does. Below,
+`H` stands for those two headers plus `Content-Type: application/json`:
+
+```sh
+H=(-H "X-API-Key: <install key>" -H "X-Account-Token: <account token>" -H "Content-Type: application/json")
+```
+
+| Step | Call | MCP twin |
+| --- | --- | --- |
+| Read the queue | `GET /api/muse/queue?limit=20` | `muse_queue` |
+| Log a person, or a step taken | `POST /api/contacts` (one object or a list of up to 100; upsert) | `add_lead` |
+| Move a lead, record a follow-up | `PATCH /api/contacts/{id}` | `update_lead` |
+| Close an outreach task | `POST /api/muse/outreach/{task_id}/complete` | `complete_outreach` |
+| Ask Varad | `POST /api/actions` | `ask_varad` |
+| List asks | `GET /api/actions?status=open` | `list_asks` |
+| Close or snooze an ask | `POST /api/actions/{id}/resolve` | `resolve_ask` |
+
+```sh
+# 1. the queue: outreach tasks (job, company, title, job_url, team, keywords), follow-ups due, invite budget
+curl -s "https://jobs.example.com/api/muse/queue" "${H[@]}"
+
+# 2. a person found for a task, with the request sent (job_id ties the lead to the job)
+curl -s https://jobs.example.com/api/contacts "${H[@]}" -d '{"name":"Asha Rao","company":"Acme",
+  "title":"Engineering Manager","role":"hiring_manager","linkedin_url":"https://www.linkedin.com/in/asha-rao",
+  "status":"requested","contacted_on":"2026-12-04","linkedin_note":"Hi Asha, ...","job_id":"<job id>",
+  "agent":"muse"}'
+# answer: {"id": "<lead id>", ..., "created": true}
+
+# 3. later steps on that lead: accepted, messaged, a follow-up sent, a reply
+curl -s -X PATCH https://jobs.example.com/api/contacts/<lead id> "${H[@]}" -d '{"status":"connected"}'
+curl -s -X PATCH https://jobs.example.com/api/contacts/<lead id> "${H[@]}" -d '{"follow_up_sent":true}'
+
+# 4. the task is done: link the leads it produced (or "skip": true when nobody fits)
+curl -s -X POST https://jobs.example.com/api/muse/outreach/<task id>/complete "${H[@]}" \
+  -d '{"lead_ids":["<lead id>","<lead id>"],"note":"HM, recruiter and one NJIT alum"}'
+
+# 5. a step only Varad can take (files, emails, decisions): pushed to his Telegram
+curl -s -X POST https://jobs.example.com/api/actions "${H[@]}" -d '{"kind":"send_resume",
+  "text":"Asha asked for your résumé","lead_id":"<lead id>","resume":"Backend",
+  "link":"https://www.linkedin.com/messaging/thread/...","agent":"muse"}'
+
+# 6. what is still waiting on him
+curl -s "https://jobs.example.com/api/actions?status=open" "${H[@]}"
+```
+
+`POST /api/contacts` and `PATCH /api/contacts/{id}` take the fields of `add_lead` and
+`update_lead` (above); a status change records the step and sets the next follow-up date.
+`POST /api/muse/outreach/{task_id}/complete` takes `lead_ids`, `note`, `skip`. Errors: `401`
+bad credentials, `404` unknown id, `422` a bad value, with the reason in `detail`.
 
 ## Disconnect
 

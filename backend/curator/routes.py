@@ -122,7 +122,9 @@ def today(day: Optional[date] = None, db: Session = Depends(get_db)):
             tailored[str(job_id)] = str(rid)   # newest copy last, so it wins
     days = [r[0].isoformat() for r in db.query(Job.curated_on).filter(Job.curated_on.isnot(None))
             .distinct().order_by(Job.curated_on.desc()).limit(30).all()]
-    return {"date": d.isoformat(), "timezone": APP_TZ_NAME, "days": days,
+    from backend.accounts.settings import get_setting
+    curator_on = bool(str(get_setting(db, "curate_cron") or "").strip())
+    return {"date": d.isoformat(), "timezone": APP_TZ_NAME, "days": days, "curator_on": curator_on,
             "jobs": [_job_out(j, resume_ids, resumes, general_id, tailored) for j in jobs], "contacts": [_contact_out(c, **ctx) for c in contacts]}
 
 
@@ -142,6 +144,79 @@ def plan_today(db: Session = Depends(get_db)):
                      "sponsor": plan.sponsor_flag(j), "lane": ln, "base_resume": resumes.get(ln)})
     return {"apply": jobs, "asks": [actions.row(db, a) for a in actions.open_items(db, actions.VARAD)],
             "outreach": [actions.row(db, o) for o in actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))]}
+
+
+class AskIn(BaseModel):
+    """An ask for Varad: the same fields as the connector's ask_varad."""
+    model_config = {"extra": "forbid"}
+    kind: str                          # send_resume | send_email | reply_decision | other
+    text: str
+    lead_id: Optional[str] = None
+    job_id: Optional[str] = None       # a job's id or its number
+    resume: Optional[str] = None
+    attachments: Optional[list[str]] = None
+    link: Optional[str] = None
+    agent: Optional[str] = None
+
+
+@router.post("/actions", status_code=201, summary="Raise an ask for Varad (pushed to Telegram with Done / Snooze)")
+def create_ask(body: AskIn, db: Session = Depends(get_db)):
+    from backend.connector.tools import ToolError, _job
+    from backend.curator import actions
+    data = body.model_dump(exclude_none=True)
+    if data.get("job_id"):
+        try:
+            data["job"] = _job(db, data["job_id"])
+        except ToolError as e:
+            raise HTTPException(404, str(e))
+    try:
+        item = actions.create_ask(db, data)
+    except actions.ActionError as e:
+        raise HTTPException(404 if "no such" in str(e) else 422, str(e))
+    db.commit()
+    pushed = actions.push_ask_sync(db, item)
+    return {**actions.row(db, item), "sent_to_telegram": pushed}
+
+
+@router.get("/actions", summary="Asks for Varad (open by default)")
+def list_asks(status: str = "open", limit: int = Query(50, ge=1, le=200), db: Session = Depends(get_db)):
+    from backend.curator import actions
+    from backend.models.db import ActionItem
+    if status not in ("open", "snoozed", "done", "all"):
+        raise HTTPException(422, "status must be open, snoozed, done or all")
+    if status == "open":
+        items = actions.open_items(db, actions.VARAD)[:limit]
+    else:
+        q = db.query(ActionItem).filter(ActionItem.owner == actions.VARAD)
+        if status != "all":
+            q = q.filter(ActionItem.status == status)
+        items = q.order_by(ActionItem.created_at.desc()).limit(limit).all()
+    return {"total": len(items), "asks": [actions.row(db, i) for i in items]}
+
+
+@router.get("/muse/queue", summary="Muse's work queue (the connector's muse_queue over REST)")
+def muse_queue_rest(limit: int = Query(20, ge=1, le=50), db: Session = Depends(get_db)):
+    from backend.connector import tools
+    return tools.muse_queue(db, {"limit": limit})
+
+
+class OutreachDone(BaseModel):
+    model_config = {"extra": "forbid"}
+    lead_ids: Optional[list[str]] = None
+    note: Optional[str] = None
+    skip: Optional[bool] = None
+
+
+@router.post("/muse/outreach/{action_id}/complete", summary="Close an outreach task (the connector's complete_outreach)")
+def complete_outreach_rest(action_id: str, body: OutreachDone, db: Session = Depends(get_db)):
+    from backend.curator import actions
+    try:
+        item = actions.get_item(db, action_id)
+        actions.complete_outreach(db, item, body.lead_ids, body.note, bool(body.skip))
+    except actions.ActionError as e:
+        raise HTTPException(404 if "no such" in str(e) or "not an id" in str(e) else 422, str(e))
+    db.commit()
+    return actions.row(db, item)
 
 
 class ActionResolve(BaseModel):
