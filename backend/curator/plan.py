@@ -78,14 +78,18 @@ def _posted(job: Job) -> Optional[datetime]:
 
 
 def apply_list(db, limit: Optional[int] = None, now: Optional[datetime] = None) -> list:
-    """Today's apply list: new, posted in the last 48 h, US, fit at or above the threshold; best fit, then freshest."""
+    """Today's apply list: new, posted in the last 48 h, US, fit at or above the threshold; best fit, then freshest.
+    Postings a visa holder cannot take (no sponsorship, citizenship or clearance required) are left out (course
+    rule: skip "no sponsorship" postings)."""
+    from backend.curator.scoring import jd_blocker
     now = now or datetime.now(timezone.utc)
     threshold = _int_setting(db, "fit_score_threshold", 60)
     limit = limit or _int_setting(db, "nag_apply_target", 15)
     posted = func.coalesce(Job.posted_at, Job.discovered_at)
-    return (db.query(Job).filter(Job.status == "new", Job.loc_country == "US", posted >= now - timedelta(hours=FRESH_HOURS),
+    rows = (db.query(Job).filter(Job.status == "new", Job.loc_country == "US", posted >= now - timedelta(hours=FRESH_HOURS),
                                  Job.best_cv_score >= threshold)
-            .order_by(Job.best_cv_score.desc(), posted.desc()).limit(limit).all())
+            .order_by(Job.best_cv_score.desc(), posted.desc()).limit(limit * 4).all())
+    return [j for j in rows if not jd_blocker(j.description or "")][:limit]
 
 
 def _age(job: Job, now: datetime) -> str:
