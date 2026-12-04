@@ -849,6 +849,35 @@ _LANE_RESUME_WORDS = (("Fintech/Banks", re.compile(r"fin|bank", re.I)),
                       ("Full-stack/AI", re.compile(r"full|\bai\b|\bml\b|stack", re.I)))
 
 
+_BANK_LANE = {"Full-stack/AI": "fullstack_ai", "Fintech/Banks": "fintech", "Backend": "backend"}
+
+
+def _lane_of_name(name: str):
+    """The lane a base résumé's name says (first match wins, as the morning plan reads it)."""
+    return next((ln for ln, rx in _LANE_RESUME_WORDS if rx.search(name or "")), None)
+
+
+async def _score_base_and_tailored(job, jd: str, base_json: dict, tailored: dict) -> dict:
+    """Score the base and the tailored copy in ONE scoring call, so both see the same rubric, JD and
+    model state (separate runs differ by several points on their own). {base, tailored, recommend}."""
+    from types import SimpleNamespace
+    from backend.analyzer.cv_scorer import score_job_sync
+    texts = {"Base": _resume_to_score_text(base_json),
+             "Tailored": _resume_to_score_text({k: v for k, v in tailored.items() if not k.startswith("_")})}
+    try:
+        res = await score_job_sync(SimpleNamespace(id=job.id, company=job.company, title=job.title),
+                                   texts, db=None, depth="light", preloaded_text=jd)
+    except Exception as e:
+        logger.warning(f"pick-tailor scoring failed: {e}")
+        res = None
+    sc = (res or {}).get("scores") or {}
+    b, t = sc.get("Base"), sc.get("Tailored")
+    rec = None
+    if isinstance(b, (int, float)) and isinstance(t, (int, float)):
+        rec = "tailored" if t >= b else "base"
+    return {"base": b, "tailored": t, "recommend": rec, "depth": "light"}
+
+
 @router.get("/pick-tailor/suggest")
 def pick_tailor_suggest(job_id: str, db: Session = Depends(get_db)):
     """The base résumés to tailor from and the default one for this job: the base whose name says the
@@ -896,19 +925,23 @@ async def pick_tailor_resume(body: dict, db: Session = Depends(get_db)):
     except Exception as e:  # provider down or signed out: say so instead of a bare 500
         logger.warning(f"pick-tailor model call failed: {e}")
         raise HTTPException(502, f"The tailoring model could not be reached: {e}")
-    tailored, used = pt.assemble(base_json, bank, picks, jd)
+    lane = _BANK_LANE.get(_lane_of_name(base.name))
+    tailored, used = pt.assemble(base_json, bank, picks, jd, lane=lane)
 
-    used["trimmed"] = 0
+    # Fill to exactly one page (trim first if it overflows), adding the next-best points one at a time.
+    used.update(trimmed=0, added=[])
     try:
-        limit = await _html_page_count(base_json, base.template, base.page_format, db)
-        while limit and await _html_page_count(tailored, base.template, base.page_format, db) > limit:
-            if not pt.trim_one(tailored):
-                break
-            used["trimmed"] += 1
+        async def pages(d):
+            return await _html_page_count(d, base.template, base.page_format, db)
+        if template_engine(base.template) != "latex":
+            filled = await pt.fill_page(tailored, pt.fill_candidates(tailored, bank, picks, jd, lane), pages, bank=bank)
+            used.update(trimmed=filled["trimmed"], shortened=filled["shortened"], added=filled["added"],
+                        pages=filled["pages"])
     except Exception as e:  # a render failure must not lose the picks
-        logger.warning(f"pick-tailor page check skipped: {e}")
+        logger.warning(f"pick-tailor page fill skipped: {e}")
 
     report = pt.build_report(jd, picks, used, tailored, bank, base_json, call)
+    report["scores"] = await _score_base_and_tailored(job, jd, base_json, tailored)
     tailored["_tailor_report"] = report
     job_name = f"{job.company} — {job.title}" if job.company else job.title or ""
     copy = Resume(name=f"{base.name} → {job_name}", is_base=False, parent_id=base.id, job_id=job.id,
