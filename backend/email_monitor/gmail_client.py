@@ -57,6 +57,7 @@ async def _get_access_token() -> str:
             return ""
         if gmail_auth.is_expired(db, token):
             logger.info("Gmail token for this account is expired (invalid_grant), reconnect in Settings")
+            await _session_down(db, "Google refused the token (invalid_grant)")      # re-alerts at most every 12 h
             return ""
         client_id, client_secret = gmail_auth.client_config()
 
@@ -72,13 +73,34 @@ async def _get_access_token() -> str:
                 logger.error(f"Gmail token refresh failed: {resp.text}")
                 if _is_invalid_grant(resp):
                     gmail_auth.mark_expired(db, token)
+                if _is_invalid_grant(resp) or resp.status_code in (400, 401):   # not a Google outage (5xx)
+                    await _session_down(db, f"token refresh failed: HTTP {resp.status_code} {resp.text[:120]}")
                 return ""
 
             gmail_auth.clear_status(db, gmail_auth._target(db))
+            from backend.notifier import session_alerts
+            await session_alerts.report_up(*_session_key(db))
             return resp.json().get("access_token", "")
     finally:
         db.close()
 
+
+
+def _session_key(db) -> tuple:
+    """(alert service, label): the owner's mailbox is "gmail", a member's "gmail@<account id>"."""
+    from backend.accounts.settings import member_account
+    member = member_account(db)
+    if member is None:
+        return "gmail", ""
+    from backend.models.db import Account
+    acc = db.query(Account).filter(Account.id == member).first()
+    return f"gmail@{member}", (acc.name if acc else "")
+
+
+async def _session_down(db, reason: str) -> None:
+    from backend.notifier import session_alerts
+    service, label = _session_key(db)
+    await session_alerts.report_down(service, reason, label)
 
 
 def _extract_email_domain(from_header: str) -> str:

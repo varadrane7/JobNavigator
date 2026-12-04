@@ -617,8 +617,17 @@ async def _call_codex_cli(prompt, system, model, max_tokens, effort=""):
 
 
 async def _call_antigravity_cli(prompt, system, model, max_tokens):
-    return await runner_client.complete("antigravity_cli", prompt, system, model, max_tokens,
-                                        account_id=_own_login_account())
+    from backend.notifier import session_alerts
+    account = _own_login_account()
+    service = "antigravity" if account is None else f"antigravity@{account}"
+    try:
+        res = await runner_client.complete("antigravity_cli", prompt, system, model, max_tokens, account_id=account)
+    except Exception as e:
+        if "not logged in" in str(e).lower():      # the runner's own sign-in error, with the fix in it
+            await session_alerts.report_down(service, str(e))
+        raise
+    await session_alerts.report_up(service)
+    return res
 
 
 def _own_login_account():
