@@ -244,3 +244,18 @@ def test_jd_hints_match_whole_words_only():
     h = jd_hints("Join the Core Ledger team. We value trust and interest in scalable, reactive systems. Python, C++ and Go.")
     assert h["team"] == "Core Ledger"
     assert {"Python", "C++", "Go"} <= set(h["keywords"]) and not {"REST", "Scala", "Rust", "React"} & set(h["keywords"])
+
+
+def test_the_apply_list_skips_postings_a_visa_holder_cannot_take(test_db):
+    from backend.curator import plan
+    put_setting(test_db, "fit_score_threshold", "70")
+    test_db.commit()
+    now = datetime.now(timezone.utc)
+    _job(test_db, company="NoSponsor", title="SWE", loc_country="US", best_cv_score=95, posted_at=now,
+         description="We are unable to sponsor visas for this role.", external_id="ns")
+    _job(test_db, company="Citizen", title="SWE", loc_country="US", best_cv_score=94, posted_at=now,
+         description="Must be a U.S. citizen with an active security clearance.", external_id="cz")
+    _job(test_db, company="Open", title="SWE", loc_country="US", best_cv_score=90, posted_at=now,
+         description="Build APIs in Python.", external_id="op")
+    names = [j.company for j in plan.apply_list(test_db, now=now)]
+    assert names == ["Open"]
