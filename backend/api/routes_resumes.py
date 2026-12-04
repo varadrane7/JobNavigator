@@ -921,10 +921,10 @@ async def pick_tailor_resume(body: dict, db: Session = Depends(get_db)):
     try:
         picks, call = await pt.pick(bank, base.name, base_json, job.title, job.company, jd)
     except ModelReplyError as e:
-        raise HTTPException(502, str(e))
+        raise HTTPException(503, str(e))
     except Exception as e:  # provider down or signed out: say so instead of a bare 500
         logger.warning(f"pick-tailor model call failed: {e}")
-        raise HTTPException(502, f"The tailoring model could not be reached: {e}")
+        raise HTTPException(503, f"The tailoring model could not be reached: {e}")
     lane = _BANK_LANE.get(_lane_of_name(base.name))
     tailored, used = pt.assemble(base_json, bank, picks, jd, lane=lane)
 
