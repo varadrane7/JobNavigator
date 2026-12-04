@@ -192,3 +192,20 @@ def test_route_refuses_without_a_bank(client, test_db):
     test_db.commit()
     r = client.post("/api/resumes/pick-tailor", json={"base_resume_id": str(base.id), "job_id": str(job.id)})
     assert r.status_code == 400 and "point bank" in r.json()["detail"]
+
+
+def test_suggest_defaults_to_the_lane_base(client, test_db):
+    from backend.models.db import Job, Resume
+    job = Job(external_id="pt3", content_hash="pt3c", company="Citi", title=".NET Developer", description="trading")
+    test_db.add(job)
+    for n in ("General", "Full-stack & AI", "Fintech & Banks", "Backend"):
+        test_db.add(Resume(name=n, is_base=True, json_data={}))
+    test_db.commit()
+    r = client.get("/api/resumes/pick-tailor/suggest", params={"job_id": str(job.id)})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    names = {b["id"]: b["name"] for b in out["bases"]}
+    assert set(names.values()) == {"General", "Full-stack & AI", "Fintech & Banks", "Backend"}
+    assert out["has_bank"] is False
+    if out["lane"] is not None:        # the morning plan's lane() is present
+        assert out["lane"] == "Fintech/Banks" and names[out["default_base_id"]] == "Fintech & Banks"
