@@ -976,6 +976,13 @@ END $$;""",
         # resume_id to nullable. Idempotent for existing DBs.
         "ALTER TABLE tracer_links ADD COLUMN IF NOT EXISTS cover_letter_id UUID REFERENCES cover_letters(id) ON DELETE CASCADE",
         "ALTER TABLE tracer_links ALTER COLUMN resume_id DROP NOT NULL",
+        # public résumé PDF links (backend/public_links.py)
+        "ALTER TABLE tracer_links ADD COLUMN IF NOT EXISTS kind VARCHAR(16) DEFAULT 'redirect'",
+        "ALTER TABLE tracer_links ADD COLUMN IF NOT EXISTS job_id UUID REFERENCES jobs(id) ON DELETE SET NULL",
+        "ALTER TABLE tracer_links ADD COLUMN IF NOT EXISTS notified_at TIMESTAMPTZ",
+        # the posting frozen at apply time, and the "application received" email
+        "ALTER TABLE applications ADD COLUMN IF NOT EXISTS jd_snapshot JSON",
+        "ALTER TABLE applications ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ",
         # cover_letters gained voice/length/from_persona (v2 Cover Letters) via manual
         # SQL on that deploy only — never added here, so any other existing DB still
         # lacks them and every insert/select against the ORM model 500s (UndefinedColumn).

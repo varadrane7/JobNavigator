@@ -126,6 +126,27 @@ def row(db, item: ActionItem, full: bool = False) -> dict:
     return out
 
 
+def sent_emails(db, days: int = 14, limit: int = 50) -> list:
+    """send_email asks sent from the app (done with a "Sent:" result) in the last `days`, newest first:
+    to, subject, when, the job and the lead, and whether the copy reached the Sent folder."""
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    items = (db.query(ActionItem).filter(ActionItem.owner == VARAD, ActionItem.kind == "send_email",
+                                         ActionItem.status == "done", ActionItem.done_at >= since,
+                                         ActionItem.result.like("Sent:%"))
+             .order_by(ActionItem.done_at.desc()).limit(limit).all())
+    out = []
+    for item in items:
+        r = row(db, item)
+        d = item.draft or {}
+        out.append({"id": r["id"], "to": d.get("to") or [], "cc": d.get("cc") or [], "subject": d.get("subject"),
+                    "sent_at": item.done_at.isoformat() if item.done_at else None,
+                    "job_id": r.get("job_id"), "job_no": r.get("job_no"), "company": r.get("company"),
+                    "title": r.get("title"), "lead_id": r.get("lead_id"), "lead": r.get("lead"),
+                    "attachments": len(d.get("attachments") or []),
+                    "sent_copy": "no copy in" not in (item.result or "")})
+    return out
+
+
 # ── Writing ──────────────────────────────────────────────────────────────────
 
 def _short_text(value, what: str, required: bool = False) -> Optional[str]:
@@ -188,7 +209,8 @@ def clean_draft(db, draft) -> Optional[dict]:
         if db.query(Resume.id).filter(Resume.id == rid).first() is None:
             raise ActionError(f"no such résumé: {ref}")
         resume_ids.append(str(rid))
-    return {"to": _addresses(draft.get("to"), "to", required=True), "cc": _addresses(draft.get("cc"), "cc"),
+    # `to` may be left empty (Varad fills it on Today before sending); a send refuses an empty one (mailer)
+    return {"to": _addresses(draft.get("to"), "to"), "cc": _addresses(draft.get("cc"), "cc"),
             "subject": subject, "body": body, "attachments": resume_ids}
 
 
@@ -280,6 +302,32 @@ def _became_applied(app: Application, is_new: bool) -> bool:
         return True
     hist = sa_inspect(app).attrs.status.history
     return bool(hist.added) and hist.added[0] == "applied" and (not hist.deleted or hist.deleted[0] != "applied")
+
+
+def jd_snapshot(job: Job) -> dict:
+    """The posting as it is now, frozen on the application (Application.jd_snapshot)."""
+    def iso(d):
+        return d.isoformat() if d is not None else None
+    return {"title": job.title, "company": job.company, "url": job.apply_url or job.url,
+            "location": job.location, "source": job.source, "posted_at": iso(job.posted_at or job.discovered_at),
+            "description": job.description, "captured_at": utcnow().isoformat()}
+
+
+def snapshot_jd_for_flush(session) -> None:
+    """before_flush: an application that is new as applied or just moved to applied, with no snapshot yet,
+    gets a frozen copy of its job's posting."""
+    apps = [(o, True) for o in session.new if isinstance(o, Application)]
+    apps += [(o, False) for o in session.dirty if isinstance(o, Application)]
+    for app, is_new in apps:
+        try:
+            if app.jd_snapshot or app.job_id is None or not _became_applied(app, is_new):
+                continue
+            with session.no_autoflush:
+                job = app.job if "job" in sa_inspect(app).dict else session.get(Job, app.job_id)
+            if job is not None:
+                app.jd_snapshot = jd_snapshot(job)
+        except Exception as e:      # never block the application write itself
+            logger.warning(f"could not snapshot the posting of application {getattr(app, 'id', None)}: {e}")
 
 
 def queue_outreach_for_flush(session) -> None:
@@ -385,7 +433,13 @@ def raise_app_follow_ups(db, today: Optional[date] = None) -> list:
 # ── Telegram ─────────────────────────────────────────────────────────────────
 
 KIND_LABEL = {"send_resume": "Send résumé", "send_email": "Send email", "reply_decision": "Reply needs a decision",
-              "other": "Ask", APP_FOLLOW_UP: "Application follow-up", OUTREACH: "Outreach"}
+              "other": "Ask", APP_FOLLOW_UP: "Application follow-up", OUTREACH: "Outreach",
+              "interview_prep": "Interview prep"}
+
+
+def draft_ready(d: Optional[dict]) -> bool:
+    """A draft the app may send: it has a recipient and no [FILL: ...] part left (curator/interviews.py)."""
+    return bool(d and d.get("to") and "[FILL:" not in (d.get("subject") or "") + (d.get("body") or ""))
 CB_DONE, CB_SNOOZE = "askdone_", "asksnz_"
 # Send a draft: the first tap asks "Send to <email>? Yes", only the Yes sends (curator/mailer.py)
 CB_SEND, CB_SEND_OK = "asksend_", "asksendok_"
@@ -412,12 +466,12 @@ def ask_message(r: dict) -> tuple[str, dict]:
     lines = [f"🙋 <b>Ask Varad · {_h.escape(KIND_LABEL.get(r['kind'], r['kind']))}</b>", ask_line(r)]
     if r.get("company") and r["kind"] != APP_FOLLOW_UP:
         lines.append(f"Job: {_h.escape(r['company'])} · {_h.escape(r.get('title') or '')}")
-    link = r.get("link") or (r.get("job_url") if r["kind"] == APP_FOLLOW_UP else None)
+    link = r.get("link") or (r.get("job_url") if r["kind"] in (APP_FOLLOW_UP, "interview_prep") else None)
     if link:
         lines.append(_h.escape(link, quote=False))
     d = r.get("draft")
     if d:
-        lines.append(f"<b>Draft</b> to {_h.escape(', '.join(d.get('to') or []))}"
+        lines.append(f"<b>Draft</b> to {_h.escape(', '.join(d.get('to') or []) or '(nobody yet: add the To on Today)')}"
                      + (f" (cc {_h.escape(', '.join(d['cc']))})" if d.get("cc") else "")
                      + f"\nSubject: {_h.escape(d.get('subject') or '')}"
                      + (f"\nAttach: {len(d['attachments'])} résumé PDF{'s' if len(d['attachments']) != 1 else ''}"
@@ -427,7 +481,7 @@ def ask_message(r: dict) -> tuple[str, dict]:
         lines.append(f"<i>from {_h.escape(r['agent'])}</i>")
     buttons = [{"text": "✅ Done", "callback_data": CB_DONE + r["id"]},
                {"text": "💤 Snooze 1 day", "callback_data": CB_SNOOZE + r["id"]}]
-    if d:
+    if draft_ready(d):
         buttons.insert(0, {"text": "📧 Send", "callback_data": CB_SEND + r["id"]})
     return "\n".join(lines), {"inline_keyboard": [buttons]}
 

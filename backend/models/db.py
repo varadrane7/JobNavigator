@@ -659,6 +659,11 @@ class Application(AccountScoped, Base):
     last_email_received = Column(DateTime(timezone=True), nullable=True)
     last_email_snippet = Column(Text, nullable=True)
     status_transitions = Column(JSON, default=[])  # [{from, to, at, source}]
+    # The posting as it was when the job became Applied (title, company, url, description, posted_at,
+    # source, captured_at), so the JD is still there after the posting is taken down or the job row changes.
+    jd_snapshot = Column(JSON, nullable=True)
+    # When an "application received / thank you for applying" email for it arrived (email_monitor).
+    acknowledged_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     job = relationship("Job", back_populates="applications")
@@ -982,6 +987,12 @@ class TracerLink(AccountScoped, Base):
     destination_url = Column(String, nullable=False)
     source_label = Column(String, nullable=False)
     is_active = Column(Boolean, default=True)
+    # "redirect": a contact link printed in a PDF (/cv/{token} redirects to destination_url).
+    # "public_pdf": a public link to the résumé's PDF itself (/r/{token}, backend/public_links.py);
+    # source_label then says who or what it was made for, job_id the job when it was made for one.
+    kind = Column(String(16), default="redirect", nullable=True)
+    job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    notified_at = Column(DateTime(timezone=True), nullable=True)   # last "opened" Telegram line (debounce)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
     resume = relationship("Resume", backref="tracer_links")
@@ -1102,7 +1113,8 @@ from sqlalchemy.orm import Session as _ActionsSession  # noqa: E402
 
 @event.listens_for(_ActionsSession, "before_flush")
 def _queue_outreach_on_applied(session, flush_context, instances):
-    from backend.curator.actions import queue_outreach_for_flush
+    from backend.curator.actions import queue_outreach_for_flush, snapshot_jd_for_flush
+    snapshot_jd_for_flush(session)
     queue_outreach_for_flush(session)
 
 

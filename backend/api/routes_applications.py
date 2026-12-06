@@ -840,6 +840,20 @@ def delete_interview(interview_id: str, db: Session = Depends(get_db)):
     return {"deleted": True}
 
 
+@router.get("/{app_id}/posting")
+def posting_snapshot(app_id: str, db: Session = Depends(get_db)):
+    """The posting as it was when the job became Applied (title, company, url, location, source, posted_at,
+    description, captured_at) with `frozen` true; for an application with no snapshot, the job's current
+    fields with `frozen` false."""
+    app = db.query(Application).filter(Application.id == app_id).first()
+    if not app:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if app.jd_snapshot:
+        return {**app.jd_snapshot, "frozen": True}
+    from backend.curator.actions import jd_snapshot
+    return {**(jd_snapshot(app.job) if app.job else {}), "captured_at": None, "frozen": False}
+
+
 @router.get("/{app_id}/prep")
 def prep_bundle(app_id: str, db: Session = Depends(get_db)):
     """Assemble the interview prep handover (role, résumé, posting, and the editable `prep_ask` closing question) as plain context for an external model; no LLM call happens here."""
@@ -977,6 +991,8 @@ def _app_to_dict(a: Application, lookup=None, tailored=None, has_cover_letter=Fa
         "tailored_resume_name": tailored.name if tailored else None,
         "has_cover_letter": has_cover_letter,
         "interviews": [_interview_to_dict(i) for i in (a.interviews or [])],
+        "acknowledged_at": a.acknowledged_at.isoformat() if a.acknowledged_at else None,
+        "has_jd_snapshot": bool(a.jd_snapshot),
     }
 
 

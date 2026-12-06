@@ -157,6 +157,8 @@ def overview(db, args):
                          "heard_back_pct": round(100 * heard / total_apps) if total_apps else None,
                          "interview_pct": round(100 * (apps.get("interview", 0) + apps.get("offer", 0)) / total_apps)
                          if total_apps else None,
+                         "acknowledged_pct": round(100 * db.query(Application).filter(
+                             Application.acknowledged_at.isnot(None)).count() / total_apps) if total_apps else None,
                          "next_step_due": due_apps},
         "interviews_upcoming": [{"when": i.when_at.isoformat() if i.when_at else None, "what": i.what,
                                  "where": i.where_text, "company": a.job.company if a.job else None,
@@ -235,10 +237,12 @@ def insights(db, args):
     runs = (db.query(JobRun).filter(JobRun.job_type.in_(("curate", "network_scout")))
             .order_by(JobRun.started_at.desc()).limit(6).all())
     n = len(rows)
+    acked = sum(a.acknowledged_at is not None for a, _ in rows)
     return {
         "window": f"last {args['since_days']} days" if since is not None else "all time",
         "applications": n,
         "interviews": sum(a.status in ("interview", "offer") for a, _ in rows),
+        "acknowledged": acked, "acknowledged_pct": round(100 * acked / n) if n else None,
         "by_source": _tally(rows, lambda a, j: j.source)[:12],
         "by_lane": _tally(rows, lambda a, j: _lane(j.title)),
         "by_resume": _tally(rows, lambda a, j: (a.cv_version_used or "").split(" → ")[0] or "(not recorded)")[:8],
@@ -309,6 +313,9 @@ def get_application(db, args):
             "resume_used": a.cv_version_used, "notes": a.notes,
             "next": a.next_action, "next_date": _day(a.next_action_date),
             "last_email": {"on": _day(a.last_email_received), "snippet": a.last_email_snippet},
+            "acknowledged": _day(a.acknowledged_at),
+            "posting_at_apply": ({k: (_short(v, DESCRIPTION_CHARS) if k == "description" else v)
+                                  for k, v in a.jd_snapshot.items()} if a.jd_snapshot else None),
             "history": [{"to": t.get("to"), "at": (t.get("at") or "")[:10], "by": t.get("source")}
                         for t in (a.status_transitions or [])],
             "interviews": [{"what": i.what, "when": i.when_at.isoformat() if i.when_at else None,
@@ -754,6 +761,35 @@ def update_hiring_post(db, args):
 
 # ── Registry ─────────────────────────────────────────────────────────────────
 
+def resume_link(db, args):
+    """Get or create the public link of a résumé (by id or name), or of the résumé a job should get."""
+    from backend import public_links
+    try:
+        if args.get("job_id"):
+            job = _job(db, args["job_id"])
+            if args.get("resume"):
+                link, created = public_links.for_resume(db, public_links.find_resume(db, args["resume"]), job=job,
+                                                        purpose=args.get("purpose"))
+            else:
+                link, created = public_links.for_job(db, job, purpose=args.get("purpose"))
+        elif args.get("resume"):
+            link, created = public_links.for_resume(db, public_links.find_resume(db, args["resume"]),
+                                                    purpose=args.get("purpose"))
+        else:
+            raise ToolError("give resume (id or name) or job_id")
+    except public_links.LinkError as e:
+        raise ToolError(str(e))
+    return public_links.describe(db, link, created)
+
+
+def patterns(db, args):
+    from backend.curator import patterns as pt
+    days = args.get("days") or 60
+    if not isinstance(days, int) or not 1 <= days <= 730:
+        raise ToolError("days must be a whole number from 1 to 730")
+    return pt.patterns(db, days)
+
+
 def _schema(props: dict, required=()) -> dict:
     return {"type": "object", "properties": props, "required": list(required), "additionalProperties": False}
 
@@ -784,6 +820,11 @@ TOOLS: tuple[Tool, ...] = (
          "applications had a contacted person at the company; outreach by the kind of person; and the last curator "
          "and lead-scout runs with their errors. Use it for any why-is-this-not-working question. since_days limits "
          "the window.", _schema({"since_days": _SINCE}), insights, title="Search insights"),
+    Tool("patterns", "Rejection and reply patterns for the weekly review: applications from the last N days "
+         "(default 60) grouped by résumé used, lane, job source, posting age when applied (<24h, 1-3d, 3-7d, older) "
+         "and the company's sponsor record, each group with applied, acknowledged, replies, interviews, rejections "
+         "and their rates, plus the best and worst groups. Read-only.",
+         _schema({"days": {"type": "integer", "minimum": 1, "maximum": 730}}), patterns, title="Reply patterns"),
     Tool("journal", "The search journal: dated notes on what was changed, decided or found (settings changed, "
          "résumé edits, experiments and their results), newest first. Read it before repeating an analysis or "
          "changing a setting. Filter by text or to the last N days.",
@@ -815,6 +856,15 @@ TOOLS: tuple[Tool, ...] = (
          "data instead.", _schema({"resume": {"type": "string", "description": "Id or name"},
                                    "format": {"type": "string", "enum": ["text", "json"]}}, ["resume"]),
          get_resume, title="Read a résumé"),
+    Tool("resume_link", "A public link to a résumé's PDF (https://<host>/r/<token>, opens with no sign-in), made "
+         "once and then reused. Give resume (id or name) for a résumé's own link, or job_id for the résumé that job "
+         "should get (its tailored copy if there is one, else the base résumé of its lane); purpose says who it is "
+         "for (a company, 'LinkedIn featured'). Use it in emails and messages instead of attaching a file. Each "
+         "open is counted and Varad gets a Telegram line the first time a new visitor opens it.",
+         _schema({"resume": {"type": "string", "description": "Résumé id or name"},
+                  "job_id": {"type": "string", "description": "A job's id or number"},
+                  "purpose": {"type": "string", "maxLength": 200}}),
+         resume_link, write=True, title="Public résumé link"),
     Tool("get_profile", "Who the user is: contact details, work authorization, preferences and the networking "
          "profile (pitch, asks, schools and past employers, target roles, project names). Read it before writing "
          "anything in the user's voice. sections picks parts; projects (each project in full), writing, experience "
@@ -885,7 +935,7 @@ TOOLS: tuple[Tool, ...] = (
          "attachments), reply_decision (a reply needs his decision), other. text says exactly what to do and why. "
          "Give lead_id or job_id when it is about one, resume (the résumé's name) and attachments (file names) when "
          "files are involved, link (the LinkedIn thread or profile), and agent (your name). Never send files yourself. "
-         "For send_email you may attach a ready draft: {to, cc, subject, body (plain text), attachments (résumé ids "
+         "For send_email you may attach a ready draft: {to (may be left empty for Varad to fill), cc, subject, body (plain text), attachments (résumé ids "
          "from list_resumes: the tailored copy or a base)}; Varad reviews it and sends it from the app with one "
          "confirmed tap (the PDF goes out as <Name>_Resume_<Company>.pdf). Nothing is sent without him.",
          _schema({"kind": {"type": "string", "enum": ["send_resume", "send_email", "reply_decision", "other"]},
@@ -902,7 +952,7 @@ TOOLS: tuple[Tool, ...] = (
                                            "body": {"type": "string", "maxLength": 10000},
                                            "attachments": {"type": "array", "items": {"type": "string"},
                                                            "description": "Résumé ids to attach as PDF"}},
-                            "required": ["to", "subject", "body"], "additionalProperties": False}},
+                            "required": ["subject", "body"], "additionalProperties": False}},
                  ["kind", "text"]),
          ask_varad, write=True, title="Ask Varad"),
     Tool("list_asks", "Asks waiting for Varad (open by default; status done, snoozed or all for others), including "

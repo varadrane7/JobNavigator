@@ -202,7 +202,7 @@ from backend.accounts.context import owner_context, owner_unlocked, use_account,
 from backend.accounts import auth as acct_auth
 
 # Paths that NEVER require auth (exact or prefix match)
-_PUBLIC_PREFIXES = ("/health", "/docs", "/openapi.json", "/redoc", "/cv", "/api/telegram/webhook", "/api/auth/set-session", "/api/auth/verify", "/api/auth/logout", "/api/auth/oidc",
+_PUBLIC_PREFIXES = ("/health", "/docs", "/openapi.json", "/redoc", "/cv", "/r", "/api/telegram/webhook", "/api/auth/set-session", "/api/auth/verify", "/api/auth/logout", "/api/auth/oidc",
                     "/api/gmail/callback",  # Google redirects the browser there (MT-19; signed state)
                     # The connector (backend/connector): /mcp takes its own bearer token; the OAuth
                     # endpoints are how a client gets one (the consent page checks the dashboard session).
@@ -845,11 +845,61 @@ def health_check():
     }
 
 
-async def _tracer_click_and_redirect(token: str, request: Request):
-    """Log the click (best-effort) and 302 to the link's destination; shared by both link shapes (path /cv/{token} and param /?cv={token})."""
+def _click_event(link, request: Request):
+    """A TracerClickEvent for this request (device, browser, OS, referrer host, IP /24 hash, bot flag); not added."""
     import re
     import hashlib
-    from backend.models.db import TracerLink, TracerClickEvent
+    from backend.models.db import TracerClickEvent
+
+    ua = (request.headers.get("user-agent") or "").lower()
+    device_type = "mobile" if any(m in ua for m in ("mobile", "android", "iphone", "ipad")) else \
+                  "tablet" if "tablet" in ua else "desktop"
+    ua_family = "chrome" if "chrome" in ua and "edge" not in ua else \
+                "firefox" if "firefox" in ua else \
+                "safari" if "safari" in ua and "chrome" not in ua else \
+                "edge" if "edge" in ua else "unknown"
+    os_family = "windows" if "windows" in ua else \
+                "macos" if "macintosh" in ua else \
+                "ios" if any(x in ua for x in ("iphone", "ipad")) else \
+                "android" if "android" in ua else \
+                "linux" if "linux" in ua else "unknown"
+
+    bot_pattern = re.compile(
+        r'\b(bot|crawler|spider|preview|scanner|headless|curl|wget|'
+        r'slackbot|discordbot|facebookexternalhit|whatsapp|'
+        r'skypeuripreview|linkedinbot|googleimageproxy|telegrambot)\b', re.I
+    )
+    is_bot = bool(bot_pattern.search(request.headers.get("user-agent") or ""))
+
+    # Behind Caddy (and Cloudflare) the peer is the proxy: the visitor is the first forwarded address.
+    ip = (request.headers.get("cf-connecting-ip") or "").strip() or \
+         (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or \
+         (request.client.host if request.client else None)
+    ip_hash = None
+    if ip:
+        parts = ip.split(".")
+        if len(parts) == 4:
+            prefix = f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
+        else:
+            prefix = ip
+        ip_hash = hashlib.sha256(prefix.encode()).hexdigest()
+
+    referrer = request.headers.get("referer")
+    referrer_host = None
+    if referrer:
+        try:
+            from urllib.parse import urlparse
+            referrer_host = urlparse(referrer).hostname
+        except Exception:
+            pass
+    return TracerClickEvent(tracer_link_id=link.id, device_type=device_type, ua_family=ua_family,
+                            os_family=os_family, referrer_host=referrer_host, ip_hash=ip_hash,
+                            is_likely_bot=is_bot)
+
+
+async def _tracer_click_and_redirect(token: str, request: Request):
+    """Log the click (best-effort) and 302 to the link's destination; shared by both link shapes (path /cv/{token} and param /?cv={token})."""
+    from backend.models.db import TracerLink
 
     from backend.accounts.context import use_account
 
@@ -863,61 +913,13 @@ async def _tracer_click_and_redirect(token: str, request: Request):
             raise HTTPException(404, "Link not found")
         link_account = link.account_id
 
-        ua = (request.headers.get("user-agent") or "").lower()
-        device_type = "mobile" if any(m in ua for m in ("mobile", "android", "iphone", "ipad")) else \
-                      "tablet" if "tablet" in ua else "desktop"
-        ua_family = "chrome" if "chrome" in ua and "edge" not in ua else \
-                    "firefox" if "firefox" in ua else \
-                    "safari" if "safari" in ua and "chrome" not in ua else \
-                    "edge" if "edge" in ua else "unknown"
-        os_family = "windows" if "windows" in ua else \
-                    "macos" if "macintosh" in ua else \
-                    "ios" if any(x in ua for x in ("iphone", "ipad")) else \
-                    "android" if "android" in ua else \
-                    "linux" if "linux" in ua else "unknown"
-
-        bot_pattern = re.compile(
-            r'\b(bot|crawler|spider|preview|scanner|headless|curl|wget|'
-            r'slackbot|discordbot|facebookexternalhit|whatsapp|'
-            r'skypeuripreview|linkedinbot|googleimageproxy)\b', re.I
-        )
-        is_bot = bool(bot_pattern.search(request.headers.get("user-agent") or ""))
-
-        ip = request.client.host if request.client else None
-        ip_hash = None
-        if ip:
-            parts = ip.split(".")
-            if len(parts) == 4:
-                prefix = f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
-            else:
-                prefix = ip
-            ip_hash = hashlib.sha256(prefix.encode()).hexdigest()
-
-        referrer = request.headers.get("referer")
-        referrer_host = None
-        if referrer:
-            try:
-                from urllib.parse import urlparse
-                referrer_host = urlparse(referrer).hostname
-            except Exception:
-                pass
-
         # Capture destination before the click-log write so redirect still happens
         # even if the click-log commit fails (best-effort logging).
         destination = link.destination_url
 
         try:
             with use_account(link_account):
-                event = TracerClickEvent(
-                    tracer_link_id=link.id,
-                    device_type=device_type,
-                    ua_family=ua_family,
-                    os_family=os_family,
-                    referrer_host=referrer_host,
-                    ip_hash=ip_hash,
-                    is_likely_bot=is_bot,
-                )
-                db.add(event)
+                db.add(_click_event(link, request))
                 db.commit()
         except Exception as e:
             logger.exception("Tracer click log failed for token=%s: %s", token, e)
@@ -931,6 +933,46 @@ async def _tracer_click_and_redirect(token: str, request: Request):
 
     from fastapi.responses import RedirectResponse
     return RedirectResponse(url=destination, status_code=302)
+
+
+@app.get("/r/{token}", tags=["tracer"], summary="A public résumé link: the PDF, no sign-in")
+async def public_resume_pdf(token: str, request: Request):
+    """Serves the résumé PDF of an active public link (backend/public_links.py) inline, named like a download.
+    Each open is logged; the first open from a new visitor sends one Telegram line (debounced). 404 for an
+    unknown or revoked token."""
+    from backend import public_links
+    from backend.accounts.context import use_account
+    from backend.api import routes_resumes as rr
+    from backend.models.db import TracerLink
+
+    db = SessionLocal()
+    try:
+        link = (db.query(TracerLink).execution_options(jn_unscoped=True)
+                .filter(TracerLink.token == token, TracerLink.kind == public_links.KIND,
+                        TracerLink.is_active == True).first())
+        if link is None or link.resume_id is None:
+            raise HTTPException(404, "Link not found")
+        with use_account(link.account_id):
+            resp = await rr.export_pdf(str(link.resume_id), None, None, db)
+            try:
+                event = _click_event(link, request)
+                db.add(event)
+                db.commit()
+                owner = bool(request.cookies.get("jn_session"))      # Varad checking his own link
+                if not owner and public_links.is_new_visitor(db, link, event) and public_links.should_notify(link):
+                    await public_links.notify_open(db, link)
+            except Exception as e:
+                logger.exception("public link open log failed for token=%s: %s", token, e)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+        headers = {"Content-Disposition": (resp.headers.get("content-disposition") or "").replace("attachment;", "inline;", 1),
+                   "Cache-Control": "no-store", "X-Robots-Tag": "noindex"}
+        from fastapi.responses import Response as _PdfResponse
+        return _PdfResponse(content=bytes(resp.body), media_type="application/pdf", headers=headers)
+    finally:
+        db.close()
 
 
 @app.get("/cv/{token}", tags=["tracer"], summary="Tracer link redirect (path style)")
@@ -1523,6 +1565,7 @@ SCHEDULE_NAMES = {
     "network_scout": "Scout people to network with (persona, not jobs)",
     "model_sync": "Refresh the subscription CLIs' model lists",
     "nag": "Telegram nag: today's applications and requests vs targets",
+    "interview_asks": "Interview asks: prep the evening before, thank-you after, check-ins",
 }
 
 

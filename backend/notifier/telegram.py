@@ -401,6 +401,7 @@ async def send_email_alert(data: dict):
         "positive": "🟢 Positive",
         "rejection": "🔴 Rejection",
         "auto_reply": "⚪ Auto-reply",
+        "acknowledgement": "⚪ Application received",
         "ambiguous": "🟡 Ambiguous",
     }
     type_str = type_icons.get(response_type, f"❓ {response_type}")

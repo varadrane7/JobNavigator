@@ -238,6 +238,14 @@ def _register_jobs(scrape_interval, email_interval, backup_cron, digest_cron, h1
         next_run_time=next_model_sync_time(),
     )
 
+    # Interview asks (curator/interviews.py): prep the evening before, thank-you after, check-ins; per account.
+    scheduler.add_job(
+        run_interview_asks,
+        IntervalTrigger(minutes=30),
+        id="interview_asks",
+        replace_existing=True,
+    )
+
     # Cron-based jobs (empty = disabled)
     _add_cron_job(run_db_backup, "db_backup", backup_cron)                   # install-level
     _add_cron_job(send_daily_digest, "daily_digest", digest_cron)            # per account
@@ -629,6 +637,25 @@ async def _model_sync_for_account():
             run.summary = summary_text(await sync_models())
     except JobAlreadyRunningError:
         logger.info("Model sync already running, skipping")
+
+
+@scheduled_job
+async def run_interview_asks():
+    """Interview prep, thank-you and check-in asks that have come due (curator/interviews.py); per account."""
+    await for_each_account("interview_asks", _interview_asks_for_account)
+
+
+async def _interview_asks_for_account():
+    from backend.curator import interviews
+    db = SessionLocal()
+    try:
+        n = await interviews.run(db)
+        if n:
+            logger.info(f"interview asks raised: {n}")
+    except Exception as e:
+        logger.warning(f"interview asks failed: {e}")
+    finally:
+        db.close()
 
 
 @scheduled_job

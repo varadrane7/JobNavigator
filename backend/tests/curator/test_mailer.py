@@ -42,10 +42,39 @@ class FakeSMTP:
         FakeSMTP.sent.append((self.host, self.port, msg))
 
 
+class FakeIMAP:
+    """imaplib.IMAP4_SSL stand-in: records APPENDs to the Sent folder, never touches the network."""
+    appended: list = []
+    fail = False
+
+    def __init__(self, host, port, ssl_context=None, timeout=None):
+        self.host, self.port = host, port
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def login(self, user, password):
+        if FakeIMAP.fail:
+            import imaplib
+            raise imaplib.IMAP4.error("AUTHENTICATIONFAILED")
+
+    def append(self, mailbox, flags, date_time, message):
+        FakeIMAP.appended.append((self.host, self.port, mailbox, flags, message))
+        return "OK", [b"APPEND completed"]
+
+
 @pytest.fixture
 def fake_smtp(monkeypatch):
+    import imaplib
     FakeSMTP.sent, FakeSMTP.fail = [], False
+    FakeIMAP.appended, FakeIMAP.fail = [], False
     monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeIMAP)
+    for k in ("IMAP_HOST", "IMAP_PORT", "SENT_FOLDER"):
+        monkeypatch.delenv(k, raising=False)
 
     async def fake_pdf(resume_id, template=None, format=None, db=None):
         return Response(content=b"%PDF-1.4 test", media_type="application/pdf")
@@ -186,3 +215,57 @@ async def test_telegram_send_is_off_without_smtp(test_db, monkeypatch, fake_smtp
     item = _ask(test_db, job, lead, copy)
     assert "off" in await tg.handle_callback(actions.CB_SEND_OK + str(item.id))
     assert fake_smtp.sent == []
+
+
+def test_a_sent_email_is_copied_to_the_sent_folder_and_listed(api_client, test_db, smtp_env, fake_smtp):
+    job, app, lead, copy = _setup(test_db)
+    item = _ask(test_db, job, lead, copy)
+    body = api_client.post(f"/api/actions/{item.id}/send").json()
+    assert body["sent_copy"] == {"saved": True, "folder": "Sent Messages"}
+    (host, port, mailbox, flags, raw), = FakeIMAP.appended
+    assert (host, port, mailbox, flags) == ("imap.mail.me.com", 993, '"Sent Messages"', "(\\Seen)")
+    assert b"Subject: Backend Engineer referral" in raw
+    sent = api_client.get("/api/plan/today").json()["sent"]
+    assert [(s["to"], s["subject"], s["company"], s["sent_copy"]) for s in sent] == [
+        (["asha@acme.example"], "Backend Engineer referral", "Acme Corp", True)]
+
+
+def test_a_failed_sent_copy_does_not_fail_the_send(api_client, test_db, smtp_env, fake_smtp):
+    job, app, lead, copy = _setup(test_db)
+    item = _ask(test_db, job, lead, copy)
+    FakeIMAP.fail = True
+    r = api_client.post(f"/api/actions/{item.id}/send")
+    assert r.status_code == 200, r.text
+    assert r.json()["sent_copy"]["saved"] is False and len(fake_smtp.sent) == 1
+    test_db.expire_all()
+    done = test_db.get(ActionItem, item.id)
+    assert done.status == "done" and "no copy in Sent Messages" in done.result
+    assert api_client.get("/api/plan/today").json()["sent"][0]["sent_copy"] is False
+
+
+def test_a_draft_without_to_waits_for_one(api_client, test_db, smtp_env, fake_smtp):
+    from backend.curator import actions
+    job, app, lead, copy = _setup(test_db)
+    item = _ask(test_db, job, lead, copy, to=[])
+    assert item.draft["to"] == []
+    text, kb = actions.ask_message(actions.row(test_db, item))
+    assert all(not b["callback_data"].startswith(actions.CB_SEND) for b in kb["inline_keyboard"][0])
+    r = api_client.post(f"/api/actions/{item.id}/send")
+    assert r.status_code == 422 and "no recipient" in r.json()["detail"]
+    assert api_client.post(f"/api/actions/{item.id}/send", json={"to": ["nope"]}).status_code == 422
+    assert fake_smtp.sent == []
+    r = api_client.post(f"/api/actions/{item.id}/send", json={"to": ["hm@acme.example"]})
+    assert r.status_code == 200 and r.json()["to"] == ["hm@acme.example"]
+    (_, _, msg), = fake_smtp.sent
+    assert msg["To"] == "hm@acme.example"
+
+
+def test_fill_markers_block_sending_until_the_draft_is_edited(api_client, test_db, smtp_env, fake_smtp):
+    job, app, lead, copy = _setup(test_db)
+    item = _ask(test_db, job, lead, copy, body="Hi Asha, I enjoyed [FILL: topic].")
+    r = api_client.post(f"/api/actions/{item.id}/send")
+    assert r.status_code == 422 and "[FILL:" in r.json()["detail"] and fake_smtp.sent == []
+    r = api_client.patch(f"/api/actions/{item.id}/draft", json={"body": "Hi Asha, I enjoyed the API talk."})
+    assert r.status_code == 200 and r.json()["draft"]["body"].endswith("API talk.")
+    assert api_client.patch(f"/api/actions/{item.id}/draft", json={"to": ["bad"]}).status_code == 422
+    assert api_client.post(f"/api/actions/{item.id}/send").status_code == 200

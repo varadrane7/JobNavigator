@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import api from '../api'
 import { useToasts, ToastStack } from '../Toast'
-import { Button, Card, HeaderRow, Helper, Label, Link, Meter, Mono, PageTitle, Select, Tag, Heading, Notice, Spinner, scoreTone } from '../ui'
+import { Button, Card, HeaderRow, Helper, Input, Label, Link, Meter, Mono, PageTitle, Select, Tag, Textarea, Heading, Notice, Spinner, scoreTone } from '../ui'
 import { agoShort, tzDateKey, TZ_SHORT } from '../time'
 import { fetchRunOutcome, runFailed, runFailureReason } from '../hooks'
 import TailorPanel from './TailorPanel'
@@ -102,23 +102,53 @@ function ContactCard({ c, job, onStatus, push }) {
   )
 }
 
-const ASK_LABEL = { send_resume: 'Send résumé', send_email: 'Send email', reply_decision: 'Reply needs a decision', other: 'Ask', app_follow_up: 'Application follow-up' }
+const ASK_LABEL = { send_resume: 'Send résumé', send_email: 'Send email', reply_decision: 'Reply needs a decision', other: 'Ask', app_follow_up: 'Application follow-up', interview_prep: 'Interview prep' }
 
 // The morning plan (backend/curator/plan.py, also sent to Telegram at 9): open asks from Muse and the
 // app, today's fresh apply list with sponsor record and base résumé, and the outreach waiting for Muse.
 // A send_email ask's ready draft: To / Subject / body, and Send with a confirm step that names the recipient.
-function DraftPreview({ a, onSend }) {
+// A draft raised without a recipient, or with [FILL: ...] parts (interview thank-you / check-ins), is edited
+// here first (PATCH /actions/{id}/draft); Send stays off until it has a To and no [FILL: left.
+const splitAddrs = (t) => String(t || '').split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean)
+
+function DraftPreview({ a, onSend, onSaved }) {
   const [confirm, setConfirm] = useState(false)
   const [sending, setSending] = useState(false)
+  const [edit, setEdit] = useState(null)       // {to, subject, body} while editing
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState(null)
   const d = a.draft
   const to = (d.to || []).join(', ')
+  const needsFill = `${d.subject || ''}${d.body || ''}`.includes('[FILL:')
+  const ready = !!to && !needsFill
   const send = async () => {
     setSending(true)
     try { await onSend(a) } finally { setSending(false); setConfirm(false) }
   }
+  const save = async () => {
+    setSaving(true); setErr(null)
+    try {
+      const { data } = await api.patch(`/actions/${a.id}/draft`, { to: splitAddrs(edit.to), subject: edit.subject, body: edit.body })
+      onSaved(data); setEdit(null)
+    } catch (e) { setErr(e?.response?.data?.detail || 'Could not save the draft') } finally { setSaving(false) }
+  }
+  if (edit) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <Input value={edit.to} onChange={(t) => setEdit((v) => ({ ...v, to: t }))} placeholder="To: name@company.com" ariaLabel="To" />
+        <Input value={edit.subject} onChange={(t) => setEdit((v) => ({ ...v, subject: t }))} ariaLabel="Subject" />
+        <Textarea value={edit.body} onChange={(t) => setEdit((v) => ({ ...v, body: t }))} rows={9} ariaLabel="Body" />
+        {err && <Helper size="xs" style={{ color: 'var(--bad)' }}>{err}</Helper>}
+        <div style={{ display: 'flex', gap: 8 }}>
+          <Button size="xs" variant="primary" disabled={saving} onClick={save}>{saving ? 'Saving…' : 'Save draft'}</Button>
+          <Button size="xs" variant="ghost" disabled={saving} onClick={() => setEdit(null)}>Cancel</Button>
+        </div>
+      </div>
+    )
+  }
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-      <Helper size="xs">To: {to}{d.cc?.length ? ` · cc ${d.cc.join(', ')}` : ''}{d.attachments?.length ? ` · ${d.attachments.length} résumé PDF` : ''}</Helper>
+      <Helper size="xs">To: {to || <b>nobody yet</b>}{d.cc?.length ? ` · cc ${d.cc.join(', ')}` : ''}{d.attachments?.length ? ` · ${d.attachments.length} résumé PDF` : ''}</Helper>
       <Helper size="xs">Subject: {d.subject}</Helper>
       <div style={{ fontSize: 12, whiteSpace: 'pre-wrap', maxHeight: 140, overflow: 'auto', padding: '4px 8px', border: '1px solid var(--border, #ddd)', borderRadius: 4 }}>{d.body}</div>
       {confirm
@@ -127,14 +157,39 @@ function DraftPreview({ a, onSend }) {
             <Button size="xs" variant="primary" disabled={sending} onClick={send}>{sending ? 'Sending…' : 'Yes, send'}</Button>
             <Button size="xs" variant="ghost" disabled={sending} onClick={() => setConfirm(false)}>Cancel</Button>
           </div>
-        : <div><Button size="xs" variant="ai" onClick={() => setConfirm(true)}>Send</Button></div>}
+        : <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <Button size="xs" variant="ai" disabled={!ready} onClick={() => setConfirm(true)}
+              title={ready ? 'Send this email' : (to ? 'Fill in the [FILL: …] parts first' : 'Add the To address first')}>Send</Button>
+            <Button size="xs" variant="ghost" onClick={() => setEdit({ to, subject: d.subject || '', body: d.body || '' })}>Edit</Button>
+            {!ready && <Helper size="xs">{to ? 'Fill in the [FILL: …] parts, then send.' : 'Add the To address, then send.'}</Helper>}
+          </div>}
     </div>
   )
 }
 
-function MorningPlan({ plan, onResolve, onSend, onApplied, onSkip, onTailor, onMore }) {
+// Emails sent from the app in the last 14 days (resolved send_email asks; GET /plan/today `sent`).
+function SentList({ sent = [] }) {
+  if (!sent.length) return null
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 10 }}>
+      <Heading strong={600} size={16}>Sent · {sent.length}</Heading>
+      {sent.map((m) => (
+        <Card key={m.id} style={{ display: 'flex', flexDirection: 'column', gap: 2, padding: '6px 12px' }}>
+          <div style={{ fontSize: 12.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={m.subject}>{m.subject}</div>
+          <Helper size="xs">
+            {[`to ${(m.to || []).join(', ')}`, m.sent_at && `${agoShort(m.sent_at)} ago`,
+              m.company && `${m.company}${m.title ? ` · ${m.title}` : ''}`, m.lead && `lead: ${m.lead}`,
+              m.sent_copy === false && 'no copy in Sent folder'].filter(Boolean).join(' · ')}
+          </Helper>
+        </Card>
+      ))}
+    </div>
+  )
+}
+
+function MorningPlan({ plan, onResolve, onSend, onDraftSaved, onApplied, onSkip, onTailor, onMore }) {
   if (!plan) return null
-  const { apply = [], asks = [], outreach = [], target = 0, applied_today: done = 0 } = plan
+  const { apply = [], asks = [], outreach = [], sent = [], target = 0, applied_today: done = 0 } = plan
   return (
     <section style={{ width: '100%', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
       <div style={{ flex: '2 1 560px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -171,7 +226,7 @@ function MorningPlan({ plan, onResolve, onSend, onApplied, onSkip, onTailor, onM
             {(a.lead || a.resume || a.attachments) && (
               <Helper size="xs">{[a.lead && `to ${a.lead}`, a.resume && `résumé: ${a.resume}`, a.attachments && `attach: ${a.attachments.join(', ')}`].filter(Boolean).join(' · ')}</Helper>
             )}
-            {a.kind === 'send_email' && a.draft && <DraftPreview a={a} onSend={onSend} />}
+            {a.kind === 'send_email' && a.draft && <DraftPreview a={a} onSend={onSend} onSaved={onDraftSaved} />}
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               {(a.link || a.job_url) && <Link href={a.link || a.job_url} target="_blank" rel="noreferrer">Open</Link>}
               <Button size="xs" variant="primary" style={{ marginLeft: 'auto' }} onClick={() => onResolve(a, 'done')}>Done</Button>
@@ -182,6 +237,7 @@ function MorningPlan({ plan, onResolve, onSend, onApplied, onSkip, onTailor, onM
         <Helper size="xs" style={{ marginTop: 6 }}>
           {outreach.length ? `Muse outreach waiting: ${outreach.length} (${[...new Set(outreach.map((o) => o.company).filter(Boolean))].slice(0, 6).join(', ')})` : 'No outreach waiting for Muse.'}
         </Helper>
+        <SentList sent={sent} />
       </div>
     </section>
   )
@@ -240,11 +296,13 @@ export default function Today() {
     } catch { push({ kind: 'error', msg: 'Could not update the ask' }) }
   }
 
+  const draftSaved = (row) => setPlan((p) => ({ ...p, asks: p.asks.map((x) => (x.id === row.id ? { ...x, ...row } : x)) }))
   const sendAsk = async (a) => {
     try {
       const { data } = await api.post(`/actions/${a.id}/send`)
       setPlan((p) => ({ ...p, asks: p.asks.filter((x) => x.id !== a.id) }))
-      push({ kind: 'success', msg: `Sent to ${(data.to || []).join(', ')}` })
+      push({ kind: 'success', msg: `Sent to ${(data.to || []).join(', ')}${data.sent_copy && !data.sent_copy.saved ? ' (no copy in the Sent folder)' : ''}` })
+      loadPlan()
     } catch (e) { push({ kind: 'error', msg: e?.response?.data?.detail || 'The email was not sent' }) }
   }
 
@@ -351,7 +409,7 @@ export default function Today() {
 
       <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '16px 30px 40px', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
         {err && <Notice tone="bad" style={{ width: '100%' }}>{err}</Notice>}
-        <MorningPlan plan={plan} onResolve={resolveAsk} onSend={sendAsk} onApplied={applyPlanJob} onSkip={skipPlanJob} onTailor={setTailorJob} onMore={() => setPlanMore((m) => m + 5)} />
+        <MorningPlan plan={plan} onResolve={resolveAsk} onSend={sendAsk} onDraftSaved={draftSaved} onApplied={applyPlanJob} onSkip={skipPlanJob} onTailor={setTailorJob} onMore={() => setPlanMore((m) => m + 5)} />
         {!data && !err && <Spinner />}
         {data && (
           <>

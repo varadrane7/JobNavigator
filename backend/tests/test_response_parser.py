@@ -27,7 +27,7 @@ def test_classify_auto_reply():
         subject="Application received",
         body="Thank you for applying. We have received your application.",
     )
-    assert result["classification"] == "auto_reply"
+    assert result["classification"] == "acknowledgement"
     assert result["confidence"] > 0.5
 
 
@@ -99,7 +99,7 @@ def test_acknowledgment_with_positive_boilerplate_is_auto_reply():
             "connect with you about next steps if there is a match."
         ),
     )
-    assert result["classification"] == "auto_reply"
+    assert result["classification"] == "acknowledgement"
 
 
 def test_genuine_advance_stays_positive_despite_applying_phrase():
@@ -123,4 +123,10 @@ def test_thanks_for_applying_variants_are_auto_reply():
         "Thanks for your application. Our team will review it shortly.",
     ):
         result = classify_email(subject="Application", body=body)
-        assert result["classification"] == "auto_reply", body
+        assert result["classification"] == "acknowledgement", body
+
+
+def test_a_generic_auto_reply_is_not_an_acknowledgement():
+    from backend.email_monitor.response_parser import classify_email
+    result = classify_email(subject="Out of office (auto-reply)", body="I am away until Monday. Please do not reply.")
+    assert result["classification"] == "auto_reply"

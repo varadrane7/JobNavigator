@@ -240,6 +240,27 @@ def _get_active_apps_for_llm(db) -> list:
     return result
 
 
+def _message_time(msg_data: dict):
+    """When Gmail received the message (internalDate, ms), else now."""
+    try:
+        return datetime.fromtimestamp(int(msg_data.get("internalDate")) / 1000, tz=timezone.utc)
+    except (TypeError, ValueError):
+        return datetime.now(timezone.utc)
+
+
+def _mark_acknowledged(db, matched_app, at=None):
+    """The first "application received" email for an application sets acknowledged_at; later ones change nothing."""
+    if matched_app.acknowledged_at is None:
+        from sqlalchemy import update
+        at = at or datetime.now(timezone.utc)
+        # a Core UPDATE that names updated_at keeps it as it was: an automatic receipt is not an update
+        db.execute(update(Application.__table__).where(Application.__table__.c.id == matched_app.id)
+                   .values(acknowledged_at=at, updated_at=Application.__table__.c.updated_at))
+        db.commit()
+        db.refresh(matched_app)
+        logger.info(f"Email: application {matched_app.id} acknowledged")
+
+
 def _apply_email_to_app(db, matched_app, class_type: str, body: str, subject: str):
     """Apply phrase-classified email result to an application (existing logic extracted)."""
     snippet = body[:200] if body else subject[:200]
@@ -358,6 +379,14 @@ async def check_emails(lookback_days: int | None = None, max_llm_calls: int = 5)
                 class_type = classification["classification"]
 
                 if class_type == "auto_reply":
+                    processed_ids.add(msg_id)
+                    continue
+
+                if class_type == "acknowledgement":
+                    # "Application received": stamp the application, but it is not a reply (follow-ups stay due)
+                    matched_app = _match_email_to_application(db, from_header, subject, body, sender_domain)
+                    if matched_app:
+                        _mark_acknowledged(db, matched_app, _message_time(msg_data))
                     processed_ids.add(msg_id)
                     continue
 
@@ -532,10 +561,11 @@ def _email_matches_company(company: str, from_header: str, subject: str,
     return full in (body or "").lower()
 
 
-def _match_email_to_application(db, from_header: str, subject: str, body: str, sender_domain: str):
+def _match_email_to_application(db, from_header: str, subject: str, body: str, sender_domain: str,
+                                active_statuses=("applied", "interview")):
     """Match an email to an active application anchored on the sender; a body-only company
     match is used only as a fallback after every app is checked for a stronger sender match."""
-    active_statuses = ["applied", "interview"]
+    active_statuses = list(active_statuses)
     apps = db.query(Application).filter(Application.status.in_(active_statuses)).all()
 
     body_lower = (body or "").lower()
@@ -553,3 +583,60 @@ def _match_email_to_application(db, from_header: str, subject: str, body: str, s
         if body_fallback is None and company.strip() and company.lower().strip() in body_lower:
             body_fallback = app
     return body_fallback
+
+
+async def backfill_acknowledgements(lookback_days: int = 90) -> dict:
+    """One-off catch-up for Application.acknowledged_at: reads the last `lookback_days` of matching Gmail
+    (processed or not), classifies each with the phrase rules only (no model call) and stamps the first
+    "application received" email on its application (any status) when it came on or after the day applied.
+    Reads Gmail only; changes nothing else. Returns counts."""
+    from datetime import timedelta
+    from backend.email_monitor.response_parser import classify_email
+    access_token = await _get_access_token()
+    if not access_token:
+        return {"error": "Gmail is not connected"}
+    db = SessionLocal()
+    seen = acks = marked = 0
+    try:
+        query = _build_gmail_query(db, lookback_days)
+        headers = {"Authorization": f"Bearer {access_token}"}
+        async with httpx.AsyncClient(timeout=30) as client:
+            messages, page_token = [], None
+            while len(messages) < 2000:
+                params = {"q": query, "maxResults": 100, "includeSpamTrash": True}
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = await client.get(f"{GMAIL_API_BASE}/users/me/messages", params=params, headers=headers)
+                if resp.status_code != 200:
+                    raise RuntimeError(f"Gmail list messages failed: HTTP {resp.status_code}")
+                page = resp.json()
+                messages.extend(page.get("messages", []))
+                page_token = page.get("nextPageToken")
+                if not page_token:
+                    break
+            for ref in messages:
+                r = await client.get(f"{GMAIL_API_BASE}/users/me/messages/{ref['id']}",
+                                     params={"format": "full"}, headers=headers)
+                if r.status_code != 200:
+                    continue
+                seen += 1
+                msg = r.json()
+                hs = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
+                subject, from_header = hs.get("subject", ""), hs.get("from", "")
+                body = _extract_body(msg.get("payload", {}))
+                if classify_email(subject, body)["classification"] != "acknowledgement":
+                    continue
+                acks += 1
+                app = _match_email_to_application(db, from_header, subject, body, _extract_email_domain(from_header),
+                                                  active_statuses=("applied", "interview", "offer", "rejected"))
+                at = _message_time(msg)
+                applied = app.applied_at if app is not None else None
+                if applied is not None and applied.tzinfo is None:
+                    applied = applied.replace(tzinfo=timezone.utc)
+                if app is None or app.acknowledged_at is not None or (applied and at < applied - timedelta(days=1)):
+                    continue
+                _mark_acknowledged(db, app, at)
+                marked += 1
+    finally:
+        db.close()
+    return {"messages": seen, "acknowledgements": acks, "applications_marked": marked}

@@ -58,6 +58,11 @@
         reverse_proxy backend:8000
     }
 
+    # Public résumé links (/r/{token}): the PDF itself, no sign-in (backend/public_links.py)
+    handle /r/* {
+        reverse_proxy backend:8000
+    }
+
     # Tracer link redirects — param style (/?cv={token}); bare / still goes to frontend
     @tracer_param query cv=*
     handle @tracer_param {

@@ -1,4 +1,4 @@
-"""Classify emails as positive/rejection/auto-reply/ambiguous."""
+"""Classify emails as positive/rejection/acknowledgement/auto-reply/ambiguous."""
 import logging
 
 logger = logging.getLogger("jobnavigator.email_parser")
@@ -51,7 +51,9 @@ REJECTION_PHRASES = [
     "no longer being considered",
 ]
 
-AUTO_REPLY_PHRASES = [
+# An "application received / thank you for applying" email: the company's system confirms the application.
+# Classified "acknowledgement" (marks Application.acknowledged_at; not a reply, so follow-ups still come due).
+ACK_PHRASES = [
     "thank you for applying",
     "thanks for applying",
     "thank you for your application",
@@ -63,6 +65,9 @@ AUTO_REPLY_PHRASES = [
     "thanks for your interest",
     "confirming receipt",
     "application received",
+]
+
+AUTO_REPLY_PHRASES = [
     "auto-reply",
     "do not reply",
     "noreply",
@@ -77,6 +82,7 @@ def classify_email(subject: str, body: str) -> dict:
     strong_positive = sum(1 for p in STRONG_POSITIVE_PHRASES if p in combined)
     weak_positive = sum(1 for p in WEAK_POSITIVE_PHRASES if p in combined)
     rejection_count = sum(1 for p in REJECTION_PHRASES if p in combined)
+    ack_count = sum(1 for p in ACK_PHRASES if p in combined)
     auto_reply_count = sum(1 for p in AUTO_REPLY_PHRASES if p in combined)
 
     # Rejection wins over everything except a co-present strong advance (rejections
@@ -93,8 +99,10 @@ def classify_email(subject: str, body: str) -> dict:
     if strong_positive > 0 and rejection_count > 0:
         return {"classification": "ambiguous", "confidence": 0.4}
 
-    # No strong signal: an acknowledgment is an auto-reply even if it contains friendly
+    # No strong signal: an acknowledgment stays an acknowledgment even if it contains friendly
     # weak-positive boilerplate (e.g. "we're excited to ... connect with you").
+    if ack_count > 0:
+        return {"classification": "acknowledgement", "confidence": 0.9}
     if auto_reply_count > 0:
         return {"classification": "auto_reply", "confidence": 0.9}
 

@@ -145,7 +145,8 @@ def plan_today(more: int = 0, db: Session = Depends(get_db)):
                      "sponsor": plan.sponsor_flag(j), "lane": ln, "base_resume": resumes.get(ln),
                      **({"older": True} if older else {})})
     return {"apply": jobs, "target": target, "applied_today": done, "asks": [actions.row(db, a) for a in actions.open_items(db, actions.VARAD)],
-            "outreach": [actions.row(db, o) for o in actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))]}
+            "outreach": [actions.row(db, o) for o in actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))],
+            "sent": actions.sent_emails(db)}
 
 
 class AskIn(BaseModel):
@@ -240,10 +241,42 @@ def resolve_action(action_id: str, body: ActionResolve, db: Session = Depends(ge
     return actions.row(db, item)
 
 
+class DraftEdit(BaseModel):
+    model_config = {"extra": "forbid"}
+    to: Optional[list[str]] = None
+    cc: Optional[list[str]] = None
+    subject: Optional[str] = None
+    body: Optional[str] = None
+
+
+@router.patch("/actions/{action_id}/draft", summary="Edit an open send_email ask's draft (to, cc, subject, body)")
+def edit_draft(action_id: str, body: DraftEdit, db: Session = Depends(get_db)):
+    from backend.curator import actions
+    try:
+        item = actions.get_item(db, action_id)
+    except actions.ActionError as e:
+        raise HTTPException(404, str(e))
+    if item.kind != "send_email" or not item.draft or item.status == "done":
+        raise HTTPException(422, "Only an open send_email ask with a draft can be edited.")
+    try:
+        item.draft = actions.clean_draft(db, {**item.draft, **body.model_dump(exclude_none=True)})
+    except actions.ActionError as e:
+        raise HTTPException(422, str(e))
+    db.commit()
+    return actions.row(db, item)
+
+
+class SendIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    to: Optional[list[str]] = None     # fills a draft raised without a recipient (or replaces it)
+
+
 @router.post("/actions/{action_id}/send", summary="Send a send_email ask's draft over SMTP, then mark it done")
-async def send_action(action_id: str, db: Session = Depends(get_db)):
-    """The only way a draft leaves the app: Varad's explicit Send (Today, or the Telegram Yes). 503 while SMTP is
-    not configured; 502 when the server refused it (the ask stays open)."""
+async def send_action(action_id: str, body: Optional[SendIn] = None, db: Session = Depends(get_db)):
+    """The only way a draft leaves the app: Varad's explicit Send (Today, or the Telegram Yes). Body {to} is
+    optional: it fills the recipients of a draft raised without one; a draft with no recipient is refused (422).
+    503 while SMTP is not configured; 502 when the server refused it (the ask stays open). The result's
+    `sent_copy` says whether the copy reached the Sent folder (IMAP)."""
     from backend.curator import actions, mailer
     if not mailer.configured():
         raise HTTPException(503, mailer.OFF_MESSAGE)
@@ -252,12 +285,14 @@ async def send_action(action_id: str, db: Session = Depends(get_db)):
     except actions.ActionError as e:
         raise HTTPException(404, str(e))
     try:
-        sent = await mailer.send_ask(db, item)
+        sent = await mailer.send_ask(db, item, to=(body.to if body else None))
     except mailer.MailOff as e:
         raise HTTPException(503, str(e))
     except mailer.MailError as e:
         db.rollback()
-        raise HTTPException(422 if "no email draft" in str(e) or "already done" in str(e) else 502, str(e))
+        unsendable = ("no email draft", "already done", "no recipient", "not an email address", "is required",
+                      "[FILL:")
+        raise HTTPException(422 if any(k in str(e) for k in unsendable) else 502, str(e))
     return {**actions.row(db, item), **sent}
 
 
@@ -517,3 +552,44 @@ def everify_set(body: EverifyIn, db: Session = Depends(get_db)):
         raise HTTPException(422, str(e))
     db.commit()
     return out
+
+
+# ── Public résumé links (backend/public_links.py) ───────────────────────────
+
+class ResumeLinkIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    resume: Optional[str] = None       # a résumé id or name
+    job_id: Optional[str] = None       # a job's id or number: its tailored copy, else its lane's base
+    purpose: Optional[str] = None      # who or what the link is for (shown in the "opened" Telegram line)
+
+
+@router.post("/resume-links", summary="Get or create a public link to a résumé's PDF (/r/<token>, no sign-in)")
+def resume_link(body: ResumeLinkIn, db: Session = Depends(get_db)):
+    from backend.connector import tools
+    try:
+        return tools.resume_link(db, body.model_dump(exclude_none=True))
+    except tools.ToolError as e:
+        raise HTTPException(404 if "no such" in str(e).lower() or "no job" in str(e).lower() else 422, str(e))
+
+
+@router.get("/resume-links", summary="Public résumé links with their opens")
+def resume_links(include_revoked: bool = False, db: Session = Depends(get_db)):
+    from backend import public_links
+    return {"links": public_links.list_links(db, active_only=not include_revoked)}
+
+
+@router.delete("/resume-links/{token}", summary="Revoke a public résumé link (its URL answers 404 from now on)")
+def revoke_resume_link(token: str, db: Session = Depends(get_db)):
+    from backend import public_links
+    try:
+        link = public_links.revoke(db, token)
+    except public_links.LinkError as e:
+        raise HTTPException(404, str(e))
+    return public_links.describe(db, link)
+
+
+@router.get("/patterns", summary="Applications grouped by résumé, lane, source, posting age and sponsor record "
+                                 "with acknowledgement, reply, interview and rejection rates (read-only)")
+def patterns_rest(days: int = Query(60, ge=1, le=730), db: Session = Depends(get_db)):
+    from backend.curator import patterns
+    return patterns.patterns(db, days)

@@ -7,12 +7,17 @@ called by POST /api/actions/{id}/send and the Telegram Yes button.
 
 Config (env): SMTP_HOST (smtp.mail.me.com), SMTP_PORT (587, STARTTLS), SMTP_USER, SMTP_PASSWORD (an Apple
 app-specific password), SMTP_FROM (default SMTP_USER). Off while SMTP_PASSWORD or SMTP_USER is unset.
+A copy of each sent message is appended to the account's Sent folder over IMAP (IMAP_HOST, default
+imap.mail.me.com:993 SSL, IMAP_PORT; the same user and password; SENT_FOLDER, default "Sent Messages"). A
+failed copy never fails the send: it is logged and named in the result (`sent_copy`).
 """
 import asyncio
+import imaplib
 import logging
 import os
 import smtplib
 import ssl
+import time
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
@@ -52,6 +57,10 @@ def sendable(item: ActionItem) -> None:
         raise MailError("This ask has no email draft to send.")
     if item.status == "done":
         raise MailError("This ask is already done.")
+    if not (item.draft.get("to") or []):
+        raise MailError("This draft has no recipient yet: add the To address on Today, then send.")
+    if "[FILL:" in (item.draft.get("subject") or "") + (item.draft.get("body") or ""):
+        raise MailError("This draft still has a [FILL: ...] part: edit it on Today, then send.")
 
 
 async def _attachment(db, resume_id: str) -> tuple[str, bytes]:
@@ -91,6 +100,40 @@ def _smtp_send(cfg: dict, msg: EmailMessage) -> None:
         s.send_message(msg)
 
 
+def imap_settings() -> dict:
+    s = settings()
+    return {"host": (os.environ.get("IMAP_HOST") or "imap.mail.me.com").strip(),
+            "port": int((os.environ.get("IMAP_PORT") or "993").strip() or 993),
+            "user": s["user"], "password": s["password"],
+            "folder": (os.environ.get("SENT_FOLDER") or "Sent Messages").strip() or "Sent Messages"}
+
+
+def _imap_folder(name: str) -> str:
+    """An IMAP mailbox name as a quoted string (iCloud's "Sent Messages" has a space)."""
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _imap_append(cfg: dict, msg: EmailMessage) -> None:
+    """Append the sent message to the Sent folder, marked read. Raises on any IMAP failure."""
+    with imaplib.IMAP4_SSL(cfg["host"], cfg["port"], ssl_context=ssl.create_default_context(), timeout=30) as m:
+        m.login(cfg["user"], cfg["password"])
+        typ, data = m.append(_imap_folder(cfg["folder"]), "(\\Seen)", time.time(),
+                             msg.as_bytes())
+        if typ != "OK":
+            raise imaplib.IMAP4.error(f"APPEND {typ}: {data!r}"[:200])
+
+
+async def save_sent_copy(msg: EmailMessage) -> dict:
+    """{"saved": True, "folder": ...} or {"saved": False, "error": ...}. Never raises."""
+    cfg = imap_settings()
+    try:
+        await asyncio.to_thread(_imap_append, cfg, msg)
+        return {"saved": True, "folder": cfg["folder"]}
+    except Exception as e:      # the email went out; a missing Sent copy is only a warning
+        logger.warning(f"sent copy to IMAP {cfg['folder']!r} failed: {type(e).__name__}: {e}")
+        return {"saved": False, "folder": cfg["folder"], "error": f"{type(e).__name__}: {e}"[:200]}
+
+
 def _log(db, item: ActionItem, draft: dict, files: list) -> str:
     now = datetime.now(timezone.utc)
     to = ", ".join(draft["to"])
@@ -111,13 +154,20 @@ def _log(db, item: ActionItem, draft: dict, files: list) -> str:
     return line
 
 
-async def send_ask(db, item: ActionItem) -> dict:
+async def send_ask(db, item: ActionItem, to=None) -> dict:
     """Send the ask's draft, then mark the ask done with what was sent and log it on the application / lead.
-    Raises MailOff when SMTP is not configured and MailError when nothing was sent (the ask stays open).
-    Commits."""
+    `to` (addresses) fills or replaces the draft's recipients first (a draft raised without one, like an
+    interview thank-you whose interviewer's email was not known). Raises MailOff when SMTP is not configured
+    and MailError when nothing was sent (the ask stays open). Commits."""
     from backend.curator import actions
     if not configured():
         raise MailOff(OFF_MESSAGE)
+    if to and item.kind == "send_email" and item.draft and item.status != "done":
+        try:
+            addresses = actions._addresses(to, "to", required=True)
+        except actions.ActionError as e:
+            raise MailError(str(e))
+        item.draft = {**item.draft, "to": addresses}
     sendable(item)
     draft = dict(item.draft)
     files = [await _attachment(db, rid) for rid in draft.get("attachments") or []]
@@ -128,8 +178,10 @@ async def send_ask(db, item: ActionItem) -> dict:
     except (smtplib.SMTPException, OSError) as e:
         logger.warning(f"send of ask {item.id} failed: {type(e).__name__}")
         raise MailError(f"The email was not sent: {type(e).__name__}: {e}"[:300])
+    copy = await save_sent_copy(msg)
     line = _log(db, item, draft, files)
-    actions.resolve(db, item, "done", note=("Sent: " + line)[:actions.MAX_TEXT])
+    note = "Sent: " + line + ("" if copy["saved"] else f" (no copy in {copy['folder']}: {copy['error']})")
+    actions.resolve(db, item, "done", note=note[:actions.MAX_TEXT])
     db.commit()
     return {"sent": True, "to": draft["to"], "cc": draft.get("cc") or [], "subject": draft["subject"],
-            "attachments": [n for n, _ in files]}
+            "attachments": [n for n, _ in files], "sent_copy": copy}

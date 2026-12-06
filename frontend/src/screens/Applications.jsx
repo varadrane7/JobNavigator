@@ -677,6 +677,38 @@ export default function Applications() {
 }
 
 // ── detail pane ──────────────────────────────────────────────────────────────
+// The posting as it was when the job became Applied (GET /applications/{id}/posting), loaded on demand.
+function PostingAtApply({ appId, frozen }) {
+  const [open, setOpen] = useState(false)
+  const [p, setP] = useState(null)
+  const [err, setErr] = useState(null)
+  useEffect(() => { setOpen(false); setP(null); setErr(null) }, [appId])
+  const toggle = async () => {
+    if (open) { setOpen(false); return }
+    setOpen(true)
+    if (!p) {
+      try { const { data } = await api.get(`/applications/${appId}/posting`); setP(data) }
+      catch { setErr('Could not load the posting') }
+    }
+  }
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <Label>{frozen ? 'Posting as applied' : 'Posting (no copy from apply day)'}</Label>
+        <Link onClick={toggle} style={{ marginLeft: 'auto' }}>{open ? 'Hide' : 'Show'}</Link>
+      </div>
+      {open && (err ? <Helper>{err}</Helper> : !p ? <Spinner /> : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <Helper size="xs">{[p.title, p.company, p.location, p.captured_at && `saved ${new Date(p.captured_at).toLocaleDateString()}`].filter(Boolean).join(' · ')}</Helper>
+          <div className="v2-scroll" style={{ maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: '18px', padding: '8px 10px', background: 'var(--bg)', borderRadius: 8, color: 'var(--text-2)' }}>
+            {p.description || 'No description was captured for this job.'}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function Detail({ d, history, menuOpen, setMenuOpen, onStage, onNotes, onDelete, navigate,
                   intForm, setIntForm, intWhat, setIntWhat, intWhen, setIntWhen,
                   intWhere, setIntWhere, intPrep, setIntPrep, intBusy,
@@ -752,6 +784,15 @@ function Detail({ d, history, menuOpen, setMenuOpen, onStage, onNotes, onDelete,
               <div style={{ padding: '10px 12px', borderLeft: '2px solid var(--accent)', background: 'var(--bg)', borderRadius: '0 8px 8px 0', fontSize: 12.5, fontStyle: 'italic', lineHeight: '19px', color: 'var(--text-2)', textWrap: 'pretty' }}>{d.last_email_snippet ? `“${d.last_email_snippet}”` : 'A reply was detected, but no snippet was stored.'}</div>
             </div>
           )}
+
+          {d.acknowledged_at && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Label>Application received</Label>
+              <Helper>{new Date(d.acknowledged_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })} · the company's "thank you for applying" email</Helper>
+            </div>
+          )}
+
+          <PostingAtApply appId={d.id} frozen={d.has_jd_snapshot} />
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
