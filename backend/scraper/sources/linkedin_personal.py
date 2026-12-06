@@ -931,7 +931,21 @@ async def _open_page(page, page_url: str, label: str, collected: list) -> bool:
     return True
 
 
-async def _scrape_collection(page, url: str, collection_name: str) -> list[dict]:
+DEFAULT_MAX_PAGES = 4      # 25 cards a page: 100 jobs per section; every card is a click on LinkedIn
+MAX_PAGES_CAP = 20
+
+
+def _page_limit(max_pages) -> int:
+    """Pages to read per section: the search's max_pages, else DEFAULT_MAX_PAGES, at most MAX_PAGES_CAP."""
+    try:
+        n = int(max_pages or DEFAULT_MAX_PAGES)
+    except (TypeError, ValueError):
+        n = DEFAULT_MAX_PAGES
+    return max(1, min(n, MAX_PAGES_CAP))
+
+
+async def _scrape_collection(page, url: str, collection_name: str,
+                             max_pages: int = DEFAULT_MAX_PAGES) -> list[dict]:
     """Scrape a LinkedIn collection: paginate via ?start=N, click each card for detail panel."""
     logger.info(f"Scraping LinkedIn collection: {collection_name}")
 
@@ -940,7 +954,7 @@ async def _scrape_collection(page, url: str, collection_name: str) -> list[dict]
     seen_ids = set()
 
     rate_limit_hits = 0
-    for page_num in range(20):  # up to 500 jobs
+    for page_num in range(_page_limit(max_pages)):
         start = page_num * PAGE_SIZE
         page_url = f"{url}?start={start}" if "?" not in url else f"{url}&start={start}"
         logger.info(f"Loading {collection_name} page {page_num + 1} (start={start})")
@@ -1021,7 +1035,8 @@ async def _find_collection_urls(page, hours_old=None) -> dict:
     return found
 
 
-async def _scrape_collections(page, names: list, hours_old=None) -> tuple[list, list]:
+async def _scrape_collections(page, names: list, hours_old=None,
+                              max_pages: int = DEFAULT_MAX_PAGES) -> tuple[list, list]:
     """Scrape each named collection; returns (jobs, warnings). A collection that cannot be
     found or loaded, or holds no cards, is a warning; an expired session raises."""
     warnings = []
@@ -1047,7 +1062,7 @@ async def _scrape_collections(page, names: list, hours_old=None) -> tuple[list, 
             await asyncio.sleep(random.uniform(*DELAY_BETWEEN_COLLECTIONS))
         scraped += 1
         try:
-            coll_jobs = await _scrape_collection(page, url, coll_name)
+            coll_jobs = await _scrape_collection(page, url, coll_name, max_pages)
         except LinkedInSessionExpiredError:
             raise
         except Exception as coll_err:
@@ -1092,7 +1107,8 @@ async def run(search: Search) -> dict:
         # Scrape each collection (errors per collection are non-fatal, but reported)
         try:
             all_jobs, coll_warnings = await _scrape_collections(
-                page, collections_to_scrape, getattr(search, "hours_old", None))
+                page, collections_to_scrape, getattr(search, "hours_old", None),
+                getattr(search, "max_pages", None))
         except LinkedInSessionExpiredError as expired:
             await session_alerts.report_down("linkedin_main", str(expired))
             raise
@@ -1317,7 +1333,8 @@ async def preview(search, db) -> dict:
     try:
         try:
             coll_jobs, coll_warnings = await _scrape_collections(
-                page, collections_to_scrape, getattr(search, "hours_old", None))
+                page, collections_to_scrape, getattr(search, "hours_old", None),
+                getattr(search, "max_pages", None))
             all_jobs.extend(coll_jobs)
             warnings.extend(coll_warnings)
         except LinkedInSessionExpiredError as expired:

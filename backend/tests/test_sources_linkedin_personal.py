@@ -629,7 +629,7 @@ async def test_scrape_collections_reports_a_missing_section(monkeypatch):
     monkeypatch.setattr(lp, "_find_collection_urls", found)
     scraped = []
 
-    async def coll(_page, url, name):
+    async def coll(_page, url, name, max_pages=None):
         scraped.append((name, url))
         return [{"job_id": "1"}]
     monkeypatch.setattr(lp, "_scrape_collection", coll)
@@ -652,7 +652,7 @@ async def test_scrape_collections_reports_an_empty_or_failed_collection(monkeypa
         return {"recommended": "u1", "top-applicant": "u2"}
     monkeypatch.setattr(lp, "_find_collection_urls", found)
 
-    async def coll(_page, url, name):
+    async def coll(_page, url, name, max_pages=None):
         if name == "recommended":
             return []
         raise RuntimeError("boom")
@@ -823,7 +823,7 @@ async def test_run_reports_a_missing_collection_as_an_error(monkeypatch):
     monkeypatch.setattr(sa, "report_up", ok)
     monkeypatch.setattr(lp, "_save_cookies", ok)
 
-    async def colls(_page, names, hours_old=None):
+    async def colls(_page, names, hours_old=None, max_pages=None):
         assert names == ["recommended", "top-applicant"]
         return [], ["top-applicant: no \"Show all\" link"]
     monkeypatch.setattr(lp, "_scrape_collections", colls)
@@ -835,3 +835,11 @@ async def test_run_reports_a_missing_collection_as_an_error(monkeypatch):
     result = await lp.run(search)
     assert result["jobs_found"] == 0
     assert result["error"] == "top-applicant: no \"Show all\" link"
+
+
+def test_page_limit_defaults_and_caps():
+    from backend.scraper.sources import linkedin_personal as lp
+    assert lp._page_limit(None) == lp.DEFAULT_MAX_PAGES
+    assert lp._page_limit(2) == 2
+    assert lp._page_limit(50) == lp.MAX_PAGES_CAP
+    assert lp._page_limit("x") == lp.DEFAULT_MAX_PAGES
