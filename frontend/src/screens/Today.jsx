@@ -106,14 +106,40 @@ const ASK_LABEL = { send_resume: 'Send résumé', send_email: 'Send email', repl
 
 // The morning plan (backend/curator/plan.py, also sent to Telegram at 9): open asks from Muse and the
 // app, today's fresh apply list with sponsor record and base résumé, and the outreach waiting for Muse.
-function MorningPlan({ plan, onResolve, onApplied, onSkip, onTailor, onMore }) {
+// A send_email ask's ready draft: To / Subject / body, and Send with a confirm step that names the recipient.
+function DraftPreview({ a, onSend }) {
+  const [confirm, setConfirm] = useState(false)
+  const [sending, setSending] = useState(false)
+  const d = a.draft
+  const to = (d.to || []).join(', ')
+  const send = async () => {
+    setSending(true)
+    try { await onSend(a) } finally { setSending(false); setConfirm(false) }
+  }
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+      <Helper size="xs">To: {to}{d.cc?.length ? ` · cc ${d.cc.join(', ')}` : ''}{d.attachments?.length ? ` · ${d.attachments.length} résumé PDF` : ''}</Helper>
+      <Helper size="xs">Subject: {d.subject}</Helper>
+      <div style={{ fontSize: 12, whiteSpace: 'pre-wrap', maxHeight: 140, overflow: 'auto', padding: '4px 8px', border: '1px solid var(--border, #ddd)', borderRadius: 4 }}>{d.body}</div>
+      {confirm
+        ? <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <Helper size="xs">Send to {to}?</Helper>
+            <Button size="xs" variant="primary" disabled={sending} onClick={send}>{sending ? 'Sending…' : 'Yes, send'}</Button>
+            <Button size="xs" variant="ghost" disabled={sending} onClick={() => setConfirm(false)}>Cancel</Button>
+          </div>
+        : <div><Button size="xs" variant="ai" onClick={() => setConfirm(true)}>Send</Button></div>}
+    </div>
+  )
+}
+
+function MorningPlan({ plan, onResolve, onSend, onApplied, onSkip, onTailor, onMore }) {
   if (!plan) return null
   const { apply = [], asks = [], outreach = [], target = 0, applied_today: done = 0 } = plan
   return (
     <section style={{ width: '100%', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
       <div style={{ flex: '2 1 560px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
         <Heading strong={600} size={16}>Fresh to apply · {done}/{target} applied today</Heading>
-        <Helper size="xs">Apply in this order: new, under 48 hours, US, at or above the fit threshold; best fit first, then freshest.</Helper>
+        <Helper size="xs">Apply in this order: new, under 48 hours (then up to 7 days, tagged older), US, at or above the fit threshold, at most 3 per company; best fit first, then freshest.</Helper>
         {apply.length === 0 && (done >= target
           ? <Helper>Target done for today. <Link onClick={onMore}>Show 5 more</Link> if you want to keep going.</Helper>
           : <Helper>Nothing fresh above the threshold right now.</Helper>)}
@@ -126,6 +152,7 @@ function MorningPlan({ plan, onResolve, onApplied, onSkip, onTailor, onMore }) {
                 {j.company}{j.posted_at ? ` · ${agoShort(j.posted_at)} ago` : ''} · {j.lane} → {j.base_resume || `no ${j.lane} base yet`}
               </Helper>
             </div>
+            {j.older && <Tag tone="neutral" title="Posted 2-7 days ago: filling the list when too few fresh jobs are left">older</Tag>}
             {j.score != null && <Tag tone={scoreTone(j.score)} title="Best résumé fit">{Math.round(j.score)}</Tag>}
             <Tag tone={j.h1b_verdict === 'likely' ? 'good' : j.h1b_verdict === 'unlikely' ? 'warn' : 'neutral'} title="Sponsor record (H-1B data)">{j.sponsor}</Tag>
             <Button size="xs" variant="ai" onClick={() => onTailor(j)} title="Pick-only tailoring from the point bank">Tailor</Button>
@@ -144,6 +171,7 @@ function MorningPlan({ plan, onResolve, onApplied, onSkip, onTailor, onMore }) {
             {(a.lead || a.resume || a.attachments) && (
               <Helper size="xs">{[a.lead && `to ${a.lead}`, a.resume && `résumé: ${a.resume}`, a.attachments && `attach: ${a.attachments.join(', ')}`].filter(Boolean).join(' · ')}</Helper>
             )}
+            {a.kind === 'send_email' && a.draft && <DraftPreview a={a} onSend={onSend} />}
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               {(a.link || a.job_url) && <Link href={a.link || a.job_url} target="_blank" rel="noreferrer">Open</Link>}
               <Button size="xs" variant="primary" style={{ marginLeft: 'auto' }} onClick={() => onResolve(a, 'done')}>Done</Button>
@@ -210,6 +238,14 @@ export default function Today() {
       setPlan((p) => ({ ...p, asks: p.asks.filter((x) => x.id !== a.id) }))
       push({ kind: 'success', msg: action === 'done' ? 'Done' : 'Snoozed until tomorrow' })
     } catch { push({ kind: 'error', msg: 'Could not update the ask' }) }
+  }
+
+  const sendAsk = async (a) => {
+    try {
+      const { data } = await api.post(`/actions/${a.id}/send`)
+      setPlan((p) => ({ ...p, asks: p.asks.filter((x) => x.id !== a.id) }))
+      push({ kind: 'success', msg: `Sent to ${(data.to || []).join(', ')}` })
+    } catch (e) { push({ kind: 'error', msg: e?.response?.data?.detail || 'The email was not sent' }) }
   }
 
   useEffect(() => {
@@ -315,7 +351,7 @@ export default function Today() {
 
       <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '16px 30px 40px', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
         {err && <Notice tone="bad" style={{ width: '100%' }}>{err}</Notice>}
-        <MorningPlan plan={plan} onResolve={resolveAsk} onApplied={applyPlanJob} onSkip={skipPlanJob} onTailor={setTailorJob} onMore={() => setPlanMore((m) => m + 5)} />
+        <MorningPlan plan={plan} onResolve={resolveAsk} onSend={sendAsk} onApplied={applyPlanJob} onSkip={skipPlanJob} onTailor={setTailorJob} onMore={() => setPlanMore((m) => m + 5)} />
         {!data && !err && <Spinner />}
         {data && (
           <>

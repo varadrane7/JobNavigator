@@ -202,7 +202,9 @@ def test_the_morning_plan_lists_fresh_us_jobs_with_sponsor_lane_and_base_resume(
     _job(test_db, company="Acme", title="Full Stack Engineer", loc_country="US", best_cv_score=85,
          posted_at=now - timedelta(hours=2), external_id="a")
     _job(test_db, company="Old", title="SWE", loc_country="US", best_cv_score=99,
-         posted_at=now - timedelta(hours=60), external_id="o")                       # too old
+         posted_at=now - timedelta(hours=60), external_id="o")                       # older: after the fresh
+    _job(test_db, company="Ancient", title="SWE", loc_country="US", best_cv_score=99,
+         posted_at=now - timedelta(days=8), external_id="an")                       # past 7 days
     _job(test_db, company="Far", title="SWE", loc_country="DE", best_cv_score=99, posted_at=now, external_id="f")
     _job(test_db, company="Low", title="SWE", loc_country="US", best_cv_score=60, posted_at=now, external_id="l")
     test_db.add(Resume(name="Varad Rane - Fintech", is_base=True))
@@ -211,7 +213,9 @@ def test_the_morning_plan_lists_fresh_us_jobs_with_sponsor_lane_and_base_resume(
     test_db.commit()
     text, kb = plan.morning_plan(test_db, today=date(2026, 12, 6), now=now)       # a Sunday
     assert text.index("Goldman Sachs") < text.index("Acme")
-    assert "Old" not in text and "Far" not in text and "Low" not in text
+    assert text.index("Acme") < text.index("Old") and "60h" not in text and "2d <i>older</i>" in text
+    assert "(2 fresh + 1 older" in text
+    assert "Ancient" not in text and "Far" not in text and "Low" not in text
     assert "H-1B ✓ 1200 LCA" in text and "Fintech/Banks → Varad Rane - Fintech" in text
     assert "Full-stack/AI" in text and "no Full-stack/AI base yet" in text
     assert "Send the résumé to Asha" in text and "weekly review with Claude" in text
@@ -340,3 +344,45 @@ def test_the_apply_list_stops_at_the_days_target_instead_of_refilling(test_db):
     test_db.commit()
     assert plan.remaining_today(test_db) == (2, 2, 0)
     assert plan.remaining_today(test_db, more=5) == (2, 2, 5)
+
+
+def test_older_jobs_fill_the_list_only_when_too_few_are_fresh(test_db, api_client):
+    from backend.curator import plan
+    put_setting(test_db, "fit_score_threshold", "70")
+    put_setting(test_db, "nag_apply_target", "3")
+    test_db.commit()
+    now = datetime.now(timezone.utc)
+    _job(test_db, company="Fresh", title="SWE", loc_country="US", best_cv_score=75, posted_at=now - timedelta(hours=3),
+         external_id="fr")
+    _job(test_db, company="Older", title="SWE", loc_country="US", best_cv_score=95,
+         posted_at=now - timedelta(days=3), external_id="ol")
+    _job(test_db, company="OlderBlocked", title="SWE", loc_country="US", best_cv_score=96,
+         posted_at=now - timedelta(days=2, hours=2), description="We are unable to sponsor visas for this role.", external_id="ob")
+    _job(test_db, company="OlderNoSponsor", title="SWE", loc_country="US", best_cv_score=99,
+         posted_at=now - timedelta(days=4), h1b_verdict="unlikely", external_id="on")
+    _job(test_db, company="TooOld", title="SWE", loc_country="US", best_cv_score=99,
+         posted_at=now - timedelta(days=9), external_id="to")
+    rows = plan.apply_list_rows(test_db, now=now)
+    assert [(j.company, o) for j, o in rows] == [("Fresh", False), ("Older", True), ("OlderNoSponsor", True)]
+    assert [(j.company, o) for j, o in plan.apply_list_rows(test_db, limit=1, now=now)] == [("Fresh", False)]
+    apply = api_client.get("/api/plan/today").json()["apply"]
+    assert [(j["company"], j.get("older")) for j in apply] == [("Fresh", None), ("Older", True), ("OlderNoSponsor", True)]
+
+
+def test_at_most_three_roles_per_company(test_db):
+    from backend.curator import plan
+    put_setting(test_db, "fit_score_threshold", "70")
+    test_db.commit()
+    now = datetime.now(timezone.utc)
+    for i in range(5):
+        _job(test_db, company="Big Co", title=f"SWE {i}", loc_country="US", best_cv_score=90 - i, posted_at=now,
+             external_id=f"b{i}")
+    _job(test_db, company="Small", title="SWE", loc_country="US", best_cv_score=80, posted_at=now, external_id="s")
+    names = [j.title for j in plan.apply_list(test_db, now=now)]
+    assert names == ["SWE 0", "SWE 1", "SWE 2", "SWE"]
+    # three applications to the company already (any casing / spacing of its name): none of its jobs is listed
+    for i in range(3):
+        j = _job(test_db, company="BIG  co", title=f"Applied {i}", status="applied", external_id=f"ap{i}")
+        test_db.add(Application(job_id=j.id))
+    test_db.commit()
+    assert [j.company for j in plan.apply_list(test_db, now=now)] == ["Small"]

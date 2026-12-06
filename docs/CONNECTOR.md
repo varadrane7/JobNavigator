@@ -109,20 +109,31 @@ step needs the user, it raises an **ask**; the user gets it on Telegram at once 
 
 | Tool | Arguments |
 | --- | --- |
-| `ask_varad` | `kind` (`send_resume`, `send_email`, `reply_decision`, `other`) and `text` (required); `lead_id`, `job_id` (id or number), `resume` (name), `attachments` (list of file names), `link` (LinkedIn thread or profile), `agent` |
+| `ask_varad` | `kind` (`send_resume`, `send_email`, `reply_decision`, `other`) and `text` (required); `lead_id`, `job_id` (id or number), `resume` (name), `attachments` (list of file names), `link` (LinkedIn thread or profile), `agent`; for `send_email` an optional `draft` (below) |
 | `list_asks` | `status` (`open` by default, `snoozed`, `done`, `all`), `limit` |
 | `resolve_ask` | `ask_id`, `action` (`done` or `snooze`), `days` (1-30, default 1), `note` |
 | `muse_queue` | `limit` |
 | `complete_outreach` | `task_id`; `lead_ids` (the leads logged for it), `note`, `skip` (nobody suitable found) |
+
+**A ready email.** A `send_email` ask may carry a `draft` the user can send from the app instead of
+writing it himself: `{"to": ["asha@acme.com"], "cc": [], "subject": "...", "body": "plain text",
+"attachments": ["<résumé id>"]}`. `to`, `subject` and `body` are required; `attachments` are résumé
+ids from `list_resumes` (the tailored copy or a base), rendered as PDF and named like a download
+(`VaradRane_Resume_Acme.pdf` for a copy tailored to an Acme job). The draft shows on Today and on
+Telegram with a **Send** button; nothing leaves until the user confirms the recipient (Today: Send,
+then confirm; Telegram: Send, then "Send to <email>? Yes"). Sending marks the ask done and notes it on
+the application and the lead. The agent never sends; `POST /api/actions/{id}/send` is the user's
+button. It answers `503` while SMTP is not configured (`SMTP_USER`, `SMTP_PASSWORD` in `.env`).
 
 The same asks over the REST API (the dashboard's credentials: `X-API-Key` and `X-Account-Token`,
 as for `/api/contacts` below), for an agent that is not connected over MCP:
 
 | Route | Body / query | Answer |
 | --- | --- | --- |
-| `POST /api/actions` | JSON with the `ask_varad` fields: `kind`, `text` (required), `lead_id`, `job_id` (id or number), `resume`, `attachments`, `link`, `agent` | `201` with the ask (`id`, `kind`, `status`, `text`, job and lead details, `sent_to_telegram`); `422` for a bad kind or a missing text, `404` for an unknown job or lead |
+| `POST /api/actions` | JSON with the `ask_varad` fields: `kind`, `text` (required), `lead_id`, `job_id` (id or number), `resume`, `attachments`, `link`, `agent`, `draft` (`send_email` only) | `201` with the ask (`id`, `kind`, `status`, `text`, job and lead details, `sent_to_telegram`); `422` for a bad kind or a missing text, `404` for an unknown job or lead |
 | `GET /api/actions` | `status` (`open` by default, `snoozed`, `done`, `all`), `limit` (1-200) | `{"total", "asks": [...]}` |
 | `POST /api/actions/{id}/resolve` | `{"action": "done" or "snooze", "days": 1, "note": "..."}` | the ask |
+| `POST /api/actions/{id}/send` | none (the user's Send button only) | the ask, done, with `sent`, `to`, `subject`, `attachments` (file names); `503` SMTP off, `422` no draft or already done, `502` the mail server refused it (the ask stays open) |
 
 ```sh
 curl -s https://jobs.example.com/api/actions -H "X-API-Key: <install key>" \

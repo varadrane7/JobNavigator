@@ -885,6 +885,8 @@ async def _handle_callback(callback_data: str, message_id: int = None):
 
         else:
             from backend.curator import actions
+            if callback_data.startswith((actions.CB_SEND, actions.CB_SEND_OK)):
+                return await _send_ask_callback(db, callback_data)
             if callback_data.startswith(actions.CALLBACK_PREFIXES):
                 done = callback_data.startswith(actions.CB_DONE)
                 ref = callback_data[len(actions.CB_DONE if done else actions.CB_SNOOZE):]
@@ -899,3 +901,34 @@ async def _handle_callback(callback_data: str, message_id: int = None):
         return "Unknown action"
     finally:
         db.close()
+
+
+async def _send_ask_callback(db, callback_data: str) -> str:
+    """An ask's Send button: the first tap posts "Send to <email>? Yes"; only that Yes sends the draft."""
+    from backend.curator import actions, mailer
+    confirmed = callback_data.startswith(actions.CB_SEND_OK)
+    ref = callback_data[len(actions.CB_SEND_OK if confirmed else actions.CB_SEND):]
+    try:
+        item = actions.get_item(db, ref)
+    except actions.ActionError:
+        return "That ask is gone."
+    if not mailer.configured():
+        return "Email sending is off (SMTP not set up)."
+    try:
+        mailer.sendable(item)
+    except mailer.MailError as e:
+        return str(e)
+    to = ", ".join(item.draft.get("to") or [])
+    if not confirmed:
+        chat_id, token = resolve_target()
+        if not chat_id:
+            return "No Telegram chat to confirm in."
+        text, kb = actions.confirm_send_message(actions.row(db, item))
+        await _send_message(chat_id, text, reply_markup=kb, **_bot(token))
+        return f"Confirm: send to {to}?"[:190]
+    try:
+        await mailer.send_ask(db, item)
+    except (mailer.MailOff, mailer.MailError) as e:
+        db.rollback()
+        return str(e)[:190]
+    return f"Sent to {to} ✓"[:190]

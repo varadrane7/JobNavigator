@@ -136,13 +136,14 @@ def plan_today(more: int = 0, db: Session = Depends(get_db)):
     resumes = plan.base_resumes_by_lane(db)
     target, done, left = plan.remaining_today(db, more=min(max(more, 0), 50))
     jobs = []
-    for j in (plan.apply_list(db, left, now=now) if left else []):
+    for j, older in (plan.apply_list_rows(db, left, now=now) if left else []):
         ln = plan.lane(j)
         jobs.append({"id": str(j.id), "short_id": j.short_id, "company": j.company, "title": j.title,
                      "url": j.apply_url or j.url, "score": j.best_cv_score,
                      "posted_at": (j.posted_at or j.discovered_at).isoformat() if (j.posted_at or j.discovered_at) else None,
                      "h1b_verdict": j.h1b_verdict, "h1b_lca_count": j.h1b_company_lca_count,
-                     "sponsor": plan.sponsor_flag(j), "lane": ln, "base_resume": resumes.get(ln)})
+                     "sponsor": plan.sponsor_flag(j), "lane": ln, "base_resume": resumes.get(ln),
+                     **({"older": True} if older else {})})
     return {"apply": jobs, "target": target, "applied_today": done, "asks": [actions.row(db, a) for a in actions.open_items(db, actions.VARAD)],
             "outreach": [actions.row(db, o) for o in actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))]}
 
@@ -158,6 +159,7 @@ class AskIn(BaseModel):
     attachments: Optional[list[str]] = None
     link: Optional[str] = None
     agent: Optional[str] = None
+    draft: Optional[dict] = None       # send_email only: {to, cc, subject, body, attachments: [résumé ids]}
 
 
 @router.post("/actions", status_code=201, summary="Raise an ask for Varad (pushed to Telegram with Done / Snooze)")
@@ -236,6 +238,27 @@ def resolve_action(action_id: str, body: ActionResolve, db: Session = Depends(ge
         raise HTTPException(404 if "no such" in str(e) or "not an id" in str(e) else 422, str(e))
     db.commit()
     return actions.row(db, item)
+
+
+@router.post("/actions/{action_id}/send", summary="Send a send_email ask's draft over SMTP, then mark it done")
+async def send_action(action_id: str, db: Session = Depends(get_db)):
+    """The only way a draft leaves the app: Varad's explicit Send (Today, or the Telegram Yes). 503 while SMTP is
+    not configured; 502 when the server refused it (the ask stays open)."""
+    from backend.curator import actions, mailer
+    if not mailer.configured():
+        raise HTTPException(503, mailer.OFF_MESSAGE)
+    try:
+        item = actions.get_item(db, action_id)
+    except actions.ActionError as e:
+        raise HTTPException(404, str(e))
+    try:
+        sent = await mailer.send_ask(db, item)
+    except mailer.MailOff as e:
+        raise HTTPException(503, str(e))
+    except mailer.MailError as e:
+        db.rollback()
+        raise HTTPException(422 if "no email draft" in str(e) or "already done" in str(e) else 502, str(e))
+    return {**actions.row(db, item), **sent}
 
 
 class ContactPatch(BaseModel):

@@ -737,6 +737,7 @@ class ActionItem(AccountScoped, Base):
     application_id = Column(UUID(as_uuid=True), ForeignKey("applications.id", ondelete="SET NULL"), nullable=True)
     resume_name = Column(String, nullable=True)
     attachments = Column(JSON, nullable=True)       # ["résumé.pdf", ...]: names only, never files
+    draft = Column(JSON, nullable=True)             # send_email: {to, cc, subject, body, attachments: [résumé ids]} (curator/mailer.py)
     link = Column(String, nullable=True)            # LinkedIn thread or profile
     agent = Column(String(40), nullable=True)       # who raised it (muse), None = the app
     dedupe_key = Column(String, nullable=True, index=True)   # outreach:<job id>, app_follow_up:<application id>:<n>

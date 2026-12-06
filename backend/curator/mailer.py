@@ -1,0 +1,135 @@
+"""Send an email ask's draft over SMTP (iCloud by default), only when Varad says so.
+
+An agent raises a send_email ask with a ready `draft` (to, cc, subject, plain-text body, attachments as résumé
+ids; curator/actions.clean_draft). Varad sends it from Today (Send, then a confirm with the recipient) or from
+Telegram (Send, then "Send to <email>? Yes"). Nothing here runs on its own: `send_ask` is the only way out,
+called by POST /api/actions/{id}/send and the Telegram Yes button.
+
+Config (env): SMTP_HOST (smtp.mail.me.com), SMTP_PORT (587, STARTTLS), SMTP_USER, SMTP_PASSWORD (an Apple
+app-specific password), SMTP_FROM (default SMTP_USER). Off while SMTP_PASSWORD or SMTP_USER is unset.
+"""
+import asyncio
+import logging
+import os
+import smtplib
+import ssl
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
+
+from backend.models.db import ActionItem, Application, Contact, Resume
+
+logger = logging.getLogger("jobnavigator.curator.mailer")
+
+OFF_MESSAGE = ("Email sending is off: set SMTP_USER and SMTP_PASSWORD (an Apple app-specific password) in .env "
+               "and restart the backend.")
+
+
+class MailOff(RuntimeError):
+    """SMTP is not configured."""
+
+
+class MailError(RuntimeError):
+    """The draft could not be sent; the ask stays open. Text is for the user."""
+
+
+def settings() -> dict:
+    user = (os.environ.get("SMTP_USER") or "").strip()
+    return {"host": (os.environ.get("SMTP_HOST") or "smtp.mail.me.com").strip(),
+            "port": int((os.environ.get("SMTP_PORT") or "587").strip() or 587),
+            "user": user, "password": os.environ.get("SMTP_PASSWORD") or "",
+            "from": (os.environ.get("SMTP_FROM") or "").strip() or user}
+
+
+def configured() -> bool:
+    s = settings()
+    return bool(s["user"] and s["password"])
+
+
+def sendable(item: ActionItem) -> None:
+    """Raise MailError unless `item` is an open send_email ask with a draft."""
+    if item.kind != "send_email" or not item.draft:
+        raise MailError("This ask has no email draft to send.")
+    if item.status == "done":
+        raise MailError("This ask is already done.")
+
+
+async def _attachment(db, resume_id: str) -> tuple[str, bytes]:
+    """(file name, PDF bytes) through the résumé PDF export, named as a download is
+    (VaradRane_Resume_<Company>.pdf for a tailored copy)."""
+    from fastapi import HTTPException
+    from backend.api import routes_resumes as rr
+    resume = db.query(Resume).filter(Resume.id == resume_id).first()
+    if resume is None:
+        raise MailError(f"The attached résumé {resume_id} is gone.")
+    try:
+        resp = await rr.export_pdf(str(resume.id), None, None, db)
+    except HTTPException as e:
+        raise MailError(f"Could not render {resume.name} as PDF: {e.detail}")
+    return rr._resume_download_name(db, resume) + ".pdf", bytes(resp.body)
+
+
+def build_message(cfg: dict, draft: dict, files: list) -> EmailMessage:
+    msg = EmailMessage()
+    msg["From"] = cfg["from"]
+    msg["To"] = ", ".join(draft["to"])
+    if draft.get("cc"):
+        msg["Cc"] = ", ".join(draft["cc"])
+    msg["Subject"] = draft["subject"]
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=(cfg["from"].split("@")[-1] or None))
+    msg.set_content(draft["body"])
+    for name, data in files:
+        msg.add_attachment(data, maintype="application", subtype="pdf", filename=name)
+    return msg
+
+
+def _smtp_send(cfg: dict, msg: EmailMessage) -> None:
+    with smtplib.SMTP(cfg["host"], cfg["port"], timeout=30) as s:
+        s.starttls(context=ssl.create_default_context())
+        s.login(cfg["user"], cfg["password"])
+        s.send_message(msg)
+
+
+def _log(db, item: ActionItem, draft: dict, files: list) -> str:
+    now = datetime.now(timezone.utc)
+    to = ", ".join(draft["to"])
+    line = f"{now.date().isoformat()} emailed {to}: {draft['subject']}" + (
+        f" (attached {', '.join(n for n, _ in files)})" if files else "")
+    app = None
+    if item.application_id:
+        app = db.query(Application).filter(Application.id == item.application_id).first()
+    elif item.job_id:
+        app = db.query(Application).filter(Application.job_id == item.job_id).first()
+    if app is not None:
+        app.notes = (app.notes + "\n" if app.notes else "") + line
+    if item.lead_id:
+        lead = db.query(Contact).filter(Contact.id == item.lead_id).first()
+        if lead is not None:
+            lead.last_sent_text = draft["body"]
+            lead.last_action_at = now
+    return line
+
+
+async def send_ask(db, item: ActionItem) -> dict:
+    """Send the ask's draft, then mark the ask done with what was sent and log it on the application / lead.
+    Raises MailOff when SMTP is not configured and MailError when nothing was sent (the ask stays open).
+    Commits."""
+    from backend.curator import actions
+    if not configured():
+        raise MailOff(OFF_MESSAGE)
+    sendable(item)
+    draft = dict(item.draft)
+    files = [await _attachment(db, rid) for rid in draft.get("attachments") or []]
+    cfg = settings()
+    msg = build_message(cfg, draft, files)
+    try:
+        await asyncio.to_thread(_smtp_send, cfg, msg)
+    except (smtplib.SMTPException, OSError) as e:
+        logger.warning(f"send of ask {item.id} failed: {type(e).__name__}")
+        raise MailError(f"The email was not sent: {type(e).__name__}: {e}"[:300])
+    line = _log(db, item, draft, files)
+    actions.resolve(db, item, "done", note=("Sent: " + line)[:actions.MAX_TEXT])
+    db.commit()
+    return {"sent": True, "to": draft["to"], "cc": draft.get("cc") or [], "subject": draft["subject"],
+            "attachments": [n for n, _ in files]}

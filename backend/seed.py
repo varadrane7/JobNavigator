@@ -826,6 +826,8 @@ def run_migrations(db):
         "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS missed_scrapes INTEGER",
         "ALTER TABLE companies ADD COLUMN IF NOT EXISTS board_signature VARCHAR(64)",
         "ALTER TABLE companies ADD COLUMN IF NOT EXISTS board_count INTEGER",
+        # an email ask's ready draft (curator/mailer.py): to, cc, subject, body, attachments (résumé ids)
+        "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS draft JSON",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS fit_summary",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS fit_strengths",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS fit_gaps",

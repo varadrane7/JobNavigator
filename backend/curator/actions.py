@@ -118,7 +118,7 @@ def row(db, item: ActionItem, full: bool = False) -> dict:
            "lead": f"{lead.name} ({lead.company})" if lead and lead.company else (lead.name if lead else None),
            "resume": item.resume_name, "attachments": item.attachments or None, "link": item.link,
            "agent": item.agent, "snoozed_until": item.snoozed_until.isoformat() if item.snoozed_until else None,
-           "result": item.result, "lead_ids": item.lead_ids or None}
+           "result": item.result, "lead_ids": item.lead_ids or None, "draft": item.draft or None}
     if item.kind == OUTREACH and job is not None and full:
         out.update(jd_hints(job.description))
         linked = (db.query(Contact).filter(Contact.job_id == job.id).count())
@@ -137,9 +137,65 @@ def _short_text(value, what: str, required: bool = False) -> Optional[str]:
     return text or None
 
 
+_EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
+MAX_BODY = 10000
+
+
+def _addresses(value, what: str, required: bool = False) -> list:
+    if value is None or value == "" or value == []:
+        if required:
+            raise ActionError(f"draft.{what} is required")
+        return []
+    items = value if isinstance(value, list) else re.split(r"[,;]", str(value))
+    out = [str(a).strip() for a in items if str(a).strip()]
+    bad = [a for a in out if not _EMAIL_RE.match(a)]
+    if bad:
+        raise ActionError(f"draft.{what}: not an email address: {bad[0]}")
+    if required and not out:
+        raise ActionError(f"draft.{what} is required")
+    return out
+
+
+def clean_draft(db, draft) -> Optional[dict]:
+    """A send_email ask's ready email: {to, cc, subject, body, attachments}; addresses as lists, attachments as
+    résumé ids (a tailored copy or a base) that must exist. Plain-text body. None when no draft was given."""
+    import uuid as _uuid
+    from backend.models.db import Resume
+    if draft is None:
+        return None
+    if not isinstance(draft, dict):
+        raise ActionError("draft must be an object with to, subject and body")
+    unknown = set(draft) - {"to", "cc", "subject", "body", "attachments"}
+    if unknown:
+        raise ActionError("draft takes to, cc, subject, body and attachments, not " + ", ".join(sorted(unknown)))
+    subject = _short_text(draft.get("subject"), "draft.subject", required=True)
+    if "\n" in subject or "\r" in subject:
+        raise ActionError("draft.subject must be one line")
+    body = str(draft.get("body") or "").strip()
+    if not body:
+        raise ActionError("draft.body is required")
+    if len(body) > MAX_BODY:
+        raise ActionError(f"draft.body is longer than {MAX_BODY} characters")
+    ids = draft.get("attachments") or []
+    if not isinstance(ids, list):
+        raise ActionError("draft.attachments must be a list of résumé ids")
+    resume_ids = []
+    for ref in ids:
+        try:
+            rid = _uuid.UUID(str(ref))
+        except (TypeError, ValueError):
+            raise ActionError(f"draft.attachments: not a résumé id: {ref}")
+        if db.query(Resume.id).filter(Resume.id == rid).first() is None:
+            raise ActionError(f"no such résumé: {ref}")
+        resume_ids.append(str(rid))
+    return {"to": _addresses(draft.get("to"), "to", required=True), "cc": _addresses(draft.get("cc"), "cc"),
+            "subject": subject, "body": body, "attachments": resume_ids}
+
+
 def create_ask(db, data: dict) -> ActionItem:
     """A new ask for Varad from an agent. Keys: kind, text, lead_id, job_id (a Job), resume, attachments,
-    link, agent. Does not commit."""
+    link, agent, and for kind send_email an optional `draft` (clean_draft) that Varad can send from the app.
+    Does not commit."""
     kind = str(data.get("kind") or "").strip()
     if kind not in ASK_KINDS:
         raise ActionError("kind must be one of " + ", ".join(ASK_KINDS))
@@ -151,12 +207,16 @@ def create_ask(db, data: dict) -> ActionItem:
     if data.get("lead_id"):
         lead_id = get_lead_id(db, data["lead_id"])
     job: Optional[Job] = data.get("job")
+    draft = data.get("draft")
+    if draft is not None and kind != "send_email":
+        raise ActionError("a draft goes only with kind send_email")
+    draft = clean_draft(db, draft)
     item = ActionItem(owner=VARAD, kind=kind, status="open", text=text, lead_id=lead_id,
                       job_id=job.id if job is not None else None,
                       resume_name=_short_text(data.get("resume"), "resume"),
                       attachments=[a.strip() for a in attachments if a.strip()] if attachments else None,
                       link=_short_text(data.get("link"), "link"),
-                      agent=(_short_text(data.get("agent"), "agent") or "")[:40] or None)
+                      agent=(_short_text(data.get("agent"), "agent") or "")[:40] or None, draft=draft)
     db.add(item)
     return item
 
@@ -327,7 +387,9 @@ def raise_app_follow_ups(db, today: Optional[date] = None) -> list:
 KIND_LABEL = {"send_resume": "Send résumé", "send_email": "Send email", "reply_decision": "Reply needs a decision",
               "other": "Ask", APP_FOLLOW_UP: "Application follow-up", OUTREACH: "Outreach"}
 CB_DONE, CB_SNOOZE = "askdone_", "asksnz_"
-CALLBACK_PREFIXES = (CB_DONE, CB_SNOOZE)
+# Send a draft: the first tap asks "Send to <email>? Yes", only the Yes sends (curator/mailer.py)
+CB_SEND, CB_SEND_OK = "asksend_", "asksendok_"
+CALLBACK_PREFIXES = (CB_DONE, CB_SNOOZE, CB_SEND, CB_SEND_OK)
 
 
 def ask_line(r: dict, html_mode: bool = True) -> str:
@@ -353,11 +415,30 @@ def ask_message(r: dict) -> tuple[str, dict]:
     link = r.get("link") or (r.get("job_url") if r["kind"] == APP_FOLLOW_UP else None)
     if link:
         lines.append(_h.escape(link, quote=False))
+    d = r.get("draft")
+    if d:
+        lines.append(f"<b>Draft</b> to {_h.escape(', '.join(d.get('to') or []))}"
+                     + (f" (cc {_h.escape(', '.join(d['cc']))})" if d.get("cc") else "")
+                     + f"\nSubject: {_h.escape(d.get('subject') or '')}"
+                     + (f"\nAttach: {len(d['attachments'])} résumé PDF{'s' if len(d['attachments']) != 1 else ''}"
+                        if d.get("attachments") else "")
+                     + f"\n<pre>{_h.escape((d.get('body') or '')[:1500])}</pre>")
     if r.get("agent"):
         lines.append(f"<i>from {_h.escape(r['agent'])}</i>")
-    kb = {"inline_keyboard": [[{"text": "✅ Done", "callback_data": CB_DONE + r["id"]},
-                               {"text": "💤 Snooze 1 day", "callback_data": CB_SNOOZE + r["id"]}]]}
-    return "\n".join(lines), kb
+    buttons = [{"text": "✅ Done", "callback_data": CB_DONE + r["id"]},
+               {"text": "💤 Snooze 1 day", "callback_data": CB_SNOOZE + r["id"]}]
+    if d:
+        buttons.insert(0, {"text": "📧 Send", "callback_data": CB_SEND + r["id"]})
+    return "\n".join(lines), {"inline_keyboard": [buttons]}
+
+
+def confirm_send_message(r: dict) -> tuple[str, dict]:
+    """(HTML text, inline keyboard) of the second step: "Send to <email>? Yes"."""
+    import html as _h
+    d = r.get("draft") or {}
+    to = ", ".join(d.get("to") or [])
+    text = (f"📧 Send to <b>{_h.escape(to)}</b>?\nSubject: {_h.escape(d.get('subject') or '')}")
+    return text, {"inline_keyboard": [[{"text": f"Yes, send to {to}"[:60], "callback_data": CB_SEND_OK + r["id"]}]]}
 
 
 def push_ask_sync(db, item: ActionItem) -> bool:

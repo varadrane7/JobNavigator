@@ -884,14 +884,26 @@ TOOLS: tuple[Tool, ...] = (
          "Snooze buttons: kind send_resume (send a résumé to someone on LinkedIn), send_email (an email, with "
          "attachments), reply_decision (a reply needs his decision), other. text says exactly what to do and why. "
          "Give lead_id or job_id when it is about one, resume (the résumé's name) and attachments (file names) when "
-         "files are involved, link (the LinkedIn thread or profile), and agent (your name). Never send files yourself.",
+         "files are involved, link (the LinkedIn thread or profile), and agent (your name). Never send files yourself. "
+         "For send_email you may attach a ready draft: {to, cc, subject, body (plain text), attachments (résumé ids "
+         "from list_resumes: the tailored copy or a base)}; Varad reviews it and sends it from the app with one "
+         "confirmed tap (the PDF goes out as <Name>_Resume_<Company>.pdf). Nothing is sent without him.",
          _schema({"kind": {"type": "string", "enum": ["send_resume", "send_email", "reply_decision", "other"]},
                   "text": {"type": "string", "maxLength": 2000}, "lead_id": {"type": "string"},
                   "job_id": {"type": "string", "description": "A job's id or number"},
                   "resume": {"type": "string", "description": "The résumé to send, by name"},
                   "attachments": {"type": "array", "items": {"type": "string"}},
                   "link": {"type": "string", "description": "LinkedIn thread or profile URL"},
-                  "agent": {"type": "string"}}, ["kind", "text"]),
+                  "agent": {"type": "string"},
+                  "draft": {"type": "object", "description": "send_email only: the email ready to send",
+                            "properties": {"to": {"type": "array", "items": {"type": "string"}},
+                                           "cc": {"type": "array", "items": {"type": "string"}},
+                                           "subject": {"type": "string", "maxLength": 2000},
+                                           "body": {"type": "string", "maxLength": 10000},
+                                           "attachments": {"type": "array", "items": {"type": "string"},
+                                                           "description": "Résumé ids to attach as PDF"}},
+                            "required": ["to", "subject", "body"], "additionalProperties": False}},
+                 ["kind", "text"]),
          ask_varad, write=True, title="Ask Varad"),
     Tool("list_asks", "Asks waiting for Varad (open by default; status done, snoozed or all for others), including "
          "the application follow-up emails the app raises after 5-7 and 14 business days with no reply.",
