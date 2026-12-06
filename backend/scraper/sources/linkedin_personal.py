@@ -1,4 +1,7 @@
-"""LinkedIn Personal source — scrapes /jobs/collections/recommended/ + /jobs/collections/top-applicant/."""
+"""LinkedIn Personal source — scrapes the two /jobs/ sections "Jobs based on your preferences"
+(collection "recommended") and "Jobs where you'd be a top applicant" ("top-applicant") through
+their "Show all" /jobs/search-results/ links. The /jobs/collections/ pages were retired in
+Nov 2026 (they show "No matching jobs found")."""
 import asyncio
 import json
 import logging
@@ -52,10 +55,86 @@ DELAY_ENRICHMENT = (5.0, 8.0)          # between enrichment page visits
 DELAY_SCROLL = (1.0, 2.0)              # between scroll iterations
 PAGE_TIMEOUT = 20 * 60                 # one page of 25 cards; a slow host needs 7 min
 
+JOBS_HOME = "https://www.linkedin.com/jobs/"
+# Each /jobs/ section's "Show all" link names its section in the `origin` param; its keywords
+# are the user's own, so the link is read from the page rather than built here.
 ALL_COLLECTIONS = {
-    "recommended": "https://www.linkedin.com/jobs/collections/recommended/",
-    "top-applicant": "https://www.linkedin.com/jobs/collections/top-applicant/",
+    "recommended": "JobSearchOrigin_PREFERENCES_LANDING",
+    "top-applicant": "JobSearchOrigin_QUALIFICATION_LANDING",
 }
+# Search-results cards: class names are hashed, the componentkey is stable (it appears twice
+# per card, so cards are deduped by it).
+CARD_SELECTOR = 'div[role="button"][componentkey^="job-card-component-ref-"]'
+LEGACY_CARD_SELECTOR = 'a[href*="/jobs/view/"]'
+
+
+def _collections_to_scrape(sources) -> list:
+    """The collections a search asks for, old spellings ("top_applicant") included; all of
+    them when it names none we know."""
+    from backend.scraper.search_modes import LINKEDIN_COLLECTION_ALIASES
+    wanted = []
+    for name in sources or []:
+        name = LINKEDIN_COLLECTION_ALIASES.get(name, name)
+        if name in ALL_COLLECTIONS and name not in wanted:
+            wanted.append(name)
+    return wanted or list(ALL_COLLECTIONS)
+
+
+def _collection_search_url(href: str, hours_old=None) -> str:
+    """A "Show all" href as the search to paginate: without the landing's pinned postings
+    (originToLandingJobPostings, currentJobId, start), with f_TPR when `hours_old` is set."""
+    from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qsl, urlencode, quote
+    parts = urlsplit(urljoin(JOBS_HOME, href))
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+             if k not in ("originToLandingJobPostings", "currentJobId", "start", "f_TPR")]
+    if hours_old:
+        query.append(("f_TPR", f"r{int(hours_old) * 3600}"))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query, quote_via=quote), ""))
+
+
+def _collection_urls_from_links(hrefs, hours_old=None) -> dict:
+    """{collection: search URL} from the /jobs/ page's links, matched by their `origin`."""
+    from urllib.parse import urlsplit, parse_qs
+    by_origin = {origin: name for name, origin in ALL_COLLECTIONS.items()}
+    found = {}
+    for href in hrefs or []:
+        if "/jobs/search-results" not in (href or ""):
+            continue
+        origin = (parse_qs(urlsplit(href).query).get("origin") or [""])[0]
+        name = by_origin.get(origin)
+        if name and name not in found:
+            found[name] = _collection_search_url(href, hours_old)
+    return found
+
+
+def _parse_card_lines(lines) -> dict:
+    """A search-results card's innerText lines -> title, company, location, salary, posted,
+    easy_apply. Line 0 is the title (" (Verified job)" appended on verified posts), the next
+    line repeats it (sometimes cut with "…"), then company and location."""
+    lines = [l.strip() for l in lines or [] if l and l.strip()]
+    out = {"title": "", "company": "", "location": "", "salary_text": "", "posted": "",
+           "easy_apply": False}
+    if not lines:
+        return out
+    title = re.sub(r"\s*\(Verified job\)$", "", lines[0]).strip()
+    out["title"] = title
+    rest = lines[1:]
+    if rest:
+        repeat = rest[0].rstrip("…").rstrip(".").strip()
+        if rest[0] == title or (repeat and title.startswith(repeat)):
+            rest = rest[1:]
+    if rest:
+        out["company"] = rest[0]
+    if len(rest) > 1 and "$" not in rest[1] and not rest[1].startswith("Posted"):
+        out["location"] = rest[1]
+    for line in lines[1:]:
+        if not out["salary_text"] and re.search(r"\$\s*[\d,.]+", line):
+            out["salary_text"] = line
+        elif not out["posted"] and re.match(r"Posted\b", line):
+            out["posted"] = line[len("Posted"):].strip()
+        elif line == "Easy Apply":
+            out["easy_apply"] = True
+    return out
 
 
 async def _check_rate_limit(page) -> bool:
@@ -334,6 +413,21 @@ def _parse_salary_text(text: str) -> dict:
 
 async def _extract_detail_description(page) -> str:
     """Extract job description text from the right-side detail panel."""
+    # Current layout: the expandable text box of the "About the job" section.
+    try:
+        text = await page.evaluate("""() => {
+            const h = Array.from(document.querySelectorAll('h2'))
+                .find(el => (el.innerText || '').trim() === 'About the job');
+            for (let el = h; el; el = el.parentElement) {
+                const box = el.querySelector('[data-testid="expandable-text-box"]');
+                if (box) return box.innerText || '';
+            }
+            return '';
+        }""")
+    except Exception:
+        text = ""
+    if text and len(text.strip()) > 30:
+        return text.strip()
     for sel in [
         '[class*="jobs-description-content__text"]',
         '[class*="jobs-description__content"]',
@@ -586,12 +680,12 @@ async def _enrich_apply_urls(page, jobs: list[dict]):
     logger.info(f"Apply URL enrichment: {enriched}/{len(needs_enrichment)} jobs enriched")
 
 
-async def _scroll_job_list(page):
+async def _scroll_job_list(page, selector: str = LEGACY_CARD_SELECTOR):
     """Scroll the left-side job list panel via mouse wheel to load lazy-rendered cards, since LinkedIn renders only ~7 initially and mouse wheel is the reliable trigger."""
-    count_js = "() => document.querySelectorAll('a[href*=\"/jobs/view/\"]').length"
+    count_js = f"() => document.querySelectorAll({json.dumps(selector)}).length"
     initial_count = await page.evaluate(count_js)
 
-    first_card = await page.query_selector('a[href*="/jobs/view/"]')
+    first_card = await page.query_selector(selector)
     if not first_card:
         return
 
@@ -620,8 +714,85 @@ async def _scroll_job_list(page):
         logger.info(f"Scroll loaded {final_count - initial_count} cards ({initial_count} → {final_count})")
 
 
+async def _scrape_card_page(page, seen_ids: set, collection_name: str) -> list[dict]:
+    """The search-results layout: read each card's text, click it, wait for the detail pane
+    of that job, and read the description there."""
+    await _scroll_job_list(page, CARD_SELECTOR)
+    keys = await page.evaluate(
+        "(sel) => Array.from(document.querySelectorAll(sel), el => el.getAttribute('componentkey'))",
+        CARD_SELECTOR)
+    ordered = []
+    for key in keys or []:
+        match = re.search(r"job-card-component-ref-(\d+)", key or "")
+        if not match or match.group(1) in seen_ids:
+            continue
+        seen_ids.add(match.group(1))
+        ordered.append((match.group(1), key))
+
+    jobs = []
+    for idx, (job_id, key) in enumerate(ordered):
+        card_sel = f'div[role="button"][componentkey="{key}"]'
+        try:
+            card = await page.query_selector(card_sel)
+            if not card:
+                continue
+            info = _parse_card_lines((await card.inner_text()).split("\n"))
+            if not info["title"]:
+                continue
+            job_url = f"https://www.linkedin.com/jobs/view/{job_id}/"
+
+            try:
+                await card.scroll_into_view_if_needed()
+                await asyncio.sleep(random.uniform(*DELAY_BEFORE_CLICK))
+                await card.click()
+                try:
+                    await page.wait_for_selector(
+                        f'[componentkey="JobDetails_AboutTheCompany_{job_id}"]', timeout=8000)
+                except Exception:
+                    pass
+                await asyncio.sleep(random.uniform(*DELAY_BETWEEN_CARDS))
+                if await _handle_rate_limit(page, f"card {idx+1}/{len(ordered)}"):
+                    try:
+                        card = await page.query_selector(card_sel)
+                        if card:
+                            await card.click()
+                            await asyncio.sleep(random.uniform(*DELAY_BETWEEN_CARDS))
+                    except Exception:
+                        pass
+            except Exception as click_err:
+                logger.debug(f"Click failed for {job_id}: {click_err}")
+
+            description = await _extract_detail_description(page)
+            salary_text = info["salary_text"] or await _extract_detail_salary(page)
+            salary_info = _parse_salary_text(salary_text)
+            apply_url = await _extract_apply_url(page, job_id)
+
+            jobs.append({
+                "title": info["title"],
+                "company": info["company"],
+                "url": apply_url or job_url,
+                "linkedin_url": job_url,
+                "apply_url": apply_url,
+                "location": info["location"],
+                "job_id": job_id,
+                "collection": collection_name,
+                "description": description,
+                "salary_text": salary_info["salary_text"],
+                "salary_min": salary_info["salary_min"],
+                "salary_max": salary_info["salary_max"],
+                "easy_apply": info["easy_apply"],
+            })
+        except Exception as e:
+            logger.debug(f"Error processing card {job_id}: {e}")
+            continue
+    return jobs
+
+
 async def _scrape_page_with_clicks(page, seen_ids: set, collection_name: str) -> list[dict]:
     """Extract all cards on the page by clicking each to load its detail panel for salary + description, returning fully enriched job dicts."""
+    if await page.query_selector(CARD_SELECTOR):
+        return await _scrape_card_page(page, seen_ids, collection_name)
+    # Older layout: cards are /jobs/view/ anchors.
     await _scroll_job_list(page)
 
     job_links = await page.query_selector_all('a[href*="/jobs/view/"]')
@@ -826,6 +997,70 @@ async def _scrape_collection(page, url: str, collection_name: str) -> list[dict]
     return all_jobs
 
 
+async def _find_collection_urls(page, hours_old=None) -> dict:
+    """Open /jobs/ and read the sections' "Show all" links ({collection: search URL})."""
+    await page.goto(JOBS_HOME, wait_until="domcontentloaded", timeout=30000)
+    await asyncio.sleep(random.uniform(*DELAY_PAGE_LOAD))
+    if any(part in (page.url or "") for part in _SIGNED_OUT_URLS):
+        raise LinkedInSessionExpiredError("LinkedIn session expired — /jobs/ redirected to the login page.")
+    if await _handle_rate_limit(page, "jobs home"):
+        await page.goto(JOBS_HOME, wait_until="domcontentloaded", timeout=30000)
+        await asyncio.sleep(random.uniform(*DELAY_PAGE_LOAD))
+        if await _check_rate_limit(page):
+            raise LinkedInRateLimitError("LinkedIn 429 rate limit on /jobs/. Try again in 15-30 minutes.")
+    links_js = ("() => Array.from(document.querySelectorAll('a[href*=\"/jobs/search-results\"]'),"
+                " a => a.href)")
+    found = {}
+    for attempt in range(4):
+        found = _collection_urls_from_links(await page.evaluate(links_js), hours_old)
+        if len(found) == len(ALL_COLLECTIONS):
+            break
+        # The sections below the fold render on scroll.
+        await page.mouse.wheel(0, 1500)
+        await asyncio.sleep(random.uniform(*DELAY_SCROLL))
+    return found
+
+
+async def _scrape_collections(page, names: list, hours_old=None) -> tuple[list, list]:
+    """Scrape each named collection; returns (jobs, warnings). A collection that cannot be
+    found or loaded, or holds no cards, is a warning; an expired session raises."""
+    warnings = []
+    all_jobs = []
+    try:
+        urls = await _find_collection_urls(page, hours_old)
+    except LinkedInSessionExpiredError:
+        raise
+    except Exception as e:
+        msg = f"LinkedIn /jobs/ did not load: {(str(e).splitlines() or [type(e).__name__])[0]}"
+        logger.warning(msg)
+        return [], [msg]
+    scraped = 0
+    for coll_name in names:
+        url = urls.get(coll_name)
+        if not url:
+            msg = (f"{coll_name}: no \"Show all\" link for this section on linkedin.com/jobs/ "
+                   f"(LinkedIn layout changed?), skipped")
+            logger.warning(f"LinkedIn {msg}")
+            warnings.append(msg)
+            continue
+        if scraped:
+            await asyncio.sleep(random.uniform(*DELAY_BETWEEN_COLLECTIONS))
+        scraped += 1
+        try:
+            coll_jobs = await _scrape_collection(page, url, coll_name)
+        except LinkedInSessionExpiredError:
+            raise
+        except Exception as coll_err:
+            msg = f"{coll_name}: {coll_err}"
+            logger.warning(f"Collection scrape error (continuing): {msg}")
+            warnings.append(msg)
+            continue
+        if not coll_jobs:
+            warnings.append(f"{coll_name}: no job cards found")
+        all_jobs.extend(coll_jobs)
+    return all_jobs, warnings
+
+
 async def run(search: Search) -> dict:
     """Main entry point for linkedin_personal search mode. Scrape collections and save to DB."""
     start_time = time.time()
@@ -842,10 +1077,7 @@ async def run(search: Search) -> dict:
             db_settings.close()
         _check_set_up(email, password)
 
-        collections_to_scrape = search.sources or ["recommended", "top-applicant"]
-        collections_to_scrape = [c for c in collections_to_scrape if c in ALL_COLLECTIONS]
-        if not collections_to_scrape:
-            collections_to_scrape = list(ALL_COLLECTIONS.keys())
+        collections_to_scrape = _collections_to_scrape(search.sources)
 
         pw, browser, context, page = await _get_linkedin_browser()
         from backend.notifier import session_alerts
@@ -857,20 +1089,13 @@ async def run(search: Search) -> dict:
             raise
         await session_alerts.report_up("linkedin_main")
 
-        # Scrape each collection (errors per collection are non-fatal)
-        all_jobs = []
-        for i, coll_name in enumerate(collections_to_scrape):
-            if i > 0:
-                await asyncio.sleep(random.uniform(*DELAY_BETWEEN_COLLECTIONS))
-            coll_url = ALL_COLLECTIONS[coll_name]
-            try:
-                coll_jobs = await _scrape_collection(page, coll_url, coll_name)
-                all_jobs.extend(coll_jobs)
-            except LinkedInSessionExpiredError as expired:
-                await session_alerts.report_down("linkedin_main", str(expired))
-                raise
-            except Exception as coll_err:
-                logger.warning(f"Collection '{coll_name}' error (continuing): {coll_err}")
+        # Scrape each collection (errors per collection are non-fatal, but reported)
+        try:
+            all_jobs, coll_warnings = await _scrape_collections(
+                page, collections_to_scrape, getattr(search, "hours_old", None))
+        except LinkedInSessionExpiredError as expired:
+            await session_alerts.report_down("linkedin_main", str(expired))
+            raise
 
         # Deduplicate by job_id across collections
         seen_ids = set()
@@ -1036,7 +1261,9 @@ async def run(search: Search) -> dict:
         from backend.activity import log_activity
         log_activity("scrape", f"LinkedIn personal '{search.name}': {new_jobs} new / {jobs_found} found in {duration:.1f}s")
 
-        return {"jobs_found": jobs_found, "new_jobs": new_jobs, "error": None, "duration": duration}
+        # A collection that could not be found or loaded is not a quiet 0 (Nov 2026 redesign).
+        error = "; ".join(coll_warnings) or None
+        return {"jobs_found": jobs_found, "new_jobs": new_jobs, "error": error, "duration": duration}
 
     except Exception as e:
         duration = time.time() - start_time
@@ -1070,10 +1297,7 @@ async def preview(search, db) -> dict:
         password = get_setting(db, "linkedin_password", "")
         _check_set_up(email, password)
 
-        collections_to_scrape = search.sources or ["recommended", "top-applicant"]
-        collections_to_scrape = [c for c in collections_to_scrape if c in ALL_COLLECTIONS]
-        if not collections_to_scrape:
-            collections_to_scrape = list(ALL_COLLECTIONS.keys())
+        collections_to_scrape = _collections_to_scrape(search.sources)
 
         pw, browser, context, page = await _get_linkedin_browser()
         await _ensure_logged_in(page, context, email, password)
@@ -1091,17 +1315,13 @@ async def preview(search, db) -> dict:
 
     # --- Phase 2: Scrape collections (errors are non-fatal per collection) ---
     try:
-        for i, coll_name in enumerate(collections_to_scrape):
-            if i > 0:
-                await asyncio.sleep(random.uniform(*DELAY_BETWEEN_COLLECTIONS))
-            coll_url = ALL_COLLECTIONS[coll_name]
-            try:
-                coll_jobs = await _scrape_collection(page, coll_url, coll_name)
-                all_jobs.extend(coll_jobs)
-            except Exception as coll_err:
-                msg = f"{coll_name}: {coll_err}"
-                logger.warning(f"Collection scrape error: {msg}")
-                warnings.append(msg)
+        try:
+            coll_jobs, coll_warnings = await _scrape_collections(
+                page, collections_to_scrape, getattr(search, "hours_old", None))
+            all_jobs.extend(coll_jobs)
+            warnings.extend(coll_warnings)
+        except LinkedInSessionExpiredError as expired:
+            warnings.append(str(expired))
 
         await _save_cookies(context)
 

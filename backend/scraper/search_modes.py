@@ -18,6 +18,8 @@ from typing import Optional
 JOBSPY_BOARDS = ("linkedin", "indeed", "zip_recruiter", "google", "glassdoor", "bayt", "naukri", "bdjobs", "direct")
 JOBSPY_DEFAULT_BOARDS = ["linkedin", "indeed", "zip_recruiter", "google"]
 LINKEDIN_COLLECTIONS = ("recommended", "top-applicant")
+# Older spellings still stored on some searches (the seed wrote "top_applicant").
+LINKEDIN_COLLECTION_ALIASES = {"top_applicant": "top-applicant"}
 CREATIVE_BOARDS = ("behance", "hollylist", "wanacreate", "dribbble", "artstation",
                    "workwithindies")    # sources/creative.py BOARDS
 # `sources` kind -> (allowed values, what they are called in an error)
@@ -134,7 +136,8 @@ def bad_sources(key, sources) -> Optional[str]:
     if not isinstance(sources, list):
         return "sources must be a list"
     allowed, what = _BOARD_LISTS[mode.boards]
-    unknown = [s for s in sources if s not in allowed]
+    aliases = LINKEDIN_COLLECTION_ALIASES if mode.boards == "collections" else {}
+    unknown = [s for s in sources if s not in allowed and s not in aliases]
     if unknown:
         return (f"{mode.label} takes {what} ({', '.join(allowed)}); "
                 f"not one: {', '.join(map(str, unknown))}")

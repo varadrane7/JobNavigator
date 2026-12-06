@@ -173,3 +173,75 @@ def test_search_timeout_minutes_reads_the_environment(monkeypatch, raw, expected
     else:
         monkeypatch.setenv("JN_SEARCH_TIMEOUT_MINUTES", raw)
     assert orchestrator.search_timeout_minutes() == expected
+
+
+# ── LinkedIn guest-search cooldown ───────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_linkedin_cooldown_skips_the_first_search_and_waits_after_one(monkeypatch):
+    from backend.scraper import orchestrator as orch
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(orch.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(orch.random, "uniform", lambda a, b: 10)
+    monkeypatch.setattr(orch.time, "monotonic", lambda: 1000.0)
+
+    await orch._linkedin_cooldown(None, 90)            # first LinkedIn search of the batch
+    await orch._linkedin_cooldown(990.0, 0)            # cooldown turned off
+    await orch._linkedin_cooldown(800.0, 90)           # finished long ago
+    assert slept == []
+    await orch._linkedin_cooldown(990.0, 90)           # finished 10 s ago: 90 + 10 jitter - 10
+    assert slept == [90.0]
+
+
+def test_uses_linkedin_guest_only_for_keyword_linkedin():
+    from types import SimpleNamespace as NS
+    from backend.scraper.orchestrator import _uses_linkedin_guest
+    assert _uses_linkedin_guest(NS(subscribers=[NS(search_mode="keyword", sources=["indeed", "linkedin"])]))
+    assert _uses_linkedin_guest(NS(subscribers=[NS(search_mode=None, sources=["linkedin"])]))
+    assert not _uses_linkedin_guest(NS(subscribers=[NS(search_mode="keyword", sources=["indeed"])]))
+    assert not _uses_linkedin_guest(NS(subscribers=[NS(search_mode="linkedin_personal",
+                                                       sources=["recommended"])]))
+
+
+@pytest.mark.asyncio
+async def test_run_all_spaces_out_linkedin_searches(test_db, monkeypatch):
+    """4 LinkedIn searches on one tick ran back to back and the 3rd/4th got 429."""
+    from backend.models.db import Search
+    from backend.scraper import orchestrator as orch
+    import backend.scraper.sources.company_pages as cp
+
+    for i, sources in enumerate([["linkedin"], ["indeed"], ["linkedin", "indeed"]]):
+        test_db.add(Search(name=f"S{i}", active=True, search_mode="keyword", sources=sources,
+                           search_term=f"term {i}", title_include_keywords=[],
+                           title_exclude_keywords=[], company_exclude=[],
+                           auto_scoring_depth="off"))
+    test_db.commit()
+    order = []
+
+    async def fake_run_search(search, proxy_url=None, shared=None):
+        order.append(("run", search.name))
+        return {"jobs_found": 1, "new_jobs": 0, "error": None, "duration": 0}
+
+    async def fake_cooldown(last_done_at, seconds):
+        order.append(("cooldown", last_done_at is not None, seconds))
+
+    async def no_companies(**_kw):
+        return {}
+
+    monkeypatch.setattr(orch, "run_search", fake_run_search)
+    monkeypatch.setattr(orch, "_linkedin_cooldown", fake_cooldown)
+    monkeypatch.setattr(cp, "scrape_career_pages", no_companies)
+
+    await orch.run_all(force=True)
+
+    cooldowns = [o for o in order if o[0] == "cooldown"]
+    assert cooldowns == [("cooldown", False, 90), ("cooldown", True, 90)]
+    runs = [o[1] for o in order if o[0] == "run"]
+    assert sorted(runs) == ["S0", "S1", "S2"]
+    # the second LinkedIn search waits right before it runs
+    second = [o for o in order if o[0] == "run" and o[1] in ("S0", "S2")][1]
+    assert order[order.index(second) - 1] == ("cooldown", True, 90)

@@ -45,3 +45,38 @@ def test_structured_arrangement_reads_only_tagged_boards():
     assert _structured_arrangement({"is_remote": False}, "indeed") is None
     assert _structured_arrangement({"is_remote": float("nan")}, "indeed") is None
     assert _structured_arrangement({"work_from_home_type": "Hybrid", "is_remote": False}, "naukri") == "Hybrid"
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("8,15", (8.0, 15.0)), (" 2.5 , 4 ", (2.5, 4.0)), ("", (8.0, 15.0)), (None, (8.0, 15.0)),
+    ("15,8", (8.0, 15.0)), ("abc", (8.0, 15.0)), ("1,2,3", (8.0, 15.0)),
+])
+def test_parse_page_delay(raw, expected):
+    from backend.scraper.sources.jobspy import parse_page_delay
+    assert parse_page_delay(raw) == expected
+
+
+def test_scrape_boards_slows_jobspys_linkedin_pages(monkeypatch, test_db):
+    """jobspy's 3-7 s between LinkedIn pages got page 2 a 429."""
+    import jobspy
+    import jobspy.linkedin as jl
+    from backend.scraper.sources import jobspy as src
+    from backend.accounts.settings import set_setting
+    monkeypatch.setattr(jl.LinkedIn, "delay", (3, 7))
+    monkeypatch.setattr(jobspy, "scrape_jobs", lambda **kw: None)
+    src.scrape_boards({"site_name": ["indeed"]})
+    assert jl.LinkedIn.delay == (3, 7)               # no LinkedIn: left alone
+    src.scrape_boards({"site_name": ["linkedin"]})
+    assert jl.LinkedIn.delay == (8.0, 15.0)          # the default
+    set_setting(test_db, "linkedin_page_delay_seconds", "10,20")
+    test_db.commit()
+    src.scrape_boards({"site_name": ["linkedin"]})
+    assert jl.LinkedIn.delay == (10.0, 20.0)
+
+
+def test_set_linkedin_page_delay_tolerates_a_jobspy_without_the_attribute(monkeypatch):
+    import jobspy.linkedin as jl
+    from backend.scraper.sources import jobspy as src
+    monkeypatch.delattr(jl.LinkedIn, "delay")
+    src._set_linkedin_page_delay()
+    assert not hasattr(jl.LinkedIn, "delay")

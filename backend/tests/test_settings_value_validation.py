@@ -53,6 +53,7 @@ def test_int_keys_match_the_rows_settings_marks_int():
         "linkedin_main_daily_cap",
         "linkedin_cooldown_hours",
         "linkedin_lookup_max_per_scrape",
+        "linkedin_search_cooldown_seconds",
         "scout_daily_leads",
         "scout_min_score",
         "nag_apply_target",

@@ -83,6 +83,20 @@ def _clean_auth_throttle():
 
 
 @pytest.fixture(autouse=True)
+def _no_linkedin_cooldown(request, monkeypatch):
+    """run_all waits `linkedin_search_cooldown_seconds` (90 s) between LinkedIn searches;
+    tests that run several fake LinkedIn searches must not sleep for real. The cooldown's
+    own tests (names mention it) keep the real setting."""
+    name = request.node.name
+    if "cooldown" in name or "spaces_out_linkedin" in name:
+        yield
+        return
+    from backend.scraper import orchestrator
+    monkeypatch.setattr(orchestrator, "linkedin_cooldown_seconds", lambda db: 0)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_reused_fetches():
     """Cross-run fetch reuse (`targets.shared_fetch_for`) keeps recent fetches in-process;
     one test's fake postings must never reach the next test's run."""

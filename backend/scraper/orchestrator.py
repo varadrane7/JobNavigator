@@ -7,6 +7,8 @@ manual run of one search (_run_search_by_id) or company feeds only the caller's 
 import asyncio
 import logging
 import os
+import random
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -242,6 +244,31 @@ def search_config_error(search) -> Optional[str]:
 
 # ── Fan-out: all active searches + companies ────────────────────────────────
 
+def _uses_linkedin_guest(target) -> bool:
+    """True when a keyword (JobSpy) target fetches LinkedIn's guest search."""
+    return any((s.search_mode or "keyword") == "keyword" and "linkedin" in (s.sources or [])
+               for s in target.subscribers)
+
+
+def linkedin_cooldown_seconds(db) -> int:
+    try:
+        return max(0, int(_get_setting_value(db, "linkedin_search_cooldown_seconds", "90") or 0))
+    except (TypeError, ValueError):
+        return 90
+
+
+async def _linkedin_cooldown(last_done_at, seconds: int) -> None:
+    """LinkedIn's guest search answers 429 to back-to-back searches: wait until `seconds`
+    (plus 0-20 s of jitter) have passed since the previous LinkedIn search of the batch
+    finished. No wait before the first one."""
+    if last_done_at is None or seconds <= 0:
+        return
+    wait = last_done_at + seconds + random.uniform(0, 20) - time.monotonic()
+    if wait > 0:
+        logger.info(f"LinkedIn search cooldown: waiting {wait:.0f}s before the next LinkedIn search")
+        await asyncio.sleep(wait)
+
+
 def _record_search_log(db, search: Search, result: dict, run_id=None, started_at=None) -> ScrapeLog:
     """The ScrapeLog row of one search run, under the current account. A clean run that
     found nothing is a warning (same rule company scrapes use) so /health/entities can flag
@@ -319,6 +346,8 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
                     first_run_accounts.append(acc)
 
         proxy_url = _get_setting_value(db, "proxy_url", "") or None
+        linkedin_cooldown = linkedin_cooldown_seconds(db)
+        linkedin_done_at = None       # when the batch's last LinkedIn guest search finished
         # The scheduler period, for the due checks (QA V-02).
         try:
             tick = int(_get_setting_value(db, "scrape_interval_minutes", "60") or 0)
@@ -364,6 +393,10 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
                         _, elapsed, interval = search_due(search, now, tick)
                         logger.info(f"Search '{search.name}' skipped — next run in {interval - elapsed:.0f}m")
                     continue
+
+            linkedin_guest = _uses_linkedin_guest(target)
+            if linkedin_guest:
+                await _linkedin_cooldown(linkedin_done_at, linkedin_cooldown)
 
             run_id = uuid.uuid4()
             # Every shareable target gets a SharedFetch, even with one subscriber, so a later
@@ -430,6 +463,8 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
                         logger.exception(f"Search '{sname}' ingest failed, others continue: {e}")
                         errors.append({"account": account, "where": f"search {sname}",
                                        "error": f"{type(e).__name__}: {e}"})
+            if linkedin_guest:
+                linkedin_done_at = time.monotonic()
             # End the batch session's read transaction and expire its rows, so the next
             # target's due/deleted checks read fresh values.
             db.commit()

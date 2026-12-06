@@ -195,6 +195,40 @@ def _patch_zip_bigints() -> None:
     zip_board._jn_bigints_patched = True
 
 
+LINKEDIN_PAGE_DELAY = (8.0, 15.0)
+
+
+def parse_page_delay(raw) -> tuple:
+    """"min,max" seconds -> (min, max); anything unreadable is the default."""
+    try:
+        low, high = (float(p) for p in str(raw).split(","))
+    except (TypeError, ValueError):
+        return LINKEDIN_PAGE_DELAY
+    if low < 0 or high < low:
+        return LINKEDIN_PAGE_DELAY
+    return (low, high)
+
+
+def _set_linkedin_page_delay() -> None:
+    """jobspy's LinkedIn scraper sleeps `LinkedIn.delay` (3-7 s) between result pages, and
+    LinkedIn's guest search answers page 2 with a 429 at that pace: use the slower
+    `linkedin_page_delay_seconds`. A jobspy without the attribute is left alone."""
+    try:
+        db = SessionLocal()
+        try:
+            raw = get_setting(db, "linkedin_page_delay_seconds", "8,15")
+        finally:
+            db.close()
+    except Exception:
+        raw = None
+    try:
+        from jobspy.linkedin import LinkedIn
+        if hasattr(LinkedIn, "delay"):
+            LinkedIn.delay = parse_page_delay(raw)
+    except Exception as e:
+        logger.debug(f"Could not set jobspy's LinkedIn page delay: {e}")
+
+
 def scrape_boards(kwargs: dict, pause: float = ZIP_RETRY_PAUSE):
     """scrape_jobs(**kwargs), with ZipRecruiter asked on its own:
 
@@ -210,6 +244,8 @@ def scrape_boards(kwargs: dict, pause: float = ZIP_RETRY_PAUSE):
     from jobspy import scrape_jobs
 
     sites = list(kwargs.get("site_name") or [])
+    if "linkedin" in sites:
+        _set_linkedin_page_delay()
     if "zip_recruiter" not in sites:
         return scrape_jobs(**kwargs)
     _patch_zip_bigints()
