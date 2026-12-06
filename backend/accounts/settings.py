@@ -117,7 +117,8 @@ _SECTIONS = [
     ("telegram_bot", "Telegram bot", OWNER_ONLY, INHERIT, ["notifications"], ["telegram_webhook_secret",
                                                                         "telegram_scrape_health"]),
     ("tracer", "Tracked links", OWNER_ONLY, INHERIT, ["tracer"], [
-        "tracer_links_enabled", "tracer_links_base_url", "tracer_links_url_style"]),
+        "tracer_links_enabled", "tracer_links_base_url", "tracer_links_url_style",
+        "tracer_owner_ips", "tracer_owner_ips_learned"]),
     ("jobright", "Jobright.ai", POLICY, OWN, ["jobright"], [
         "jobright_email", "jobright_password", "jobright_session_id", "jobright_session_obtained_at"]),
     # PR #28: a paid credential. 'own' (default) = the member's own token or none, never the

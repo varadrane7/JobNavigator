@@ -7,14 +7,25 @@ token namespace, the click log (TracerClickEvent) and the per-résumé tracer st
 One link per (résumé, job): `for_resume` makes or returns the link of a résumé, optionally for a job or a
 purpose ("LinkedIn featured", a company); `for_job` picks the job's tailored copy if there is one, else the
 base résumé of the job's lane (curator/plan.py). The first open by a new visitor (an IP /24 not seen on this
-link before, not a bot, not the signed-in owner) sends one Telegram line, at most one per link per
-NOTIFY_DEBOUNCE.
+link before, not a bot, not the owner) sends one Telegram line, at most one per link per NOTIFY_DEBOUNCE.
+
+Who opened (`classify`): a bot is a crawler or link-preview user agent (BOT_UA), no user agent, a HEAD request,
+or any open within PREVIEW_WINDOW of the link being made or of its URL going out in a Telegram message or an
+email the app sent (`note_sent`). The owner is the signed-in browser or a request from one of Varad's networks:
+`tracer_owner_ips` (manual) plus `tracer_owner_ips_learned` (every network the owner signs in from, refreshed
+at most once per network per day, dropped after LEARN_TTL). IPv4 matches exactly, IPv6 by its /64. Bot and
+owner opens are logged but never notify and never count as opens (`human()`).
 """
+import ipaddress
+import json
 import logging
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+
+from sqlalchemy import and_
 
 from backend.models.db import Job, Resume, TracerClickEvent, TracerLink
 
@@ -25,6 +36,20 @@ PATH = "/r/"
 TOKEN_BYTES = 7                      # 10 characters: the width of tracer_links.token
 NOTIFY_DEBOUNCE = timedelta(minutes=30)
 DEFAULT_BASE = "https://jobs.varadrane.com"
+PREVIEW_WINDOW = timedelta(seconds=90)
+OWNER_IPS_KEY = "tracer_owner_ips"
+LEARNED_KEY = "tracer_owner_ips_learned"
+LEARN_TTL = timedelta(days=30)
+
+# Crawlers, link unfurlers (chat apps, social sites), AI fetchers and HTTP libraries.
+BOT_UA = re.compile(
+    r"\b(bot|crawler|spider|preview|scanner|headless|curl|wget|"
+    r"slackbot|discordbot|facebookexternalhit|whatsapp|"
+    r"skypeuripreview|linkedinbot|googleimageproxy|telegrambot)\b"
+    r"|twitterbot|applebot|iframely|embedly|vkshare|redditbot|pinterest|google-pagerenderer"
+    r"|chatgpt|gptbot|oai-searchbot|claudebot|claude-user|anthropic|perplexity"
+    r"|python-requests|httpx|aiohttp|go-http-client|node-fetch|axios|okhttp|java/|libwww"
+    r"|bingpreview|mediapartners", re.I)
 
 
 class LinkError(ValueError):
@@ -124,9 +149,9 @@ def describe(db, link: TracerLink, created: Optional[bool] = None) -> dict:
     from sqlalchemy import func
     resume = db.get(Resume, link.resume_id) if link.resume_id else None
     opens = (db.query(func.count(TracerClickEvent.id))
-             .filter(TracerClickEvent.tracer_link_id == link.id, TracerClickEvent.is_likely_bot.is_(False)).scalar())
+             .filter(TracerClickEvent.tracer_link_id == link.id, human()).scalar())
     last = (db.query(func.max(TracerClickEvent.clicked_at))
-            .filter(TracerClickEvent.tracer_link_id == link.id, TracerClickEvent.is_likely_bot.is_(False)).scalar())
+            .filter(TracerClickEvent.tracer_link_id == link.id, human()).scalar())
     out = {"url": url_of(db, link), "token": link.token, "active": bool(link.is_active),
            "resume_id": str(link.resume_id) if link.resume_id else None,
            "resume": resume.name if resume else None, "kind": ("tailored" if resume is not None and not resume.is_base
@@ -155,15 +180,183 @@ def revoke(db, token: str) -> TracerLink:
     return link
 
 
+# ── Who opened ───────────────────────────────────────────────────────────────
+
+def human():
+    """The filter for opens that count: not a bot or preview, not the owner."""
+    return and_(TracerClickEvent.is_likely_bot.is_(False), TracerClickEvent.is_owner.isnot(True))
+
+
+def client_ip(request) -> Optional[str]:
+    """The visitor's address: Cloudflare's header, else the first forwarded address, else the peer."""
+    ip = (request.headers.get("cf-connecting-ip") or "").strip() or \
+         (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or \
+         (request.client.host if request.client else None)
+    return ip or None
+
+
+def is_bot_request(request) -> bool:
+    """A crawler or preview user agent, no user agent at all, or a HEAD request."""
+    if (request.method or "").upper() == "HEAD":
+        return True
+    ua = (request.headers.get("user-agent") or "").strip()
+    return not ua or bool(BOT_UA.search(ua))
+
+
+def _network(value):
+    """An ip_network for an IP or CIDR (an IPv6 address or longer prefix widens to its /64); None if invalid."""
+    try:
+        net = ipaddress.ip_network(str(value).strip(), strict=False)
+    except ValueError:
+        return None
+    if net.version == 6 and net.prefixlen > 64:
+        net = net.supernet(new_prefix=64)
+    return net
+
+
+def learn_key(ip) -> Optional[str]:
+    """How a learned network is stored: the IPv4 address, or the IPv6 /64; None for a private or invalid one."""
+    try:
+        addr = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        return None
+    if not addr.is_global:
+        return None
+    return str(addr) if addr.version == 4 else str(_network(addr))
+
+
+def _json(raw, default):
+    try:
+        value = json.loads(raw) if raw else default
+    except (TypeError, ValueError):
+        return default
+    return value if isinstance(value, type(default)) else default
+
+
+def manual_owner_ips(db) -> list:
+    from backend.accounts.settings import get_install_setting
+    raw = get_install_setting(db, OWNER_IPS_KEY, "[]")
+    value = _json(raw, [])
+    if not value and (raw or "").strip() not in ("", "[]"):     # a hand-typed "1.2.3.4, 5.6.7.8" works too
+        value = [v for v in re.split(r"[\s,\[\]\"']+", raw or "") if v]
+    return [str(v).strip() for v in value if str(v).strip()]
+
+
+def learned_owner_ips(db) -> dict:
+    from backend.accounts.settings import get_install_setting
+    return _json(get_install_setting(db, LEARNED_KEY, "{}"), {})
+
+
+def owner_networks(db) -> list:
+    nets = [_network(v) for v in manual_owner_ips(db) + list(learned_owner_ips(db))]
+    return [n for n in nets if n is not None]
+
+
+def is_owner_ip(db, ip) -> bool:
+    try:
+        addr = ipaddress.ip_address(str(ip or "").strip())
+    except ValueError:
+        return False
+    return any(addr.version == n.version and addr in n for n in owner_networks(db))
+
+
+_learned_on: dict = {}               # learn key → the day it was last written (in memory: one write a day)
+
+
+def should_learn(ip, now: Optional[datetime] = None) -> Optional[str]:
+    """The learn key when this owner request's network has not been written today; None otherwise. Cheap."""
+    key = learn_key(ip)
+    if key is None:
+        return None
+    today = (now or datetime.now(timezone.utc)).date()
+    return None if _learned_on.get(key) == today else key
+
+
+def learn_owner_ip(db, ip, now: Optional[datetime] = None) -> bool:
+    """Record the owner's network (last seen now) and drop ones not seen for LEARN_TTL. Commits; never raises."""
+    from backend.accounts.settings import put_setting
+    now = now or datetime.now(timezone.utc)
+    key = should_learn(ip, now)
+    if key is None:
+        return False
+    try:
+        learned = learned_owner_ips(db)
+        learned[key] = now.isoformat()
+        cutoff = now - LEARN_TTL
+        kept = {}
+        for k, seen in learned.items():
+            try:
+                when = datetime.fromisoformat(seen)
+            except (TypeError, ValueError):
+                continue
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if when >= cutoff:
+                kept[k] = seen
+        put_setting(db, LEARNED_KEY, json.dumps(kept), account_id=None)
+        db.commit()
+        _learned_on[key] = now.date()
+        return True
+    except Exception as e:
+        logger.warning(f"could not learn the owner's network: {e}")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return False
+
+
+_sent_at: dict = {}                  # link token → when the app last sent its URL (Telegram, email)
+_TOKEN_IN_TEXT = re.compile(re.escape(PATH) + r"([A-Za-z0-9_-]{10})(?![A-Za-z0-9_-])")
+
+
+def note_sent(text, now: Optional[datetime] = None) -> None:
+    """Remember that the app just sent these public link URLs: an open in the next PREVIEW_WINDOW is a preview."""
+    try:
+        now = now or datetime.now(timezone.utc)
+        for token in _TOKEN_IN_TEXT.findall(str(text or "")):
+            _sent_at[token] = now
+        if len(_sent_at) > 500:
+            for token, when in list(_sent_at.items()):
+                if now - when > PREVIEW_WINDOW:
+                    _sent_at.pop(token, None)
+    except Exception:
+        pass
+
+
+def _utc(dt):
+    return dt.replace(tzinfo=timezone.utc) if dt is not None and dt.tzinfo is None else dt
+
+
+def is_preview_time(link: TracerLink, now: Optional[datetime] = None) -> bool:
+    """Within PREVIEW_WINDOW of the link being made or its URL being sent by the app."""
+    now = now or datetime.now(timezone.utc)
+    for when in (_utc(link.created_at), _sent_at.get(link.token)):
+        if when is not None and timedelta(0) <= now - when <= PREVIEW_WINDOW:
+            return True
+    return False
+
+
+def classify(db, link: TracerLink, request, now: Optional[datetime] = None) -> tuple:
+    """(is_bot, is_owner) for an open of `link`."""
+    is_bot = is_bot_request(request) or is_preview_time(link, now)
+    is_owner = bool(request.cookies.get("jn_session"))          # Varad's own browser
+    if not is_owner and db is not None:
+        try:
+            is_owner = is_owner_ip(db, client_ip(request))
+        except Exception as e:
+            logger.warning(f"owner network check failed: {e}")
+    return is_bot, is_owner
+
+
 # ── Opens ────────────────────────────────────────────────────────────────────
 
 def is_new_visitor(db, link: TracerLink, event: TracerClickEvent) -> bool:
     """No earlier human open of this link from the same network (IP /24 hash)."""
-    if event.is_likely_bot:
+    if event.is_likely_bot or event.is_owner:
         return False
     q = db.query(TracerClickEvent.id).filter(TracerClickEvent.tracer_link_id == link.id,
-                                             TracerClickEvent.id != event.id,
-                                             TracerClickEvent.is_likely_bot.is_(False))
+                                             TracerClickEvent.id != event.id, human())
     q = q.filter(TracerClickEvent.ip_hash == event.ip_hash) if event.ip_hash else q.filter(
         TracerClickEvent.ip_hash.is_(None))
     return q.first() is None

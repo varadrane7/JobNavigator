@@ -294,6 +294,8 @@ async def _api_key_auth(request: Request, call_next):
     request.state.owner_unlocked_until = res.unlocked_until
     request.state.owner_unlock_id = res.unlock_id
     acc_id = str(res.account["id"])
+    if res.account.get("role") == "owner":
+        await _learn_owner_network(request)
     changed = _account_changed_response(request, path, res.account, acc_id)
     if changed is not None:
         return changed
@@ -307,6 +309,26 @@ async def _api_key_auth(request: Request, call_next):
         acct_auth.oidc_session.reset(oidc_token)
     resp.headers[acct_auth.ACCOUNT_HEADER] = acc_id
     return resp
+
+
+async def _learn_owner_network(request: Request) -> None:
+    """The signed-in owner's network becomes one of his (public_links: his own résumé-link opens from it are
+    not a recruiter's). An in-memory check first: at most one settings write per network per day."""
+    from backend import public_links
+    ip = public_links.client_ip(request)
+    if public_links.should_learn(ip) is None:
+        return
+
+    def _write():
+        db = SessionLocal()
+        try:
+            public_links.learn_owner_ip(db, ip)
+        finally:
+            db.close()
+    try:
+        await run_in_threadpool(_write)
+    except Exception as e:
+        logger.warning("owner network learn failed: %s", e)
 
 
 # QA F7 / R6-01: writes from a tab that still shows another account. The switch itself
@@ -845,10 +867,11 @@ def health_check():
     }
 
 
-def _click_event(link, request: Request):
-    """A TracerClickEvent for this request (device, browser, OS, referrer host, IP /24 hash, bot flag); not added."""
-    import re
+def _click_event(link, request: Request, db=None):
+    """A TracerClickEvent for this request (device, browser, OS, referrer host, IP /24 hash, bot and owner
+    flags: public_links.classify); not added."""
     import hashlib
+    from backend import public_links
     from backend.models.db import TracerClickEvent
 
     ua = (request.headers.get("user-agent") or "").lower()
@@ -864,17 +887,10 @@ def _click_event(link, request: Request):
                 "android" if "android" in ua else \
                 "linux" if "linux" in ua else "unknown"
 
-    bot_pattern = re.compile(
-        r'\b(bot|crawler|spider|preview|scanner|headless|curl|wget|'
-        r'slackbot|discordbot|facebookexternalhit|whatsapp|'
-        r'skypeuripreview|linkedinbot|googleimageproxy|telegrambot)\b', re.I
-    )
-    is_bot = bool(bot_pattern.search(request.headers.get("user-agent") or ""))
+    is_bot, is_owner = public_links.classify(db, link, request)
 
     # Behind Caddy (and Cloudflare) the peer is the proxy: the visitor is the first forwarded address.
-    ip = (request.headers.get("cf-connecting-ip") or "").strip() or \
-         (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or \
-         (request.client.host if request.client else None)
+    ip = public_links.client_ip(request)
     ip_hash = None
     if ip:
         parts = ip.split(".")
@@ -894,7 +910,7 @@ def _click_event(link, request: Request):
             pass
     return TracerClickEvent(tracer_link_id=link.id, device_type=device_type, ua_family=ua_family,
                             os_family=os_family, referrer_host=referrer_host, ip_hash=ip_hash,
-                            is_likely_bot=is_bot)
+                            is_likely_bot=is_bot, is_owner=is_owner)
 
 
 async def _tracer_click_and_redirect(token: str, request: Request):
@@ -919,7 +935,7 @@ async def _tracer_click_and_redirect(token: str, request: Request):
 
         try:
             with use_account(link_account):
-                db.add(_click_event(link, request))
+                db.add(_click_event(link, request, db))
                 db.commit()
         except Exception as e:
             logger.exception("Tracer click log failed for token=%s: %s", token, e)
@@ -935,7 +951,8 @@ async def _tracer_click_and_redirect(token: str, request: Request):
     return RedirectResponse(url=destination, status_code=302)
 
 
-@app.get("/r/{token}", tags=["tracer"], summary="A public résumé link: the PDF, no sign-in")
+@app.api_route("/r/{token}", methods=["GET", "HEAD"], tags=["tracer"],
+               summary="A public résumé link: the PDF, no sign-in")
 async def public_resume_pdf(token: str, request: Request):
     """Serves the résumé PDF of an active public link (backend/public_links.py) inline, named like a download.
     Each open is logged; the first open from a new visitor sends one Telegram line (debounced). 404 for an
@@ -955,11 +972,11 @@ async def public_resume_pdf(token: str, request: Request):
         with use_account(link.account_id):
             resp = await rr.export_pdf(str(link.resume_id), None, None, db)
             try:
-                event = _click_event(link, request)
+                event = _click_event(link, request, db)
                 db.add(event)
                 db.commit()
-                owner = bool(request.cookies.get("jn_session"))      # Varad checking his own link
-                if not owner and public_links.is_new_visitor(db, link, event) and public_links.should_notify(link):
+                # bots, previews and Varad himself are logged only (is_new_visitor is False for them)
+                if public_links.is_new_visitor(db, link, event) and public_links.should_notify(link):
                     await public_links.notify_open(db, link)
             except Exception as e:
                 logger.exception("public link open log failed for token=%s: %s", token, e)

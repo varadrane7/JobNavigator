@@ -812,6 +812,9 @@ export default function Settings() {
         SEL('URL style', 'Your domain must support the selected link style.', 'tracer_links_url_style',
           [['path', 'Path + random (/cv/a7x2kp)'], ['param', 'Param + random (?cv=a7x2kp)'],
             ['path_jobid', 'Path + job ID (/cv/142li)'], ['param_jobid', 'Param + job ID (?cv=142li)']], { w: '260px', dflt: 'path' }),
+        E('Your networks', 'Opens from these IPs are yours: logged, never announced or counted. IPv6 matches its /64.', 'tracer_owner_ips',
+          { list: true, sub: 'one IP or CIDR per line (IPv4 or IPv6)' }),
+        { kind: 'ownerips', label: 'Known networks', help: 'Yours plus the ones you signed in from (kept 30 days). × removes one.' },
       ]],
       ['apify', '', 'Apify', '', [
         B('Apify API key', 'Used by Apify searches. Apify bills this account for each result.', 'apify_api_key',
@@ -1266,6 +1269,27 @@ function Row({ r, ctx }) {
               }} />
             )}
           </>
+        )
+      }
+      case 'ownerips': {
+        const parse = (v, d) => { if (typeof v === 'string') { try { return JSON.parse(v || 'null') ?? d } catch { return d } } return v ?? d }
+        const manual = asList(parse(S.tracer_owner_ips, [])).split('\n').map((x) => x.trim()).filter(Boolean)
+        const learned = parse(S.tracer_owner_ips_learned, {})
+        const items = [...manual.map((ip) => ({ ip, kind: 'manual' })),
+          ...Object.keys(learned || {}).map((ip) => ({ ip, kind: 'learned', seen: learned[ip] }))]
+        if (!items.length) return <Helper style={{ flex: 1, minWidth: 0 }}>None yet</Helper>
+        const remove = (it) => (it.kind === 'manual'
+          ? save('tracer_owner_ips', manual.filter((x) => x !== it.ip))
+          : save('tracer_owner_ips_learned', JSON.stringify(Object.fromEntries(Object.entries(learned).filter(([k]) => k !== it.ip)))))
+        return (
+          <span style={{ display: 'flex', flexWrap: 'wrap', gap: 6, minWidth: 0 }}>
+            {items.map((it) => (
+              <Pill key={it.kind + it.ip} size="sm" onClick={() => remove(it)} ariaLabel={`Remove ${it.ip}`}
+                title={it.kind === 'learned' ? `learned · last seen ${new Date(it.seen).toLocaleDateString()}` : 'added by you'}>
+                <Mono style={{ fontSize: 11 }}>{it.ip}</Mono>{it.kind === 'learned' ? ' · learned' : ''} ×
+              </Pill>
+            ))}
+          </span>
         )
       }
       case 'ownerset':

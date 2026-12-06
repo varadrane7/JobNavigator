@@ -449,6 +449,7 @@ DEFAULT_SETTINGS = {
     }), "Editable dictionary: enum key -> {enum value -> list of option-text synonyms}; '_bool' maps yes/no. Used to pick the right option on a form."),
     "tracer_links_enabled": ("false", "Enable URL rewriting in PDF generation with tracking links"),
     "tracer_links_base_url": ("", "Public base URL for tracer links (e.g., https://yourdomain.com)"),
+    "tracer_owner_ips": ("[]", "Your own networks (JSON list of IPs or CIDRs, IPv4 and IPv6): public résumé link opens from them are yours, never notified or counted. IPv6 addresses match their /64. Networks you sign in from are also learned (tracer_owner_ips_learned, kept 30 days)."),
     "tracer_links_url_style": ("path", "URL format: path or param. Token: random or job_id. Combinations: path, param, path_jobid, param_jobid"),
     "dedup_tracking_params": (json.dumps([
         "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "mode",
@@ -528,6 +529,7 @@ RUNTIME_SETTING_KEYS = {
     "gmail_check_state",     # email_monitor/gmail_client.py — last good check, emails awaiting the model
     "gmail_refresh_token",   # Gmail OAuth setup (gmail_oauth_setup.py)
     "llm_seeded_models",     # migrate_llm_settings() — one-time "defaults offered" marker
+    "tracer_owner_ips_learned",  # public_links.learn_owner_ip — {ip or IPv6 /64: last seen}, 30 days
 }
 
 
@@ -980,6 +982,8 @@ END $$;""",
         "ALTER TABLE tracer_links ADD COLUMN IF NOT EXISTS kind VARCHAR(16) DEFAULT 'redirect'",
         "ALTER TABLE tracer_links ADD COLUMN IF NOT EXISTS job_id UUID REFERENCES jobs(id) ON DELETE SET NULL",
         "ALTER TABLE tracer_links ADD COLUMN IF NOT EXISTS notified_at TIMESTAMPTZ",
+        # an open by Varad himself (signed in, or from one of his networks: tracer_owner_ips)
+        "ALTER TABLE tracer_click_events ADD COLUMN IF NOT EXISTS is_owner BOOLEAN DEFAULT FALSE",
         # the posting frozen at apply time, and the "application received" email
         "ALTER TABLE applications ADD COLUMN IF NOT EXISTS jd_snapshot JSON",
         "ALTER TABLE applications ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ",

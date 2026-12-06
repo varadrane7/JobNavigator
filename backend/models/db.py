@@ -1011,7 +1011,8 @@ class TracerClickEvent(Base):
     os_family = Column(String, default="unknown")
     referrer_host = Column(String, nullable=True)
     ip_hash = Column(String, nullable=True)
-    is_likely_bot = Column(Boolean, default=False)
+    is_likely_bot = Column(Boolean, default=False)      # a bot, a link preview, or an open right after a send
+    is_owner = Column(Boolean, default=False)           # Varad himself (signed in, or one of his networks)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────

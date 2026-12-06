@@ -1825,11 +1825,11 @@ def get_tracer_stats(resume_id: str, db: Session = Depends(get_db)):
     for link in links:
         total_clicks = db.query(func.count(TracerClickEvent.id)).filter(
             TracerClickEvent.tracer_link_id == link.id,
-            TracerClickEvent.is_likely_bot == False,
+            TracerClickEvent.is_likely_bot == False, TracerClickEvent.is_owner.isnot(True),
         ).scalar()
         last_click = db.query(func.max(TracerClickEvent.clicked_at)).filter(
             TracerClickEvent.tracer_link_id == link.id,
-            TracerClickEvent.is_likely_bot == False,
+            TracerClickEvent.is_likely_bot == False, TracerClickEvent.is_owner.isnot(True),
         ).scalar()
         result.append({
             "token": link.token,

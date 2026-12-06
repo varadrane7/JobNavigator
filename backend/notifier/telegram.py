@@ -230,6 +230,8 @@ async def _send_message(chat_id: str, text: str, reply_markup: dict = None, pars
         logger.warning("Telegram not configured (missing token or chat_id)")
         return False
 
+    from backend import public_links
+    public_links.note_sent(text)      # Telegram's link preview fetches a public résumé link right away
     parts = split_message(text, parse_mode)
     try:
         async with httpx.AsyncClient(timeout=15) as client:

@@ -52,6 +52,13 @@ def _bases(db):
 
 # ── public links ─────────────────────────────────────────────────────────────
 
+def _age(db, token, minutes=10):
+    """Past the preview window (an open right after a link is made is a link preview)."""
+    link = db.query(TracerLink).filter(TracerLink.token == token).one()
+    link.created_at = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    db.commit()
+
+
 def test_a_resume_link_is_made_once_and_serves_the_pdf_publicly(api_client, test_db, fake_pdf, telegram):
     bases = _bases(test_db)
     r = api_client.post("/api/resume-links", json={"resume": "Backend", "purpose": "LinkedIn featured"})
@@ -60,6 +67,7 @@ def test_a_resume_link_is_made_once_and_serves_the_pdf_publicly(api_client, test
     assert link["created_now"] is True and link["url"].endswith("/r/" + link["token"]) and len(link["token"]) == 10
     again = api_client.post("/api/resume-links", json={"resume": str(bases["Backend"].id)}).json()
     assert again["token"] == link["token"] and again["created_now"] is False
+    _age(test_db, link["token"])
 
     pdf = api_client.get(f"/r/{link['token']}", headers={"user-agent": "Mozilla/5.0 (Macintosh)",
                                                           "x-forwarded-for": "203.0.113.9"})
@@ -81,8 +89,9 @@ def test_a_resume_link_is_made_once_and_serves_the_pdf_publicly(api_client, test
 def test_a_new_visitor_inside_the_debounce_is_not_announced_twice(api_client, test_db, fake_pdf, telegram):
     _bases(test_db)
     token = api_client.post("/api/resume-links", json={"resume": "Backend"}).json()["token"]
-    api_client.get(f"/r/{token}", headers={"x-forwarded-for": "203.0.113.9"})
-    api_client.get(f"/r/{token}", headers={"x-forwarded-for": "192.0.2.50"})
+    _age(test_db, token)
+    api_client.get(f"/r/{token}", headers={"user-agent": "Mozilla/5.0", "x-forwarded-for": "203.0.113.9"})
+    api_client.get(f"/r/{token}", headers={"user-agent": "Mozilla/5.0", "x-forwarded-for": "192.0.2.50"})
     assert len(telegram) == 1
 
 

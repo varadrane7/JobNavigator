@@ -173,6 +173,8 @@ async def send_ask(db, item: ActionItem, to=None) -> dict:
     files = [await _attachment(db, rid) for rid in draft.get("attachments") or []]
     cfg = settings()
     msg = build_message(cfg, draft, files)
+    from backend import public_links
+    public_links.note_sent(draft.get("body"))     # a mail scanner opening a résumé link is not the recruiter
     try:
         await asyncio.to_thread(_smtp_send, cfg, msg)
     except (smtplib.SMTPException, OSError) as e:
