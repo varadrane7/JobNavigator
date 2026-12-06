@@ -329,3 +329,14 @@ def test_companies_with_no_sponsor_record_come_last(test_db):
     _job(test_db, company="Nope", title="SWE", loc_country="US", best_cv_score=90, posted_at=now,
          h1b_verdict="unlikely", external_id="n")
     assert [j.company for j in plan.apply_list(test_db, now=now)] == ["Spons", "Unk", "Maven", "Nope"]
+
+
+def test_the_apply_list_stops_at_the_days_target_instead_of_refilling(test_db):
+    from backend.curator import plan
+    put_setting(test_db, "nag_apply_target", "2")
+    for i in range(2):
+        j = _job(test_db, title=f"Done {i}", company=f"Co{i}")
+        test_db.add(Application(job_id=j.id))
+    test_db.commit()
+    assert plan.remaining_today(test_db) == (2, 2, 0)
+    assert plan.remaining_today(test_db, more=5) == (2, 2, 5)

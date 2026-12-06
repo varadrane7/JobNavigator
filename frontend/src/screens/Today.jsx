@@ -106,15 +106,17 @@ const ASK_LABEL = { send_resume: 'Send résumé', send_email: 'Send email', repl
 
 // The morning plan (backend/curator/plan.py, also sent to Telegram at 9): open asks from Muse and the
 // app, today's fresh apply list with sponsor record and base résumé, and the outreach waiting for Muse.
-function MorningPlan({ plan, onResolve, onApplied, onSkip, onTailor }) {
+function MorningPlan({ plan, onResolve, onApplied, onSkip, onTailor, onMore }) {
   if (!plan) return null
-  const { apply = [], asks = [], outreach = [] } = plan
+  const { apply = [], asks = [], outreach = [], target = 0, applied_today: done = 0 } = plan
   return (
     <section style={{ width: '100%', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
       <div style={{ flex: '2 1 560px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
-        <Heading strong={600} size={16}>Fresh to apply · {apply.length}</Heading>
+        <Heading strong={600} size={16}>Fresh to apply · {done}/{target} applied today</Heading>
         <Helper size="xs">Apply in this order: new, under 48 hours, US, at or above the fit threshold; best fit first, then freshest.</Helper>
-        {apply.length === 0 && <Helper>Nothing fresh above the threshold right now.</Helper>}
+        {apply.length === 0 && (done >= target
+          ? <Helper>Target done for today. <Link onClick={onMore}>Show 5 more</Link> if you want to keep going.</Helper>
+          : <Helper>Nothing fresh above the threshold right now.</Helper>)}
         {apply.map((j, i) => (
           <Card key={j.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 14px', minWidth: 0 }}>
             <Mono size="lg" style={{ flex: '0 0 24px', textAlign: 'right' }}>{i + 1}</Mono>
@@ -167,10 +169,11 @@ export default function Today() {
   const [running, setRunning] = useState(false)
   const [due, setDue] = useState(null)
   const [plan, setPlan] = useState(null)
+  const [planMore, setPlanMore] = useState(0)
 
   const loadPlan = useCallback(() => {
-    api.get('/plan/today').then(({ data }) => setPlan(data)).catch(() => setPlan(null))
-  }, [])
+    api.get('/plan/today', { params: { more: planMore } }).then(({ data }) => setPlan(data)).catch(() => setPlan(null))
+  }, [planMore])
   useEffect(() => { loadPlan() }, [loadPlan])
   const [tailorJob, setTailorJob] = useState(null)
   // Applied / Skip on the fresh list: the same PATCH as the Feed (Applied creates the Application, which queues
@@ -189,6 +192,7 @@ export default function Today() {
     try {
       const { data: res } = await api.patch(`/jobs/${j.id}`, { status: 'applied' })
       dropFromPlan(j)
+      setPlan((p) => (p ? { ...p, applied_today: (p.applied_today || 0) + 1 } : p))
       window.dispatchEvent(new CustomEvent('jn:counts-changed'))
       planUndo(j, `Applied to "${j.title}"`, { appId: res?.created_application_id || null, coId: res?.created_company_id || null })
     } catch { push({ kind: 'error', msg: `Couldn't update "${j.title}"` }) }
@@ -311,7 +315,7 @@ export default function Today() {
 
       <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '16px 30px 40px', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
         {err && <Notice tone="bad" style={{ width: '100%' }}>{err}</Notice>}
-        <MorningPlan plan={plan} onResolve={resolveAsk} onApplied={applyPlanJob} onSkip={skipPlanJob} onTailor={setTailorJob} />
+        <MorningPlan plan={plan} onResolve={resolveAsk} onApplied={applyPlanJob} onSkip={skipPlanJob} onTailor={setTailorJob} onMore={() => setPlanMore((m) => m + 5)} />
         {!data && !err && <Spinner />}
         {data && (
           <>

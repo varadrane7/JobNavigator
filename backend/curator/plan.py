@@ -94,6 +94,19 @@ def apply_list(db, limit: Optional[int] = None, now: Optional[datetime] = None) 
     return [j for j in rows if not jd_blocker(j.description or "")][:limit]
 
 
+def applied_today(db, today: Optional[date] = None) -> int:
+    """Applications marked Applied since local midnight."""
+    return db.query(Application).filter(Application.applied_at >= day_start(today)).count()
+
+
+def remaining_today(db, today: Optional[date] = None, more: int = 0) -> tuple[int, int, int]:
+    """(target, applied today, jobs still to list). The list shrinks as jobs are marked Applied and stops at the
+    day's target, instead of refilling from the pool; `more` lists that many extra on request."""
+    target = _int_setting(db, "nag_apply_target", 15)
+    done = applied_today(db, today)
+    return target, done, max(0, target - done) + max(0, more)
+
+
 def _age(job: Job, now: datetime) -> str:
     ts = _posted(job)
     if ts is None:
@@ -132,8 +145,8 @@ def morning_plan(db, today: Optional[date] = None, now: Optional[datetime] = Non
     from backend.curator import actions
     today = today or local_today()
     now = now or datetime.now(timezone.utc)
-    target = _int_setting(db, "nag_apply_target", 15)
-    jobs = apply_list(db, target, now)
+    target, done, left = remaining_today(db, today)
+    jobs = apply_list(db, left, now) if left else []
     resumes = base_resumes_by_lane(db)
     c = _counts(db, today)
     lines = [f"☀️ <b>Plan · {today.strftime('%a %b %d')}</b>"]
@@ -142,7 +155,8 @@ def morning_plan(db, today: Optional[date] = None, now: Optional[datetime] = Non
     if jobs:
         lines += [f"{i}. {job_line(j, resumes, now)}" for i, j in enumerate(jobs, 1)]
     else:
-        lines.append("Nothing fresh above the threshold. Search the boards yourself (past 24h).")
+        lines.append(f"Target done ({done}/{target})." if not left else
+                     "Nothing fresh above the threshold. Search the boards yourself (past 24h).")
     lines.append(f"\n<b>Follow-ups due</b>: Muse {c['muse_due']} lead{'s' if c['muse_due'] != 1 else ''} · "
                  f"you {len(c['app_fu'])} application email{'s' if len(c['app_fu']) != 1 else ''}")
     # agent asks first (each in full), then the application follow-up emails (one short line each)

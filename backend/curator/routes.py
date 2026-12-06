@@ -129,20 +129,21 @@ def today(day: Optional[date] = None, db: Session = Depends(get_db)):
 
 
 @router.get("/plan/today", summary="The morning plan's lists: apply list, open asks, Muse's outreach queue")
-def plan_today(db: Session = Depends(get_db)):
+def plan_today(more: int = 0, db: Session = Depends(get_db)):
     from datetime import datetime, timezone
     from backend.curator import actions, plan
     now = datetime.now(timezone.utc)
     resumes = plan.base_resumes_by_lane(db)
+    target, done, left = plan.remaining_today(db, more=min(max(more, 0), 50))
     jobs = []
-    for j in plan.apply_list(db, now=now):
+    for j in (plan.apply_list(db, left, now=now) if left else []):
         ln = plan.lane(j)
         jobs.append({"id": str(j.id), "short_id": j.short_id, "company": j.company, "title": j.title,
                      "url": j.apply_url or j.url, "score": j.best_cv_score,
                      "posted_at": (j.posted_at or j.discovered_at).isoformat() if (j.posted_at or j.discovered_at) else None,
                      "h1b_verdict": j.h1b_verdict, "h1b_lca_count": j.h1b_company_lca_count,
                      "sponsor": plan.sponsor_flag(j), "lane": ln, "base_resume": resumes.get(ln)})
-    return {"apply": jobs, "asks": [actions.row(db, a) for a in actions.open_items(db, actions.VARAD)],
+    return {"apply": jobs, "target": target, "applied_today": done, "asks": [actions.row(db, a) for a in actions.open_items(db, actions.VARAD)],
             "outreach": [actions.row(db, o) for o in actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))]}
 
 

@@ -1259,14 +1259,18 @@ def export_tex(resume_id: str, format: Optional[str] = None, db: Session = Depen
 
 def _resume_download_name(db: Session, resume: "Resume") -> str:
     """A download's filename without the extension, shared by /pdf and /docx:
-    {Name}_{Type}_Resume for a base résumé (Type is its name), {Name}_Resume for a copy
-    tailored to a job and for a base résumé called General. No job number and no base name
-    on a copy: the file goes to an employer, and a numbered or "General" file says it is
-    one of many."""
+    {Name}_{Type}_Resume for a base résumé (Type is its name), {Name}_Resume_{Company} for a
+    copy tailored to a job ({Name}_Resume when the job has no company), {Name}_Resume for a
+    base résumé called General. No job number and no base name on a copy: the file goes to
+    an employer, and a numbered or "General" file says it is one of many."""
     header_name = (_header_name(resume.json_data) or "Resume").replace(" ", "")
     base_name = ((resume.name or "").split(" → ")[0] or "Resume").replace(" ", "")
     is_copy = not resume.is_base and (resume.job_id or " → " in (resume.name or ""))
-    if is_copy or base_name.lower() in _PLAIN_RESUME_NAMES:
+    if is_copy:
+        job = db.get(Job, resume.job_id) if resume.job_id else None
+        company = "".join(w[:1].upper() + w[1:] for w in re.findall(r"\w+", (job.company if job else "") or ""))
+        name = f"{header_name}_Resume_{company}" if company else f"{header_name}_Resume"
+    elif base_name.lower() in _PLAIN_RESUME_NAMES:
         name = f"{header_name}_Resume"
     else:
         name = f"{header_name}_{base_name}_Resume"
