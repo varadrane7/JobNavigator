@@ -269,3 +269,25 @@ def test_fill_markers_block_sending_until_the_draft_is_edited(api_client, test_d
     assert r.status_code == 200 and r.json()["draft"]["body"].endswith("API talk.")
     assert api_client.patch(f"/api/actions/{item.id}/draft", json={"to": ["bad"]}).status_code == 422
     assert api_client.post(f"/api/actions/{item.id}/send").status_code == 200
+
+
+def test_resume_link_placeholder_is_filled_at_send(api_client, test_db, smtp_env, fake_smtp):
+    """A cold email carries the résumé as a link: {resume_link} becomes the job's public link before it goes out."""
+    job, app, lead, copy = _setup(test_db)
+    item = _ask(test_db, job, lead, copy, attachments=[], subject="Backend Engineer | Varad Rane",
+                body="Hi Asha,\nMy resume: {resume_link}\nThanks!")
+    r = api_client.post(f"/api/actions/{item.id}/send")
+    assert r.status_code == 200, r.text
+    (_, _, msg), = fake_smtp.sent
+    text = msg.get_body(("plain",)).get_content()
+    assert "{resume_link}" not in text and "/r/" in text
+    test_db.expire_all()
+    assert "{resume_link}" not in test_db.get(Contact, lead.id).last_sent_text
+    assert "/r/" in test_db.get(ActionItem, item.id).draft["body"]
+
+
+def test_unknown_placeholders_block_sending(api_client, test_db, smtp_env, fake_smtp):
+    job, app, lead, copy = _setup(test_db)
+    item = _ask(test_db, job, lead, copy, body="Hi {first_name}, thanks!")
+    r = api_client.post(f"/api/actions/{item.id}/send")
+    assert r.status_code == 422 and "{first_name}" in r.json()["detail"] and fake_smtp.sent == []

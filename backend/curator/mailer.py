@@ -15,6 +15,7 @@ import asyncio
 import imaplib
 import logging
 import os
+import re
 import smtplib
 import ssl
 import time
@@ -22,7 +23,7 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-from backend.models.db import ActionItem, Application, Contact, Resume
+from backend.models.db import ActionItem, Application, Contact, Job, Resume
 
 logger = logging.getLogger("jobnavigator.curator.mailer")
 
@@ -59,8 +60,42 @@ def sendable(item: ActionItem) -> None:
         raise MailError("This ask is already done.")
     if not (item.draft.get("to") or []):
         raise MailError("This draft has no recipient yet: add the To address on Today, then send.")
-    if "[FILL:" in (item.draft.get("subject") or "") + (item.draft.get("body") or ""):
+    text = (item.draft.get("subject") or "") + (item.draft.get("body") or "")
+    if "[FILL:" in text:
         raise MailError("This draft still has a [FILL: ...] part: edit it on Today, then send.")
+    left = sorted({m for m in PLACEHOLDER_RE.findall(text) if m not in FILLABLE})
+    if left:
+        raise MailError(f"This draft still has a {{{left[0]}}} placeholder: edit it on Today, then send.")
+
+
+# {name} parts an agent may leave in a draft for the app to fill at send time (fill_placeholders)
+PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
+FILLABLE = {"resume_link"}
+
+
+def fill_placeholders(db, item: ActionItem) -> dict:
+    """The ask's draft with {resume_link} replaced by the public link of the résumé its job should get
+    (public_links.for_job: the tailored copy, else the lane's base), made once and reused. Saved back on the
+    ask so Today and the log show what went out. Raises MailError when a link is asked for but the ask has no
+    job. Any other {name} left is refused by `sendable`."""
+    draft = dict(item.draft or {})
+    if not any("{resume_link}" in (draft.get(k) or "") for k in ("subject", "body")):
+        return draft
+    job = db.query(Job).filter(Job.id == item.job_id).first() if item.job_id else None
+    if job is None:
+        raise MailError("This draft asks for {resume_link} but the ask has no job: paste the résumé link on "
+                        "Today, then send.")
+    from backend import public_links
+    try:
+        link, _ = public_links.for_job(db, job, purpose=job.company or None)
+    except public_links.LinkError as e:
+        raise MailError(f"Could not make the résumé link: {e}")
+    url = public_links.url_of(db, link)
+    for k in ("subject", "body"):
+        if draft.get(k):
+            draft[k] = draft[k].replace("{resume_link}", url)
+    item.draft = draft
+    return draft
 
 
 async def _attachment(db, resume_id: str) -> tuple[str, bytes]:
@@ -168,6 +203,8 @@ async def send_ask(db, item: ActionItem, to=None) -> dict:
         except actions.ActionError as e:
             raise MailError(str(e))
         item.draft = {**item.draft, "to": addresses}
+    if item.kind == "send_email" and item.draft and item.status != "done":
+        fill_placeholders(db, item)
     sendable(item)
     draft = dict(item.draft)
     files = [await _attachment(db, rid) for rid in draft.get("attachments") or []]

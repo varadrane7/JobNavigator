@@ -291,7 +291,7 @@ async def send_action(action_id: str, body: Optional[SendIn] = None, db: Session
     except mailer.MailError as e:
         db.rollback()
         unsendable = ("no email draft", "already done", "no recipient", "not an email address", "is required",
-                      "[FILL:")
+                      "[FILL:", "placeholder", "{resume_link}")
         raise HTTPException(422 if any(k in str(e) for k in unsendable) else 502, str(e))
     return {**actions.row(db, item), **sent}
 
