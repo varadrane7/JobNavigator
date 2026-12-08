@@ -159,6 +159,8 @@ def describe(db, link: TracerLink, created: Optional[bool] = None) -> dict:
            "for": link.source_label, "job_id": str(link.job_id) if link.job_id else None,
            "opens": opens or 0, "last_opened": last.isoformat() if last else None,
            "created": link.created_at.isoformat() if link.created_at else None}
+    out["sent_to"] = [{**s, "sent_at": s["sent_at"].isoformat() if s.get("sent_at") else None}
+                      for s in sent_to(db, link)]
     if created is not None:
         out["created_now"] = created
     return out
@@ -506,6 +508,95 @@ def _counts(db, link: TracerLink) -> tuple:
     return visitors or 0, opens or 0
 
 
+ET = "America/New_York"
+SENT_LIMIT = 20
+
+
+def _et(dt):
+    from zoneinfo import ZoneInfo
+    return _utc(dt).astimezone(ZoneInfo(ET))
+
+
+def _clock(dt) -> str:
+    return _et(dt).strftime("%I:%M %p").lstrip("0")
+
+
+def _day_clock(dt) -> str:
+    d = _et(dt)
+    return f"{d.strftime('%b')} {d.day}, {_clock(dt)}"
+
+
+def sent_to(db, link: TracerLink, before: Optional[datetime] = None) -> list:
+    """Who the app emailed this link to: done send_email asks ("Sent: ..." result) whose draft holds /r/<token>,
+    sent before `before` (default now), newest first, one entry per recipient address (its latest send):
+    [{to, name, company, subject, sent_at (datetime)}]. name/company come from the lead the address belongs to
+    (the ask's own lead first), else None. Account-scoped like every query. Never raises."""
+    try:
+        from sqlalchemy import String, cast, func
+        from backend.models.db import ActionItem, Contact
+        if not link.token:
+            return []
+        before = _utc(before) or datetime.now(timezone.utc)
+        needle = (PATH + link.token).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        items = (db.query(ActionItem)
+                 .filter(ActionItem.kind == "send_email", ActionItem.status == "done",
+                         ActionItem.result.like("Sent:%"), ActionItem.done_at.isnot(None),
+                         ActionItem.done_at <= before,
+                         cast(ActionItem.draft, String).like(f"%{needle}%", escape="\\"))
+                 .order_by(ActionItem.done_at.desc()).limit(SENT_LIMIT).all())
+        out, seen = [], set()
+        for item in items:
+            draft = item.draft if isinstance(item.draft, dict) else {}
+            if link.token not in _TOKEN_IN_TEXT.findall(f"{draft.get('subject') or ''} {draft.get('body') or ''}"):
+                continue                                 # the LIKE matched a longer token or another field
+            to = draft.get("to") or []
+            to = [to] if isinstance(to, str) else list(to)
+            own = db.get(Contact, item.lead_id) if item.lead_id else None
+            for addr in to:
+                addr = str(addr).strip()
+                key = addr.lower()
+                if not addr or key in seen:
+                    continue
+                seen.add(key)
+                lead = own if own is not None and (own.email or "").strip().lower() == key else None
+                if lead is None:
+                    lead = (db.query(Contact).filter(func.lower(Contact.email) == key)
+                            .order_by(Contact.last_action_at.desc().nullslast()).first())
+                if lead is None and own is not None and len(to) == 1 and not (own.email or "").strip():
+                    lead = own                           # the ask's lead, its address only known on the draft
+                out.append({"to": addr, "name": lead.name if lead is not None else None,
+                            "company": lead.company if lead is not None else None,
+                            "subject": draft.get("subject"), "sent_at": _utc(item.done_at)})
+        return out
+    except Exception as e:
+        logger.warning(f"resume-link sent-to lookup failed: {type(e).__name__}: {e}")
+        return []
+
+
+def sent_line(sent: list, now: Optional[datetime] = None) -> Optional[str]:
+    """The notice's "📨 Sent to ..." line (HTML, escaped) for sent_to's list, or None when nobody was sent it."""
+    import html
+    esc = lambda v: html.escape(str(v))
+    if not sent:
+        return None
+
+    def who(s):
+        if s.get("name"):
+            return esc(s["name"]) + (f" ({esc(s['company'])})" if s.get("company") else "")
+        return esc(s["to"])
+
+    def when(s):
+        same_day = now is not None and _et(s["sent_at"]).date() == _et(now).date()
+        return _clock(s["sent_at"]) if same_day else _day_clock(s["sent_at"])
+
+    first = sent[0]
+    subject = f' — "{esc(first["subject"])}"' if first.get("subject") else ""
+    if len(sent) == 1:
+        return f"📨 Sent to {who(first)} at {when(first)}{subject}"
+    rows = [f"   • {who(s)} · {_day_clock(s['sent_at'])}" for s in sent[:3]]
+    return f"📨 Sent to {len(sent)} people; most recent: {who(first)} at {when(first)}{subject}\n" + "\n".join(rows)
+
+
 def open_line(db, link: TracerLink, event: Optional[TracerClickEvent] = None, info: Optional[dict] = None,
               network: Optional[dict] = None) -> str:
     """The notice: the headline, then one line each for the job, network, place, device and visitor count
@@ -542,6 +633,10 @@ def open_line(db, link: TracerLink, event: Optional[TracerClickEvent] = None, in
             if device:
                 icon = "📱" if event.device_type in ("mobile", "tablet") else "💻"
                 lines.append(f"{icon} " + " · ".join(device))
+        opened = event.clicked_at if event is not None and event.clicked_at else datetime.now(timezone.utc)
+        line = sent_line(sent_to(db, link, before=opened), now=opened)
+        if line:
+            lines.append(line)
         visitors, opens = _counts(db, link)
         if opens:
             lines.append(f"👥 Visitor #{max(visitors, 1)} · {opens} open{'s' if opens != 1 else ''} total")

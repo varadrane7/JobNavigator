@@ -369,3 +369,78 @@ def test_a_second_open_before_the_task_runs_is_debounced(api_client, test_db, fa
     _open(api_client, link, ip="198.51.100.200")                 # new /24? no: same /24, and debounced anyway
     _open(api_client, link, ip="192.0.2.5")
     assert len(telegram) == 1
+
+
+
+# ── Who the link was emailed to ──────────────────────────────────────────────
+
+def _sent(db, link, to, minutes_ago, subject="Backend Engineer | Varad Rane", lead=None, body=None, status="done"):
+    from backend.models.db import ActionItem
+    url = f"https://jobs.example{public_links.PATH}{link.token}"
+    item = ActionItem(kind="send_email", status=status, text="email",
+                      draft={"to": to if isinstance(to, list) else [to], "subject": subject,
+                             "body": body if body is not None else f"Hi,\n\nMy résumé: {url}\n\nVarad"},
+                      lead_id=lead.id if lead is not None else None,
+                      result=f"Sent: emailed {to}: {subject}" if status == "done" else None,
+                      done_at=datetime.now(timezone.utc) - timedelta(minutes=minutes_ago))
+    db.add(item)
+    db.commit()
+    return item
+
+
+def _lead(db, name, company, email):
+    from backend.models.db import Contact
+    c = Contact(name=name, company=company, email=email)
+    db.add(c)
+    db.commit()
+    return c
+
+
+def test_the_notice_names_the_one_person_it_was_sent_to(test_db):
+    link = _link(test_db)
+    _lead(test_db, "Gabrielle <Jones>", "Selby & Jennings", "gabrielle.jones@selby.example")
+    _sent(test_db, link, "Gabrielle.Jones@selby.example", 5, subject="Trading <Connectivity> Engineer")
+    _sent(test_db, link, "Gabrielle.Jones@selby.example", 30)          # same person again: still one recipient
+    text = public_links.open_line(test_db, link)
+    sent = [l for l in text.splitlines() if l.startswith("📨")]
+    assert len(sent) == 1
+    assert sent[0].startswith("📨 Sent to Gabrielle &lt;Jones&gt; (Selby &amp; Jennings) at ")
+    assert sent[0].endswith(' — "Trading &lt;Connectivity&gt; Engineer"')
+    assert sent[0].split(" at ")[1].split(" — ")[0][-2:] in ("AM", "PM")
+    info = public_links.describe(test_db, link)["sent_to"]
+    assert [(s["to"], s["name"], s["company"]) for s in info] == [
+        ("Gabrielle.Jones@selby.example", "Gabrielle <Jones>", "Selby & Jennings")]
+    assert info[0]["subject"] == "Trading <Connectivity> Engineer" and isinstance(info[0]["sent_at"], str)
+
+
+def test_several_recipients_are_counted_newest_first(test_db):
+    link = _link(test_db)
+    _lead(test_db, "Ann Lee", "Acme", "ann@acme.example")
+    for i, addr in enumerate(["ann@acme.example", "bob@b.example", "cy@c.example", "dee@d.example"]):
+        _sent(test_db, link, addr, 10 + i)
+    text = public_links.open_line(test_db, link)
+    block = text[text.index("📨"):].splitlines()
+    assert block[0].startswith("📨 Sent to 4 people; most recent: Ann Lee (Acme) at ")
+    rows = [l for l in block[1:] if l.lstrip().startswith("•")]
+    assert len(rows) == 3
+    assert "Ann Lee (Acme) · " in rows[0] and "bob@b.example · " in rows[1] and "cy@c.example" in rows[2]
+
+
+def test_sends_after_the_open_other_links_and_unsent_drafts_do_not_count(test_db):
+    link, other = _link(test_db), _link(test_db)
+    _sent(test_db, link, "late@x.example", -5)                         # sent after the open
+    _sent(test_db, other, "other@x.example", 5)                        # another link
+    _sent(test_db, link, "draft@x.example", 5, status="open")          # never sent
+    _sent(test_db, link, "longer@x.example", 5,
+          body=f"https://jobs.example{public_links.PATH}{link.token}X")  # a longer token that starts the same
+    assert public_links.sent_to(test_db, link) == []
+    assert "📨" not in public_links.open_line(test_db, link)
+    assert public_links.describe(test_db, link)["sent_to"] == []
+
+
+def test_the_sent_lookup_never_breaks_the_notice(test_db, monkeypatch):
+    link = _link(test_db)
+    _sent(test_db, link, "a@x.example", 5)
+    monkeypatch.setattr(public_links, "_TOKEN_IN_TEXT", None)            # anything inside blowing up
+    assert public_links.sent_to(test_db, link) == []
+    assert public_links.open_line(test_db, link).startswith("📄 Your")
