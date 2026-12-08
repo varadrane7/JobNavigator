@@ -370,24 +370,230 @@ def should_notify(link: TracerLink, now: Optional[datetime] = None) -> bool:
     return last is None or now - last >= NOTIFY_DEBOUNCE
 
 
-def open_line(db, link: TracerLink) -> str:
+# ── The open notice ──────────────────────────────────────────────────────────
+# Who opened can't be known, so the notice carries what can be inferred: the link's job and résumé, the
+# visitor's device, Cloudflare's location headers and the network (reverse DNS + RDAP org) of the IP. The raw
+# IP is never stored: it is passed in from the request (`visitor_info`) and only used for the lookups.
+
+CF_HEADERS = ("cf-ipcity", "cf-region", "cf-ipcountry", "cf-timezone")
+DNS_TIMEOUT = 2.0
+RDAP_TIMEOUT = 3.0
+RDAP_URL = "https://rdap.org/ip/"
+
+# Cloud, hosting and VPN networks: an open from one is likely a bot, a scanner or a recruiter tool.
+CLOUD_NET = re.compile(
+    r"amazon|\baws\b|google cloud|googleusercontent|\bgcp\b|microsoft|azure|digitalocean|\bovh|hetzner"
+    r"|cloudflare|\bm247\b|datacamp|linode|akamai|vultr|choopa|contabo|leaseweb|scaleway|oracle cloud"
+    r"|alibaba|tencent|hostinger|hostwinds|colocrossing|psychz|quadranet|packethub|tzulo|cdn77"
+    r"|nordvpn|expressvpn|mullvad|surfshark|proton ?vpn|private internet access|\bvpn\b|hosting|datacenter"
+    r"|data center|\bvps\b|server", re.I)
+
+_DEVICE = {"desktop": "desktop", "mobile": "mobile", "tablet": "tablet"}
+_BROWSER = {"chrome": "Chrome", "firefox": "Firefox", "safari": "Safari", "edge": "Edge"}
+_OS = {"windows": "Windows", "macos": "macOS", "ios": "iOS", "android": "Android", "linux": "Linux"}
+
+
+def visitor_info(request) -> dict:
+    """What the notice may use from the request: the IP and Cloudflare's location headers (not stored)."""
+    info = {"ip": client_ip(request)}
+    for h in CF_HEADERS:
+        v = (request.headers.get(h) or "").strip()
+        if v:
+            info[h] = v
+    return info
+
+
+def _lookup_ip(ip) -> Optional[str]:
+    """The IP when it is a public address worth looking up; None otherwise."""
+    try:
+        addr = ipaddress.ip_address(str(ip or "").strip())
+    except ValueError:
+        return None
+    return str(addr) if addr.is_global else None
+
+
+async def reverse_dns(ip) -> Optional[str]:
+    """The IP's PTR host name, or None (DNS_TIMEOUT). Never raises."""
+    import asyncio
+    import socket
+    ip = _lookup_ip(ip)
+    if not ip:
+        return None
+    try:
+        host = (await asyncio.wait_for(asyncio.to_thread(socket.gethostbyaddr, ip), DNS_TIMEOUT))[0]
+        return host.rstrip(".") or None
+    except Exception:
+        return None
+
+
+def _vcard_fn(entity) -> Optional[str]:
+    try:
+        for item in (entity.get("vcardArray") or [None, []])[1]:
+            if item and item[0] == "fn" and str(item[3]).strip():
+                return str(item[3]).strip()
+    except Exception:
+        pass
+    return None
+
+
+def rdap_org(data) -> Optional[str]:
+    """The organization holding an IP network from an RDAP answer: the registrant's name (or the first named
+    entity that is not an abuse/tech/noc contact), else the network's name."""
+    if not isinstance(data, dict):
+        return None
+    contacts = {"abuse", "technical", "noc", "administrative"}
+    entities, stack = [], list(data.get("entities") or [])
+    while stack:
+        e = stack.pop(0)
+        if isinstance(e, dict):
+            entities.append(e)
+            stack.extend(e.get("entities") or [])
+    for role in ("registrant", None):
+        for e in entities:
+            roles = set(e.get("roles") or [])
+            if (role in roles) if role else not (roles & contacts):
+                name = _vcard_fn(e)
+                if name:
+                    return name
+    name = str(data.get("name") or "").strip()
+    return name or None
+
+
+async def rdap_lookup(ip) -> Optional[str]:
+    """The org name of the IP's network from rdap.org (RDAP_TIMEOUT), or None. Never raises."""
+    ip = _lookup_ip(ip)
+    if not ip:
+        return None
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=RDAP_TIMEOUT, follow_redirects=True) as client:
+            r = await client.get(RDAP_URL + ip, headers={"Accept": "application/rdap+json, application/json"})
+        if r.status_code != 200:
+            return None
+        return rdap_org(r.json())
+    except Exception:
+        return None
+
+
+async def network_of(ip) -> dict:
+    """{"org", "host", "cloud"} for the IP (both lookups at once, each best-effort)."""
+    import asyncio
+    host, org = await asyncio.gather(reverse_dns(ip), rdap_lookup(ip))
+    cloud = bool(CLOUD_NET.search(" ".join(x for x in (org, host) if x)))
+    return {"org": org, "host": host, "cloud": cloud}
+
+
+def _place(info: dict) -> Optional[str]:
+    country = (info.get("cf-ipcountry") or "").strip()
+    country = {"XX": "", "T1": "Tor"}.get(country.upper(), country)
+    parts = [p for p in (info.get("cf-ipcity"), info.get("cf-region"), country) if p]
+    seen = []
+    for p in parts:                                  # "Singapore, Singapore, SG" reads as "Singapore, SG"
+        if p not in seen:
+            seen.append(p)
+    place = ", ".join(seen)
+    tz = (info.get("cf-timezone") or "").strip()
+    if place and tz:
+        return f"{place} ({tz})"
+    return place or (tz or None)
+
+
+def _counts(db, link: TracerLink) -> tuple:
+    """(distinct human visitors, human opens) of the link."""
+    from sqlalchemy import func
+    visitors, opens = (db.query(func.count(func.distinct(TracerClickEvent.ip_hash)), func.count(TracerClickEvent.id))
+                       .filter(TracerClickEvent.tracer_link_id == link.id, human()).one())
+    return visitors or 0, opens or 0
+
+
+def open_line(db, link: TracerLink, event: Optional[TracerClickEvent] = None, info: Optional[dict] = None,
+              network: Optional[dict] = None) -> str:
+    """The notice: the headline, then one line each for the job, network, place, device and visitor count
+    (lines without data are left out). HTML; everything escaped."""
     import html
+    esc = lambda v: html.escape(str(v))
     resume = db.get(Resume, link.resume_id) if link.resume_id else None
     lane = lane_of(resume) if resume else "résumé"
     what = link.source_label or "general"
-    return f"📄 Your {html.escape(lane)} resume was opened (link for {html.escape(what)})"
+    lines = [f"📄 Your {esc(lane)} resume was opened (link for {esc(what)})"]
+    try:
+        job = db.get(Job, link.job_id) if link.job_id else None
+        if job is not None and (job.title or job.company):
+            lines.append("💼 " + " @ ".join(esc(x) for x in (job.title, job.company) if x))
+        if resume is not None and resume.name and resume.name != lane:
+            lines.append(f"📝 Résumé: {esc(resume.name)}")
+        net = network or {}
+        if net.get("org") or net.get("host"):
+            text = esc(net["org"]) if net.get("org") else ""
+            if net.get("host"):
+                text += (" " if text else "") + f"(host: {esc(net['host'])})"
+            if net.get("cloud"):
+                text += " (cloud/VPN — maybe a bot or recruiter tool)"
+            lines.append(f"🌐 Network: {text}")
+        place = _place(info or {})
+        if place:
+            lines.append(f"📍 {esc(place)}")
+        if event is not None:
+            device = [_DEVICE.get(event.device_type or ""), _BROWSER.get(event.ua_family or ""),
+                      _OS.get(event.os_family or "")]
+            device = [esc(d) for d in device if d]
+            if event.referrer_host:
+                device.append(f"via {esc(event.referrer_host)}")
+            if device:
+                icon = "📱" if event.device_type in ("mobile", "tablet") else "💻"
+                lines.append(f"{icon} " + " · ".join(device))
+        visitors, opens = _counts(db, link)
+        if opens:
+            lines.append(f"👥 Visitor #{max(visitors, 1)} · {opens} open{'s' if opens != 1 else ''} total")
+    except Exception as e:
+        logger.warning(f"resume-open notice details failed: {e}")
+    return "\n".join(lines)
 
 
-async def notify_open(db, link: TracerLink) -> bool:
-    """The Telegram line for a first open; stamps notified_at. Never raises."""
+def mark_notified(db, link: TracerLink) -> None:
+    """Stamp notified_at now (in the request, so a second open right after is debounced). Commits."""
+    link.notified_at = datetime.now(timezone.utc)
+    db.commit()
+
+
+async def notify_open(db, link: TracerLink, event: Optional[TracerClickEvent] = None,
+                      info: Optional[dict] = None, stamp: bool = True) -> bool:
+    """The Telegram notice for a first open (open_line, with the network looked up from info["ip"]); stamps
+    notified_at unless `stamp` is False (already stamped). Never raises."""
     try:
         from backend.notifier import telegram as tg
-        link.notified_at = datetime.now(timezone.utc)
-        db.commit()
+        if stamp:
+            mark_notified(db, link)
         chat_id, token = tg.resolve_target()
         if not chat_id:
             return False
-        return bool(await tg._send_message(chat_id, open_line(db, link), **tg._bot(token)))
+        network = await network_of((info or {}).get("ip"))
+        text = open_line(db, link, event, info, network)
+        return bool(await tg._send_message(chat_id, text, **tg._bot(token)))
     except Exception as e:
         logger.warning(f"resume-open notice failed: {e}")
         return False
+
+
+async def notify_open_later(link_id, account_id, event_id, info: Optional[dict] = None) -> bool:
+    """notify_open as a background task after the PDF went out: its own session, as the link's account.
+    notified_at was stamped by the request (mark_notified). Never raises."""
+    from backend.accounts.context import use_account
+    from backend.models.db import SessionLocal
+    try:
+        db = SessionLocal()
+    except Exception as e:
+        logger.warning(f"resume-open notice failed: {e}")
+        return False
+    try:
+        with use_account(account_id):
+            link = db.get(TracerLink, link_id)
+            if link is None:
+                return False
+            event = db.get(TracerClickEvent, event_id) if event_id is not None else None
+            return await notify_open(db, link, event, info, stamp=False)
+    except Exception as e:
+        logger.warning(f"resume-open notice failed: {e}")
+        return False
+    finally:
+        db.close()

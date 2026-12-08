@@ -969,6 +969,7 @@ async def public_resume_pdf(token: str, request: Request):
                         TracerLink.is_active == True).first())
         if link is None or link.resume_id is None:
             raise HTTPException(404, "Link not found")
+        background = None
         with use_account(link.account_id):
             resp = await rr.export_pdf(str(link.resume_id), None, None, db)
             try:
@@ -977,7 +978,12 @@ async def public_resume_pdf(token: str, request: Request):
                 db.commit()
                 # bots, previews and Varad himself are logged only (is_new_visitor is False for them)
                 if public_links.is_new_visitor(db, link, event) and public_links.should_notify(link):
-                    await public_links.notify_open(db, link)
+                    public_links.mark_notified(db, link)
+                    # after the PDF is sent: the network lookups take up to a few seconds. The IP and
+                    # Cloudflare location headers go to the task only, never to the database.
+                    from starlette.background import BackgroundTask
+                    background = BackgroundTask(public_links.notify_open_later, link.id, link.account_id,
+                                                event.id, public_links.visitor_info(request))
             except Exception as e:
                 logger.exception("public link open log failed for token=%s: %s", token, e)
                 try:
@@ -987,7 +993,8 @@ async def public_resume_pdf(token: str, request: Request):
         headers = {"Content-Disposition": (resp.headers.get("content-disposition") or "").replace("attachment;", "inline;", 1),
                    "Cache-Control": "no-store", "X-Robots-Tag": "noindex"}
         from fastapi.responses import Response as _PdfResponse
-        return _PdfResponse(content=bytes(resp.body), media_type="application/pdf", headers=headers)
+        return _PdfResponse(content=bytes(resp.body), media_type="application/pdf", headers=headers,
+                            background=background)
     finally:
         db.close()
 

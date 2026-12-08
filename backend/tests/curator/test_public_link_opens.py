@@ -229,3 +229,143 @@ async def test_owner_requests_teach_the_network(monkeypatch, test_db):
     public_links._learned_on["203.0.113.51"] = datetime.now(timezone.utc).date()
     await main._learn_owner_network(req)
     assert written == ["203.0.113.51"]                      # already today: no write, no threadpool
+
+
+
+# ── What the notice says ─────────────────────────────────────────────────────
+
+ARIN_GOOGLE = {"name": "GOOGLE", "entities": [
+    {"roles": ["abuse"], "vcardArray": ["vcard", [["version", {}, "text", "4.0"], ["fn", {}, "text", "Abuse"]]]},
+    {"roles": ["registrant"], "vcardArray": ["vcard", [["version", {}, "text", "4.0"],
+                                                       ["fn", {}, "text", "Google LLC"]]],
+     "entities": [{"roles": ["technical"], "vcardArray": ["vcard", [["fn", {}, "text", "Tech"]]]}]}]}
+
+
+@pytest.fixture
+def no_lookups(monkeypatch):
+    """Network lookups answer from here, never the network."""
+    seen = []
+
+    async def network_of(ip):
+        seen.append(ip)
+        return {"org": "Stripe, Inc.", "host": "12-34.stripe.com", "cloud": False}
+    monkeypatch.setattr(public_links, "network_of", network_of)
+    return seen
+
+
+def test_rdap_org_prefers_the_registrant_then_the_network_name():
+    assert public_links.rdap_org(ARIN_GOOGLE) == "Google LLC"
+    assert public_links.rdap_org({"name": "COMCAST-12", "entities": [
+        {"roles": ["abuse"], "vcardArray": ["vcard", [["fn", {}, "text", "Abuse"]]]}]}) == "COMCAST-12"
+    assert public_links.rdap_org({"entities": [{"roles": ["administrative"], "entities": [
+        {"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", "Nested Org"]]]}]}]}) == "Nested Org"
+    assert public_links.rdap_org(None) is None and public_links.rdap_org({}) is None
+
+
+async def test_network_of_flags_cloud_and_never_raises(monkeypatch):
+    async def rdap(ip):
+        return "Amazon Technologies Inc."
+
+    monkeypatch.setattr(public_links, "rdap_lookup", rdap)
+    monkeypatch.setattr(public_links, "reverse_dns", lambda ip: _none())
+    net = await public_links.network_of("8.8.8.8")
+    assert net == {"org": "Amazon Technologies Inc.", "host": None, "cloud": True}
+
+    async def comcast(ip):
+        return "Comcast Cable Communications, LLC"
+    monkeypatch.setattr(public_links, "rdap_lookup", comcast)
+    assert (await public_links.network_of("8.8.8.8"))["cloud"] is False
+
+
+async def _none():
+    return None
+
+
+async def test_lookups_skip_private_addresses_and_swallow_errors(monkeypatch):
+    import httpx
+    import socket
+    calls = []
+
+    class Boom:
+        def __init__(self, *a, **k):
+            calls.append(k)
+            raise httpx.ConnectError("down")
+    monkeypatch.setattr(httpx, "AsyncClient", Boom)
+    monkeypatch.setattr(socket, "gethostbyaddr", lambda ip: (_ for _ in ()).throw(socket.herror("no")))
+    assert await public_links.rdap_lookup("10.0.0.1") is None and calls == []      # private: not looked up
+    assert await public_links.rdap_lookup("8.8.8.8") is None and calls             # failure: None
+    assert calls[0]["follow_redirects"] is True
+    assert await public_links.reverse_dns("8.8.8.8") is None
+    assert await public_links.reverse_dns(None) is None
+
+
+async def test_rdap_lookup_reads_the_org(monkeypatch):
+    import httpx
+
+    def handler(request):
+        assert str(request.url) == "https://rdap.org/ip/8.8.8.8"
+        return httpx.Response(200, json=ARIN_GOOGLE)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **k: real(transport=httpx.MockTransport(handler), **k))
+    assert await public_links.rdap_lookup("8.8.8.8") == "Google LLC"
+
+
+def test_the_notice_says_everything_it_can(api_client, test_db, fake_pdf, telegram, no_lookups):
+    from backend.models.db import Job
+    job = Job(external_id="x1", company="Stripe", title="Senior <Engineer>")
+    test_db.add(job)
+    test_db.commit()
+    r = Resume(name="Full-stack & AI", is_base=True, json_data={})
+    test_db.add(r)
+    test_db.commit()
+    link, _ = public_links.for_resume(test_db, r, job=job)
+    link.created_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+    test_db.commit()
+    chrome = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0 Safari/537.36")
+    _open(api_client, link, ip="198.51.100.1")                   # visitor #1
+    test_db.refresh(link)
+    link.notified_at = None                                      # past the debounce
+    test_db.commit()
+    api_client.get(f"/r/{link.token}", headers={
+        "user-agent": chrome, "cf-connecting-ip": "93.184.216.34", "referer": "https://www.linkedin.com/feed/",
+        "cf-ipcity": "San Francisco", "cf-region": "California", "cf-ipcountry": "US",
+        "cf-timezone": "America/Los_Angeles"})
+    assert len(telegram) == 2
+    assert no_lookups[-1] == "93.184.216.34"                     # the raw IP reaches the lookup only
+    assert telegram[-1] == "\n".join([
+        "📄 Your Full-stack &amp; AI resume was opened (link for Stripe)",
+        "💼 Senior &lt;Engineer&gt; @ Stripe",
+        "🌐 Network: Stripe, Inc. (host: 12-34.stripe.com)",
+        "📍 San Francisco, California, US (America/Los_Angeles)",
+        "💻 desktop · Chrome · macOS · via www.linkedin.com",
+        "👥 Visitor #2 · 2 opens total",
+    ])
+    # no raw IP anywhere in the click log
+    for ev in _events(test_db):
+        assert "93.184.216.34" not in json.dumps({c.name: str(getattr(ev, c.name)) for c in ev.__table__.columns})
+
+
+def test_the_notice_leaves_out_what_it_does_not_know(api_client, test_db, fake_pdf, telegram, monkeypatch):
+    async def nothing(ip):
+        return {"org": None, "host": None, "cloud": False}
+    monkeypatch.setattr(public_links, "network_of", nothing)
+    link = _link(test_db)
+    api_client.get(f"/r/{link.token}", headers={"user-agent": "Mozilla/5.0 (X11; Linux x86_64) Gecko Unknown/1",
+                                                "x-forwarded-for": "203.0.113.9", "cf-ipcountry": "DE"})
+    assert telegram == ["📄 Your Backend resume was opened (link for Stripe)\n📍 DE\n"
+                        "💻 desktop · Linux\n👥 Visitor #1 · 1 open total"]
+
+
+def test_a_cloud_network_is_flagged(test_db):
+    link = _link(test_db)
+    text = public_links.open_line(test_db, link, network={"org": "DigitalOcean, LLC", "host": None, "cloud": True})
+    assert "🌐 Network: DigitalOcean, LLC (cloud/VPN — maybe a bot or recruiter tool)" in text
+
+
+def test_a_second_open_before_the_task_runs_is_debounced(api_client, test_db, fake_pdf, telegram, no_lookups):
+    link = _link(test_db)
+    _open(api_client, link, ip="198.51.100.1")
+    _open(api_client, link, ip="198.51.100.200")                 # new /24? no: same /24, and debounced anyway
+    _open(api_client, link, ip="192.0.2.5")
+    assert len(telegram) == 1

@@ -73,7 +73,8 @@ def test_a_resume_link_is_made_once_and_serves_the_pdf_publicly(api_client, test
                                                           "x-forwarded-for": "203.0.113.9"})
     assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
     assert pdf.headers["content-disposition"].startswith("inline;") and "VaradRane_Backend_Resume.pdf" in pdf.headers["content-disposition"]
-    assert telegram == ["📄 Your Backend resume was opened (link for LinkedIn featured)"]
+    assert len(telegram) == 1
+    assert telegram[0].split("\n")[0] == "📄 Your Backend resume was opened (link for LinkedIn featured)"
     # the same visitor again, a bot, and the owner's own browser: logged, no new line
     api_client.get(f"/r/{link['token']}", headers={"user-agent": "Mozilla/5.0", "x-forwarded-for": "203.0.113.20"})
     api_client.get(f"/r/{link['token']}", headers={"user-agent": "LinkedInBot/1.0", "x-forwarded-for": "198.51.100.1"})
