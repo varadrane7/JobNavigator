@@ -188,9 +188,34 @@ def _split_top(value: str) -> list:
     return out
 
 
-def core_skills(jd: str, bank: dict, limit: int = 12) -> list:
+CORE_SKILLS_LIMIT = 16
+
+
+def _line_items(bank: dict) -> list:
+    """Inventory items that may go on the Core skills line: not the domain and practice words
+    (core: false, e.g. Healthcare, Backend development), which count for coverage through bullets."""
+    return [i for i in (bank or {}).get("skills_inventory") or [] if i.get("core", True)]
+
+
+def core_skills(jd: str, bank: dict, limit: int = CORE_SKILLS_LIMIT) -> list:
     """Canonical inventory names the JD mentions, in JD order (deterministic; no model)."""
     return [h["name"] for h in find_inventory_terms(jd, (bank or {}).get("skills_inventory") or [])][:limit]
+
+
+def core_skills_display(jd: str, bank: dict, limit: int = CORE_SKILLS_LIMIT) -> list:
+    """The Core skills line as the JD spells each skill ("GCP", "relational databases"), so a
+    recruiter's literal search finds it; the inventory name when it already contains the JD's form or
+    that form is 2 characters or less.
+    Same skills and order as core_skills()."""
+    out = []
+    for h in find_inventory_terms(jd, _line_items(bank))[:limit]:
+        m = h["matched"]
+        # the name when it already holds the JD's form ("REST" in "REST APIs"), or the form is a plain
+        # lowercase word ("tests", "database") that reads badly in a skills line
+        plain = m.islower() and " " not in m
+        form = h["name"] if len(m) <= 2 or plain or _term_re(m).search(h["name"]) else m
+        out.append(form[:1].upper() + form[1:] if form[:1].islower() else form)
+    return out
 
 
 # Bullets per role (min, max). Kotak is the longest role and always carries at least 4.
@@ -448,7 +473,7 @@ def assemble(base_json: dict, bank: dict, picks: dict, jd: str, lane: str | None
         out["projects"] = projects
 
     # skills: a Core skills line from JD terms in the inventory, then the base groups minus repeats
-    core = core_skills(jd, bank)
+    core = [h["name"] for h in find_inventory_terms(jd, _line_items(bank))][:CORE_SKILLS_LIMIT]
     if core and isinstance(out.get("skills"), dict):
         inv = {i["name"]: i for i in (bank or {}).get("skills_inventory") or []}
         core_forms = {_norm(f) for n in core for f in _forms(inv[n])}
@@ -457,7 +482,7 @@ def assemble(base_json: dict, bank: dict, picks: dict, jd: str, lane: str | None
             items = [x for x in _split_top(value) if _norm(x) not in core_forms]
             if items:
                 rest[label] = ", ".join(items)
-        out["skills"] = {"Core skills": ", ".join(core), **rest}
+        out["skills"] = {"Core skills": ", ".join(core_skills_display(jd, bank)), **rest}
     used["core_skills"] = core
     return out, used
 
@@ -564,7 +589,7 @@ def _sentences(text: str) -> list:
 
 def verify_pick_only(tailored: dict, bank: dict, base_json: dict) -> list:
     """Every bullet and summary sentence that is not verbatim in the bank or base résumé, and every
-    Core skills item that is not an inventory name. Empty list = clean."""
+    Core skills item that is not an inventory name or alias. Empty list = clean."""
     allowed_bullets = {w["text"] for (_p, w) in wording_index(bank).values()}
     for sec in ("experience", "projects"):
         for e in (base_json or {}).get(sec) or []:
@@ -583,11 +608,11 @@ def verify_pick_only(tailored: dict, bank: dict, base_json: dict) -> list:
     for s in _sentences((tailored or {}).get("summary")):
         if s not in allowed_sents:
             bad.append({"where": "summary", "text": s})
-    names = {i["name"] for i in (bank or {}).get("skills_inventory") or []}
+    names = {_norm(f) for i in (bank or {}).get("skills_inventory") or [] for f in _forms(i)}
     sk = (tailored or {}).get("skills")
     if isinstance(sk, dict) and "Core skills" in sk:
         for x in _split_top(sk["Core skills"]):
-            if x not in names:
+            if _norm(x) not in names:
                 bad.append({"where": "Core skills", "text": x})
     return bad
 

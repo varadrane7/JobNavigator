@@ -103,6 +103,14 @@ def test_core_skills_come_only_from_the_inventory_in_jd_order():
     assert "Kubernetes" not in json.dumps(tailored)
     assert tailored["skills"]["Languages"] == "Python, SQL"                      # repeats removed
     bad = dict(tailored, skills={"Core skills": "Go, Kubernetes"})
+    assert pt.core_skills_display("We need GCP and relational databases, plus REST.", {"skills_inventory": [
+        {"name": "Google Cloud", "aliases": ["GCP"]}, {"name": "Relational databases", "aliases": ["relational databases"]},
+        {"name": "REST APIs", "aliases": ["REST"]}]}) == ["GCP", "Relational databases", "REST APIs"]
+    assert pt.core_skills_display("Healthcare work, write tests.", {"skills_inventory": [
+        {"name": "Healthcare", "aliases": [], "core": False},
+        {"name": "Unit testing", "aliases": ["tests"]}]}) == ["Unit testing"]
+    assert pt.verify_pick_only(dict(tailored, skills={"Core skills": "Go, postgres"}), {**BANK, "skills_inventory": [
+        *BANK["skills_inventory"], {"name": "PostgreSQL", "aliases": ["postgres"]}]}, BASE) == []
     assert pt.verify_pick_only(bad, BANK, BASE) == [{"where": "Core skills", "text": "Kubernetes"}]
 
 
