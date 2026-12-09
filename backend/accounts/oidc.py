@@ -243,6 +243,21 @@ def _display_name(claims: dict) -> str:
     return "Member"
 
 
+def _precreated_member(db, claims: dict):
+    """A member the owner created ahead of time whose name equals the login's
+    preferred_username (case-insensitive) and that no identity is linked to yet, else None.
+    Never the owner, never an already-linked account."""
+    from sqlalchemy import func
+    from backend.models.db import Account
+    username = claims.get("preferred_username")
+    if not isinstance(username, str) or not username.strip():
+        return None
+    return (db.query(Account)
+            .filter(Account.role == "member", Account.oidc_sub.is_(None),
+                    func.lower(Account.name) == username.strip().lower())
+            .first())
+
+
 def resolve_account(db, cfg: dict, issuer: str, claims: dict) -> dict:
     """The account dict this identity signs in as; creates the member on a first login.
     Raises OidcDenied: not_allowed, no_email, owner_conflict, account_limit."""
@@ -275,6 +290,13 @@ def resolve_account(db, cfg: dict, issuer: str, claims: dict) -> dict:
                 db.commit()
                 row = owner
                 logger.info("OIDC: linked the owner account to %s", email)
+            elif (pre := _precreated_member(db, claims)) is not None:
+                # The owner made this member ahead of the first login, named exactly as the
+                # person's username at the provider: link it instead of creating a second one.
+                pre.oidc_issuer, pre.oidc_sub, pre.oidc_email = issuer, sub, email or None
+                db.commit()
+                row = pre
+                logger.info("OIDC: linked member %s to %s", pre.id, email or sub)
             else:
                 if not email:
                     raise OidcDenied("no_email", "The identity provider did not share an email address.")

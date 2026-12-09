@@ -122,6 +122,33 @@ def test_second_login_reuses_the_account(idp, test_db, monkeypatch):
     assert len(_members(test_db)) == 1
 
 
+def test_first_login_links_a_precreated_member_by_username(idp, test_db, monkeypatch):
+    """The owner made the member ahead of time; the login whose preferred_username equals
+    its name (any case) takes it over instead of creating a second account."""
+    pre = admin.create_member(test_db, "alice")
+    linked = test_db.query(Account).filter(Account.role == "member").count()
+    r = _login(idp, monkeypatch, sub="sub-7", email="alice@example.com", name="Alice A",
+               preferred_username="Alice")
+    assert r.headers["location"] == "/"
+    assert len(_members(test_db)) == linked
+    test_db.refresh(pre)
+    assert (pre.oidc_issuer, pre.oidc_sub, pre.oidc_email) == (ISSUER, "sub-7", "alice@example.com")
+    assert idp.get("/api/auth/me").json()["account"]["id"] == str(pre.id)
+    # A second identity with the same username gets its own account: the row is linked now.
+    idp.cookies.clear()
+    _login(idp, monkeypatch, sub="sub-8", email="other@example.com", name="Other",
+           preferred_username="alice")
+    assert len(_members(test_db)) == linked + 1
+
+
+def test_username_never_links_the_owner(idp, test_db, monkeypatch):
+    owner = test_db.query(Account).filter(Account.role == "owner").one()
+    _login(idp, monkeypatch, sub="sub-6", email="x@example.com", name="X", preferred_username=owner.name)
+    test_db.refresh(owner)
+    assert owner.oidc_sub is None
+    assert len(_members(test_db)) == 1
+
+
 def test_account_limit(idp, test_db, monkeypatch):
     for i in range(admin.MAX_ACCOUNTS - 1):   # owner + 4 members = full
         test_db.add(Account(name=f"M{i}", role="member", color="#2e9e6b"))
