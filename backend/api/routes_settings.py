@@ -61,7 +61,16 @@ def _is_owner_personal(key: str) -> bool:
 
 def mask_url_credentials(value: str) -> str:
     """`scheme://user:pass@host:port/…` → `scheme://••••@host:port/…`; a URL with no
-    credentials is returned as it is."""
+    credentials is returned as it is. A list of URLs (proxy_url may hold several, separated by
+    commas, spaces or new lines) has each one masked, joined by ", "."""
+    import re
+    parts = [p for p in re.split(r"[\s,]+", (value or "").strip()) if p]
+    if len(parts) > 1:
+        return ", ".join(_mask_one_url(p) for p in parts)
+    return _mask_one_url(value)
+
+
+def _mask_one_url(value: str) -> str:
     from urllib.parse import urlsplit, urlunsplit
     v = (value or "").strip()
     if "@" not in v:

@@ -303,8 +303,14 @@ def jobspy_kwargs(search, proxy_url: str = None) -> dict:
     if search.is_remote is not None:
         kwargs["is_remote"] = search.is_remote
     if proxy_url:
-        kwargs["proxies"] = [proxy_url]
+        kwargs["proxies"] = proxy_list(proxy_url)
     return kwargs
+
+
+def proxy_list(proxy_url: str) -> list:
+    """The proxy_url setting as JobSpy's list: one URL, or several separated by commas, spaces or
+    new lines, which JobSpy rotates through request by request."""
+    return [p for p in re.split(r"[\s,]+", proxy_url or "") if p]
 
 
 def _merge_source_errors(breakdown: dict, errors: dict) -> dict:
