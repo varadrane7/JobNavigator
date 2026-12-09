@@ -25,9 +25,9 @@ import './theme.css'
 // amber dot beside the icon since the label/count are gone.
 const GROUPS = [
   { label: 'Find', items: [
-    { to: '/today', label: 'Today', ready: true, Icon: Target },
-    { to: '/people', label: 'People', ready: true, Icon: Users },
-    { to: '/emails', label: 'Emails', ready: true, Icon: AtSign },
+    { to: '/today', label: 'Today', ready: true, Icon: Target, feature: 'today' },
+    { to: '/people', label: 'People', ready: true, Icon: Users, feature: 'people' },
+    { to: '/emails', label: 'Emails', ready: true, Icon: AtSign, feature: 'emails' },
     { to: '/feed', label: 'Jobs', ready: true, countKey: 'jobs', Icon: Newspaper },
     { to: '/searches', label: 'Searches', ready: true, countKey: 'searches', Icon: Search, warnKey: 'searches' },
     { to: '/companies', label: 'Companies', ready: true, countKey: 'companies', Icon: Building2, warnKey: 'companies' },
@@ -203,6 +203,16 @@ function AccountSwitcher({ open }) {
 export default function Shell() {
   const loc = useLocation()
   const navigate = useNavigate()
+  // Screens the owner switched off for this account (backend/accounts/features.py): hidden, and
+  // a visit (the index route opens Today) goes to the job feed instead.
+  const { me: railMe } = useAccounts()
+  const offFeatures = Array.isArray(railMe?.disabled_features) ? railMe.disabled_features : []
+  const offKey = offFeatures.join(',')
+  useEffect(() => {
+    const hit = GROUPS.flatMap((g) => g.items).find((it) => it.feature && offFeatures.includes(it.feature)
+      && (loc.pathname === it.to || loc.pathname.startsWith(it.to + '/')))
+    if (hit) navigate('/feed', { replace: true })
+  }, [offKey, loc.pathname]) // eslint-disable-line react-hooks/exhaustive-deps
   const [open, setOpen] = useState(() => { try { return localStorage.getItem('jobnavigator_v2_rail') !== 'collapsed' } catch { return true } })
   // one read of the warm-start snapshot, before the first paint
   const [boot] = useState(readCache)
@@ -368,7 +378,7 @@ export default function Shell() {
                 {/* ui: keep — a rail hairline on --rail-line, not Rule's --head-line pair */}
                 <span style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)', width: 16, height: 1, background: 'var(--rail-line)', opacity: open ? 0 : 1, transition: 'opacity .2s', pointerEvents: 'none' }} />
               </div>
-              {g.items.map((it) => {
+              {g.items.filter((it) => !it.feature || !offFeatures.includes(it.feature)).map((it) => {
                 const active = loc.pathname === it.to || loc.pathname.startsWith(it.to + '/')
                 const count = it.countKey != null ? counts[it.countKey] : undefined
                 const warned = it.warnKey ? (warn[it.warnKey] || 0) > 0 : false

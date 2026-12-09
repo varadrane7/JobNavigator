@@ -752,6 +752,8 @@ def auth_me(request: Request):
         view = acct_auth.public_account(acc)
         if getattr(request.state, "oidc_session", False):
             view["oidc"] = True   # MT-20: the Settings screen offers Sign out instead of a PIN
+        from backend.accounts import features
+        view["disabled_features"] = features.disabled(db, acc["id"]) if acc["role"] != "owner" else []
         return {"account": view, "accounts_count": len(accounts),
                 "owner_has_pin": bool(owner and owner["pin_hash"]),
                 "owner_unlocked_until": _epoch_iso(until) if until > acct_auth._now() else None}

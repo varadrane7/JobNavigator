@@ -53,7 +53,8 @@ WRITE_TOOLS = {"update_jobs", "mark_job_applied", "generate_cover_letter",
                "add_qa_entry", "clone_search", "clone_company", "test_search", "test_company_scrape",
                "import_yc_companies", "bulk_activate_companies", "run_all_scrapes",
                "backfill_descriptions", "bulk_update_applications", "add_hiring_post",
-               "update_hiring_post"}
+               "update_hiring_post", "acknowledge_source_warning", "auto_create_companies_from_jobs",
+               "bulk_delete_applications", "delete_hiring_post"}
 
 NEW_READ_TOOLS = {"get_settings", "get_setting_defaults", "list_llm_models", "list_llm_efforts",
                   "check_apify", "gmail_status", "credentials_status", "list_apify_boards",
@@ -660,3 +661,11 @@ def test_setup_and_trigger_tools_reach_their_endpoints(client, test_db):
     assert post_id
     assert _data(_call(client, "list_hiring_posts"))["total"] == 1
     _data(_call(client, "update_hiring_post", {"post_id": post_id, "updates": {"status": "skipped"}}))
+    _data(_call(client, "delete_hiring_post", {"post_id": post_id}))
+    assert _data(_call(client, "list_hiring_posts"))["total"] == 0
+    gone = _data(_call(client, "bulk_delete_applications", {"application_ids": [missing]}))
+    assert missing in str(gone)
+    for kind in ("search", "company"):
+        result = _call(client, "acknowledge_source_warning", {"kind": kind, "source_id": missing})
+        assert result["isError"] and "404" in result["content"][0]["text"]
+    _data(_call(client, "auto_create_companies_from_jobs"))

@@ -141,6 +141,10 @@ async def for_each_account(
             if jm.is_removing(acc):
                 logger.info("%s skipped for account %s: it is being removed", label, acc)
                 continue
+            from backend.accounts import features
+            if features.job_skipped(label, acc):
+                logger.info("%s skipped for account %s: the feature is switched off", label, acc)
+                continue
             try:
                 with acting_as(acc, session=session):
                     await body()

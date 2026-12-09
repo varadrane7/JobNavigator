@@ -65,9 +65,12 @@ def _get_chat_id() -> str:
 
 
 def _is_enabled() -> bool:
-    """Check if Telegram is enabled in settings."""
+    """Check if Telegram is enabled in settings (and not switched off for this account by the owner)."""
     db = SessionLocal()
     try:
+        from backend.accounts import features
+        if not features.is_on(db, "telegram"):
+            return False
         value = get_setting(db, "telegram_enabled")
         return value.lower() == "true" if value is not None else True
     finally:

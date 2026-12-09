@@ -1160,6 +1160,36 @@ async def update_hiring_post(ctx: Context, post_id: str, updates: dict) -> str:
     return await _request(ctx, "PATCH", f"/api/hiring-posts/{post_id}", body=updates)
 
 
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
+async def acknowledge_source_warning(ctx: Context, kind: Literal["search", "company"], source_id: str) -> str:
+    """Mute the current scrape warning of one search or company (it stops counting in
+    `list_failing_sources` until a newer scrape warns again)."""
+    path = "searches" if kind == "search" else "companies"
+    return await _request(ctx, "POST", f"/api/{path}/{source_id}/acknowledge")
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
+async def auto_create_companies_from_jobs(ctx: Context) -> str:
+    """Add every employer of the account's jobs that has no company yet, as an inactive
+    company (turn its scrapes on with `update_company` or `bulk_activate_companies`)."""
+    return await _request(ctx, "POST", "/api/companies/auto-create-from-jobs")
+
+
+@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
+async def bulk_delete_applications(ctx: Context, application_ids: list[str]) -> str:
+    """Delete many applications at once, as `delete_application` does one: each job goes
+    back to `saved` and the interviews go with it. There is no undo."""
+    return await _post(ctx, "/api/applications/bulk-delete", ids=application_ids)
+
+
+@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
+async def delete_hiring_post(ctx: Context, post_id: str) -> str:
+    """Delete one hiring post. There is no undo."""
+    return await _request(ctx, "DELETE", f"/api/hiring-posts/{post_id}")
+
+
 # ── ASGI endpoint ────────────────────────────────────────────────────────────
 
 class _Endpoint:

@@ -27,6 +27,8 @@ export const COPY_ITEMS = [
   ['excludes', 'Global excludes', 'body, title and company excludes'],
 ]
 
+// backend/accounts/features.py: every switchable feature off = scraping, the feed and documents only
+const SCRAPER_ONLY = ['today', 'people', 'emails', 'telegram', 'gmail']
 const COUNT_LABELS = [
   ['jobs', 'job', 'jobs'], ['applications', 'application', 'applications'], ['resumes', 'résumé', 'résumés'],
   ['cover_letters', 'cover letter', 'cover letters'], ['searches', 'search', 'searches'], ['companies', 'company', 'companies'],
@@ -480,12 +482,20 @@ export function AccountsTable({ data, me, onAdd, onChanged, push, policyFor = ''
               <span role="cell" style={{ flex: '0 0 74px' }}><Tag tone={owner ? 'accent' : 'neutral'}>{owner ? 'Owner' : 'Member'}</Tag></span>
               <span role="cell" style={{ flex: '0 0 96px' }}><Helper title={a.last_active_at || ''}>{self ? 'now' : ago(a.last_active_at)}</Helper></span>
               {onPolicyFor && (
-                <span role="cell" style={{ flex: '0 0 216px', display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <span role="cell" style={{ flex: '0 0 320px', display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
                   {!owner && (
                     <Switch size="sm" on={!!a.allow_local_url} label="Own local model server"
                       ariaLabel={`Let ${a.name} use their own local model server`}
                       onChange={async (on) => {
                         try { await api.patch(`/accounts/${a.id}`, { allow_local_url: on }); onChanged() } catch (err) { push({ kind: 'error', msg: errorText(err) }) }
+                      }} />
+                  )}
+                  {!owner && (
+                    <Switch size="sm" on={(a.disabled_features || []).length > 0} label="Scraper only"
+                      ariaLabel={`Make ${a.name} scraper-only: no Today, People, Emails, Telegram or Gmail`}
+                      title="Hides Today, People and Emails and stops the curator, lead scout, Telegram and Gmail jobs for this account"
+                      onChange={async (on) => {
+                        try { await api.patch(`/accounts/${a.id}`, { disabled_features: on ? SCRAPER_ONLY : [] }); onChanged() } catch (err) { push({ kind: 'error', msg: errorText(err) }) }
                       }} />
                   )}
                   {!owner && (

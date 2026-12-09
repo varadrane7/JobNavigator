@@ -77,6 +77,11 @@ def _full_view(acc: dict, row: Optional[Account], counts: dict, caller: dict, lo
     })
     if acc["role"] != "owner" and local_ok is not None:
         out["allow_local_url"] = str(acc["id"]) in local_ok   # MT-21: the owner sees every member's, a member only its own (full views)
+    if acc["role"] != "owner":
+        from backend.accounts import features
+        from backend.models.db import SessionLocal
+        with SessionLocal() as fdb:
+            out["disabled_features"] = features.disabled(fdb, acc["id"])
     return out
 
 
@@ -212,7 +217,7 @@ def create_account(response: Response, body: dict = Body(...), db: Session = Dep
 @router.patch("/{account_id}")
 def update_account(account_id: str, request: Request, response: Response,
                    body: dict = Body(...), db: Session = Depends(get_db)):
-    """Body: any of `name`, `color`, `pin` (4 digits to set/change, null or "" to remove), `current_pin`. Owner: any account; member: itself (else 403). Changing one's own PIN needs `current_pin` when one is set (401 `pin_required` / `wrong_pin`, 429 `pin_cooldown`) and re-issues this browser's `jn_account` cookie; the owner may reset a member's PIN without it. Every PIN is optional, the owner's included (it can be removed with members present). Returns `{account, pin_changed}` — never a hash."""
+    """Body: any of `name`, `color`, `disabled_features` (owner only, a member: list of today, people, emails, telegram, gmail; [] = all on), `pin` (4 digits to set/change, null or "" to remove), `current_pin`. Owner: any account; member: itself (else 403). Changing one's own PIN needs `current_pin` when one is set (401 `pin_required` / `wrong_pin`, 429 `pin_cooldown`) and re-issues this browser's `jn_account` cookie; the owner may reset a member's PIN without it. Every PIN is optional, the owner's included (it can be removed with members present). Returns `{account, pin_changed}` — never a hash."""
     body = body or {}
     accounts = _accounts(db)
     caller = _caller(accounts)
@@ -237,6 +242,19 @@ def update_account(account_id: str, request: Request, response: Response,
             raise HTTPException(status_code=403 if not _is_owner(caller) else 422, detail="allow_local_url")
         from backend.accounts import local_urls
         local_urls.set_allowed(db, target["id"], body["allow_local_url"])
+
+    if "disabled_features" in body:
+        # The owner switches features off for a member (accounts/features.py), e.g. scraper-only.
+        value = body["disabled_features"]
+        if not _is_owner(caller) or target["role"] == "owner":
+            raise HTTPException(status_code=403, detail="disabled_features")
+        if value is not None and not (isinstance(value, list) and all(isinstance(f, str) for f in value)):
+            raise HTTPException(status_code=422, detail="disabled_features must be a list of feature names")
+        from backend.accounts import features
+        try:
+            features.set_disabled(db, target["id"], value)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=f"unknown feature: {e}; known: {', '.join(features.FEATURES)}")
 
     pin_changed = False
     if "pin" in body:

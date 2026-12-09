@@ -145,6 +145,10 @@ Write tools. D = destructive: the tool replaces or deletes data.
 | Telegram | `telegram_link_code` | | A code that links a Telegram chat to the account |
 | | `telegram_test` | | Sends a test message |
 | Hiring posts | `add_hiring_post`, `update_hiring_post` | | Saves or changes a LinkedIn hiring post |
+| | `delete_hiring_post` | D | Deletes a hiring post |
+| Sources | `acknowledge_source_warning` | | Mutes the current scrape warning of a search or company |
+| | `auto_create_companies_from_jobs` | | Adds the employers of the account's jobs as inactive companies |
+| Applications | `bulk_delete_applications` | D | Deletes many applications; their jobs go back to `saved` |
 
 Each tool is one request to the REST API with your headers: a `GET` for a read tool, the dashboard's own `POST`, `PATCH` or `DELETE` for a write tool. A tool therefore shows and does exactly what the same API call shows and does. One exception: `update_resume` and `update_base_resume` first read the resume and refuse the other kind. A base resume has its own tool because each later copy and score starts from it: an error in it goes into every new copy, while the copies made before keep the old text. Allow `update_base_resume` in your client only with a prompt.
 
