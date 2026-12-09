@@ -5,7 +5,8 @@ check(jd, bank) -> {coverage_pct, matched, gaps, blockers, v}
   gaps      software terms the posting names (TECH_TERMS below, or the do-not-claim list) that the bank cannot cover
   blockers  gaps named in a requirements context (a "Requirements" / "Qualifications" / "Must have" section, or a line
             that says required / must), best effort
-  coverage_pct = matched / (matched + gaps), None when the posting names no term at all
+  coverage_pct = (matched + PRIOR_K*PRIOR_P) / (matched + gaps + PRIOR_K), None when the posting names no term at all;
+              matched_n / total_n keep the raw counts
 
 The result is stored on the job (Job.ats_coverage, Job.ats_report) by refresh_jobs(); `v` stamps the bank and the
 taxonomy, so a row computed against an older bank is recomputed by the next refresh. Read by the apply list
@@ -21,7 +22,11 @@ from backend.analyzer.pick_tailor import _norm, _term_re
 
 logger = logging.getLogger(__name__)
 
-TAXONOMY_VERSION = 1
+TAXONOMY_VERSION = 2
+# Coverage shrinks toward a prior when a posting names few terms, so a posting with 3 terms all matched does not
+# outrank one with 25 terms and 22 matched: (matched + K*P) / (matched + gaps + K). The raw counts stay in the report.
+PRIOR_K = 4
+PRIOR_P = 0.6
 MAX_GAPS_STORED = 25
 
 # group -> "Name|alias|alias". A form starting with "!" matches case-sensitively whatever its length (an ordinary
@@ -337,8 +342,16 @@ def check(jd: str, bank: dict, company: str = "") -> dict:
     m_names = [n for n, _ in sorted(matched.items(), key=lambda kv: kv[1])]
     g_names = [n for n, _ in sorted(gaps.items(), key=lambda kv: kv[1][0])]
     total = len(m_names) + len(g_names)
-    return {"coverage_pct": round(100 * len(m_names) / total) if total else None,
+    return {"coverage_pct": smoothed(len(m_names), total),
+            "matched_n": len(m_names), "total_n": total,
             "matched": m_names, "gaps": g_names, "blockers": blockers, "v": bank_stamp(bank)}
+
+
+def smoothed(matched: int, total: int):
+    """Coverage percent shrunk toward PRIOR_P by PRIOR_K pseudo-terms; None when no term was found."""
+    if not total:
+        return None
+    return round(100 * (matched + PRIOR_K * PRIOR_P) / (total + PRIOR_K))
 
 
 # ── Persistence ──────────────────────────────────────────────────────────────

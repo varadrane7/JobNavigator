@@ -24,8 +24,13 @@ def test_matched_gaps_and_coverage():
     r = A.check(jd, BANK)
     assert r["matched"] == ["Python", "PostgreSQL", "AWS", "Docker"]       # Postgres + PostgreSQL count once
     assert r["gaps"] == ["Apache Kafka", "Rust"]
-    assert r["coverage_pct"] == 67
+    assert r["coverage_pct"] == 64 and (r["matched_n"], r["total_n"]) == (4, 6)       # (4 + 4*0.6) / (6 + 4)
     assert r["v"] == A.bank_stamp(BANK)
+
+
+def test_few_terms_shrink_toward_the_prior():
+    assert A.smoothed(3, 3) == 77 and A.smoothed(22, 25) == 84 and A.smoothed(0, 0) is None
+    assert A.smoothed(0, 1) == 48
 
 
 def test_no_terms_is_none_and_generic_words_do_not_count():
@@ -82,14 +87,14 @@ def test_refresh_stores_and_restamps(test_db):
     _job(test_db, external_id="r3", description="Python", status="applied")
     assert A.refresh_jobs(test_db) == 1
     test_db.refresh(j)
-    assert j.ats_coverage == 50 and j.ats_report["gaps"] == ["Rust"] and j.ats_report["v"] == A.bank_stamp(BANK)
+    assert j.ats_coverage == 57 and j.ats_report["matched_n"] == 1 and j.ats_report["gaps"] == ["Rust"] and j.ats_report["v"] == A.bank_stamp(BANK)
     assert A.refresh_jobs(test_db) == 0                          # up to date
     p = test_db.query(Persona).first()
     p.resume_bank = {**BANK, "skills_inventory": BANK["skills_inventory"] + [{"name": "Rust", "group": "L"}]}
     test_db.commit()
     assert A.refresh_jobs(test_db) == 1
     test_db.refresh(j)
-    assert j.ats_coverage == 100
+    assert j.ats_coverage == 73
 
 
 def test_apply_list_blends_fit_and_coverage_and_drops_low_coverage(test_db):
