@@ -1,4 +1,8 @@
-"""MCP server at /api/mcp: tools for MCP clients such as Claude Code.
+"""MCP server at /api/mcp: tools for MCP clients such as claude.ai, Claude Desktop and Claude Code.
+
+It is the only MCP server of JobNavigator. Besides the tools below it serves the connector's
+tools (backend/connector/tools.py: overview, leads, asks, Muse's queue, ...), registered at
+the end of this module with their own schemas.
 
 Each tool is one request to this backend's own REST API, sent in-process (no socket) with
 the caller's own credentials (`_FORWARDED`). The auth middleware in
@@ -18,9 +22,12 @@ from typing import Literal, Optional
 
 import httpx
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.server.mcpserver.tools.base import Tool as _SdkTool
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
+
+from backend.connector import tools as connector_tools
 
 PATH = "/api/mcp"
 # Every header the auth middleware reads: the two of an API client and the cookies of
@@ -32,8 +39,8 @@ _MASK = "•" * 6
 
 server = MCPServer(
     "JobNavigator",
-    instructions=(
-        "A JobNavigator install: jobs, searches, companies, applications, resumes, "
+    instructions=connector_tools.INSTRUCTIONS + " " + (
+        "The install also holds searches, companies, resumes, "
         "cover letters, settings, scrape runs and logs. All data belongs to the signed-in "
         "account (OAuth connection or X-Account-Token header). Most tools only read; the "
         "tools that change data are marked as not read-only, and a read-only connection "
@@ -99,8 +106,8 @@ def _present(values: dict) -> dict:
     return {k: v for k, v in values.items() if v is not None}
 
 
-async def _request(ctx: Context, method: str, path: str, *, params=None, body=None) -> str:
-    """The JSON text of `method path` on this backend, as the caller of the tool."""
+async def _send(ctx: Context, method: str, path: str, *, params=None, body=None) -> httpx.Response:
+    """`method path` on this backend, sent as the caller of the tool."""
     from backend.main import app  # at call time: backend.main imports this module
 
     sent = ctx.headers or {}
@@ -113,7 +120,12 @@ async def _request(ctx: Context, method: str, path: str, *, params=None, body=No
         headers[tokens.INTERNAL_HEADER] = tokens.INTERNAL_KEY
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                  base_url="http://jobnavigator") as client:
-        resp = await client.request(method, path, params=params, json=body, headers=headers)
+        return await client.request(method, path, params=params, json=body, headers=headers)
+
+
+async def _request(ctx: Context, method: str, path: str, *, params=None, body=None) -> str:
+    """The JSON text of `method path` on this backend, as the caller of the tool."""
+    resp = await _send(ctx, method, path, params=params, body=body)
     if resp.status_code >= 400:
         raise ToolError(f"{method} {path} returned {resp.status_code}: {resp.text[:_ERROR_CHARS]}")
     return resp.text
@@ -162,7 +174,8 @@ async def list_jobs(
     `max_score` filter on the best resume score (0-100). `search_id` is the id of a
     search from `list_searches`. `title_search` is a substring of the title.
     `limit` is 200 at most. A row has `tailored_resume_id` when the job has a tailored
-    resume. Use `get_job` for the description and the scoring report.
+    resume. Use `get_job` for the description and a fit summary, `get_job_record` for the
+    whole scoring report.
 
     Triage before documents: `open_state=closed` keeps the postings a check found closed,
     `open` keeps all others (open, unknown, never checked). `apply_ats` and `needs_account`
@@ -184,8 +197,10 @@ async def list_jobs(
 
 
 @_read_tool
-async def get_job(ctx: Context, job_id: str) -> str:
-    """One job with all fields: description, scores, scoring report, H-1B data."""
+async def get_job_record(ctx: Context, job_id: str) -> str:
+    """One job by id with every stored field, as the dashboard API returns it: the full
+    description, every score, the whole scoring report, H-1B data. `get_job` is shorter
+    (it also takes the job number) and is enough for most questions."""
     return await _get(ctx, f"/api/jobs/{job_id}")
 
 
@@ -197,17 +212,6 @@ async def list_searches(ctx: Context, brief: bool = True) -> str:
     and often the same on each search.
     """
     return await _get(ctx, "/api/searches", brief=brief)
-
-
-@_read_tool
-async def list_applications(
-    ctx: Context,
-    status: Optional[Literal["applied", "interview", "offer", "rejected"]] = None,
-    limit: int = 50,
-    offset: int = 0,
-) -> str:
-    """Job applications, most recently updated first, plus the total count."""
-    return await _get(ctx, "/api/applications", status=status, limit=limit, offset=offset)
 
 
 @_read_tool
@@ -292,30 +296,9 @@ async def get_run(ctx: Context, run_id: str) -> str:
 
 
 @_read_tool
-async def list_resumes(ctx: Context, is_base: Optional[bool] = None,
-                       job_id: Optional[str] = None, created_after: Optional[str] = None,
-                       limit: Optional[int] = None) -> str:
-    """Resumes without their content, most recently updated first.
-
-    `is_base=true` keeps the base resumes. `is_base=false` keeps the copies tailored
-    for a job (they have `job_id`). `job_id` keeps the copies for one job.
-    `created_after` is an ISO time. An install can have hundreds of tailored copies,
-    so give `job_id`, `created_after` or `limit` (500 at most) with `is_base=false`.
-    """
-    return await _get(ctx, "/api/resumes", is_base=is_base, job_id=job_id,
-                      created_after=created_after, limit=limit)
-
-
-@_read_tool
 async def list_cover_letters(ctx: Context, job_id: Optional[str] = None) -> str:
     """Cover letters, most recently updated first, optionally for one job."""
     return await _get(ctx, "/api/cover-letters", job_id=job_id)
-
-
-@_read_tool
-async def get_resume(ctx: Context, resume_id: str) -> str:
-    """One resume with its content (`json_data`: header, summary, experience, skills)."""
-    return await _get(ctx, f"/api/resumes/{resume_id}")
 
 
 @_read_tool
@@ -538,7 +521,7 @@ async def update_base_resume(ctx: Context, resume_id: str, changes: Optional[dic
 async def create_base_resume(ctx: Context, name: str, json_data: dict,
                              template: Optional[str] = None) -> str:
     """Create a base resume from structured content (`json_data`, the shape that
-    `get_resume` shows: header, summary, experience, skills). To start from a PDF, use
+    `get_resume` shows with `format=json`: header, summary, experience, skills). To start from a PDF, use
     `get_upload_link` with target `resume` instead.
     """
     return await _post(ctx, "/api/resumes", name=name, json_data=json_data, template=template,
@@ -676,7 +659,7 @@ async def generate_for_jobs(ctx: Context, job_ids: list[str], base_resume_id: st
     usual way to prepare letters, for one job or many. Each letter is written from the
     resume copy that the job has, else from the base resume; resumes are not changed.
 
-    `base_resume_id`: find the base resumes with `list_resumes` and `is_base=true`, or
+    `base_resume_id`: find the base resumes with `list_resumes`, or
     `persona`.
 
     200 jobs at most; one batch at a time (a second one gives a 409). The server works on
@@ -725,31 +708,13 @@ async def stop_batch(ctx: Context, batch_id: str) -> str:
 
 # ── Applications, interviews, jobs, searches ─────────────────────────────────
 
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
-async def update_application(ctx: Context, application_id: str,
-                             status: Optional[Literal["applied", "interview", "offer", "rejected"]] = None,
-                             notes: Optional[str] = None, next_action: Optional[str] = None,
-                             next_action_date: Optional[str] = None) -> str:
-    """Change an application after the submit: its status, notes or next action.
-
-    A status change is written to the status history of the application, as in the
-    dashboard. `notes` replaces the notes; read them first with `list_applications`.
-    `next_action_date` is an ISO date.
-    """
-    body = _present({"status": status, "notes": notes, "next_action": next_action,
-                     "next_action_date": next_action_date})
-    if not body:
-        raise ToolError("Give at least one of status, notes, next_action, next_action_date")
-    return await _request(ctx, "PATCH", f"/api/applications/{application_id}", body=body)
-
-
 @_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
 async def add_interview(ctx: Context, application_id: str, what: str,
                         when_at: Optional[str] = None, where_text: Optional[str] = None,
                         prep: Optional[str] = None) -> str:
     """Add an interview round to an application. `what` names the round (for example
     "Portfolio review"); `when_at` is an ISO date and time; `where_text` is the place
-    or the call link. `list_applications` shows the interviews of each application."""
+    or the call link. `get_application` shows the interviews of an application."""
     return await _post(ctx, f"/api/applications/{application_id}/interviews", what=what,
                        when_at=when_at, where_text=where_text, prep=prep)
 
@@ -798,7 +763,7 @@ async def add_job(ctx: Context, title: str, company: str, url: str,
 async def score_job(ctx: Context, job_id: str, depth: Literal["light", "full"] = "full") -> str:
     """Start a background LLM run that scores the base resumes against one job again.
 
-    The reply has `run_id`; wait with `get_run`, then read the scores with `get_job`.
+    The reply has `run_id`; wait with `get_run`, then read the scores with `get_job_record`.
     The new scores replace the old ones. A scoring run of the same job in progress gives
     a 409.
     """
@@ -1126,42 +1091,6 @@ async def bulk_update_applications(ctx: Context, application_ids: list[str],
 
 # ── Hiring posts (the Emails screen) ─────────────────────────────────────────
 
-@_read_tool
-async def list_hiring_posts(ctx: Context, status: Optional[str] = None, q: Optional[str] = None,
-                            fresh: bool = False, limit: int = 50, offset: int = 0) -> str:
-    """LinkedIn "we're hiring" posts saved for this account, newest first, with counts by
-    status. `status`: `new`, `emailed`, `skipped` (comma-separated); `q` searches company,
-    poster and text; `fresh` keeps posts under a day old."""
-    return await _get(ctx, "/api/hiring-posts", status=status, q=q, fresh=fresh,
-                      limit=limit, offset=offset)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
-async def add_hiring_post(ctx: Context, post_url: str, text: str, summary: Optional[str] = None,
-                          author_name: Optional[str] = None, author_title: Optional[str] = None,
-                          author_url: Optional[str] = None, company: Optional[str] = None,
-                          email: Optional[str] = None, roles: Optional[list[str]] = None,
-                          location: Optional[str] = None, posted_hours_ago: Optional[float] = None,
-                          likes: Optional[int] = None, comments: Optional[int] = None) -> str:
-    """Save a LinkedIn hiring post for the user to email the poster. The same `post_url`
-    again updates that post (blanks never wipe a value)."""
-    return await _post(ctx, "/api/hiring-posts", post_url=post_url, text=text, summary=summary,
-                       author_name=author_name, author_title=author_title, author_url=author_url,
-                       company=company, email=email, roles=roles, location=location,
-                       posted_hours_ago=posted_hours_ago, likes=likes, comments=comments)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
-async def update_hiring_post(ctx: Context, post_id: str, updates: dict) -> str:
-    """Change fields of one hiring post, such as `status` (`new`, `emailed` after the user
-    really wrote, `skipped`), `summary` or `email`. A blank clears a field."""
-    if not updates:
-        raise ToolError("Give at least one field in updates")
-    return await _request(ctx, "PATCH", f"/api/hiring-posts/{post_id}", body=updates)
-
-
-
-
 @_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
 async def acknowledge_source_warning(ctx: Context, kind: Literal["search", "company"], source_id: str) -> str:
     """Mute the current scrape warning of one search or company (it stops counting in
@@ -1188,6 +1117,65 @@ async def bulk_delete_applications(ctx: Context, application_ids: list[str]) -> 
 async def delete_hiring_post(ctx: Context, post_id: str) -> str:
     """Delete one hiring post. There is no undo."""
     return await _request(ctx, "DELETE", f"/api/hiring-posts/{post_id}")
+
+
+# ── The connector's tools (backend/connector/tools.py) ───────────────────────
+# Short rows over the job search for agents (overview, leads, asks, Muse's queue, ...). They
+# keep their own JSON schemas and run in the connector's REST route, sent in-process like
+# every other tool here, so the middleware checks the caller the same way.
+
+class _ConnectorTool(_SdkTool):
+    """One connector tool: the schema is the connector's; a call is sent to
+    /api/connector/tools/<name> (GET for a read tool, POST for a write tool)."""
+    write: bool = False
+
+    async def run(self, arguments, context, convert_result=False):
+        try:
+            if self.write:
+                await _require_write(context)
+            text = await _connector_call(context, self.name, arguments, self.write)
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise UnexpectedToolError(f"Error executing tool {self.name}") from exc
+        return self.fn_metadata.convert_result(text) if convert_result else text
+
+
+async def _connector_call(ctx: Context, name: str, arguments: dict, write: bool) -> str:
+    path = f"/api/connector/tools/{name}"
+    if write:
+        resp = await _send(ctx, "POST", path, body=arguments or {})
+    else:
+        resp = await _send(ctx, "GET", path, params={"arguments": json.dumps(arguments or {})})
+    if resp.status_code >= 400:
+        try:
+            detail = resp.json().get("detail")
+        except ValueError:
+            detail = None
+        raise ToolError(detail if isinstance(detail, str)
+                        else f"{name} returned {resp.status_code}: {resp.text[:_ERROR_CHARS]}")
+    return resp.text
+
+
+async def _connector_placeholder(ctx: Context) -> str:
+    """Never called: _ConnectorTool.run sends the call. It gives the SDK its call plumbing."""
+    raise ToolError("not callable")
+
+
+def _add_connector_tools() -> None:
+    template = _SdkTool.from_function(_connector_placeholder, name="connector_tool", structured_output=False)
+    registered = server._tool_manager._tools   # the SDK takes a function only; these have a JSON schema
+    for t in connector_tools.TOOLS:
+        if t.name in registered:
+            raise RuntimeError(f"Two MCP tools are named {t.name}")
+        registered[t.name] = _ConnectorTool(
+            fn=template.fn, name=t.name, title=t.title or None, description=t.description,
+            parameters=t.schema, fn_metadata=template.fn_metadata, is_async=True,
+            context_kwarg=template.context_kwarg, annotations=ToolAnnotations(**connector_tools.annotations(t)),
+            write=t.write)
+
+
+_add_connector_tools()
 
 
 # ── ASGI endpoint ────────────────────────────────────────────────────────────

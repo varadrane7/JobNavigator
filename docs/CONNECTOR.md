@@ -1,14 +1,15 @@
 # Connector (MCP)
 
-JobNavigator is a remote MCP server at `<your address>/mcp`. Any MCP client can ask it about
-your search: Claude (web, desktop, mobile), Claude Code, or another agent.
+JobNavigator is a remote MCP server at `<your address>/api/mcp`. Any MCP client can ask it about
+your search: Claude (web, desktop, mobile), Claude Code, or another agent. The connector tools
+below are served there next to the tools of [MCP.md](MCP.md); there is no other MCP endpoint.
 
 The address and the buttons are in **Settings › Advanced › Connector (MCP)**.
 
 ## Connect Claude (web, desktop, mobile)
 
 1. In Claude: **Settings › Connectors › Add custom connector**, paste the address
-   (`https://jobs.example.com/mcp`).
+   (`https://jobs.example.com/api/mcp`).
 2. Claude opens a JobNavigator page. Use the browser where you are signed in to the
    dashboard, pick whether Claude may also update leads and applications, and press **Allow**.
 
@@ -23,12 +24,13 @@ of the others is set.
 Press **Read token** or **Read + update token**, then **Copy Claude Code command**:
 
 ```sh
-claude mcp add --transport http jobnavigator https://jobs.example.com/mcp \
+claude mcp add --transport http jobnavigator https://jobs.example.com/api/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
 Any other client: the address, and the header `Authorization: Bearer <token>`. On the same
-machine `http://localhost/mcp` works too. A token is shown once and lasts a year.
+machine `http://localhost/api/mcp` works too. Instead of a token, a header client may send the
+install password and account token of [MCP.md](MCP.md#authentication). A token is shown once and lasts a year.
 
 ## What a connected app gets
 
@@ -38,8 +40,8 @@ machine `http://localhost/mcp` works too. A token is shown once and lasts a year
 | `insights` | What works: outcomes by source, role lane, résumé, posting age, sponsor record, apply link and week; outreach by kind of person; the last curator and scout runs with their errors |
 | `journal` | Dated notes on what was changed, decided or found |
 | `list_applications`, `get_application` | Applications as short rows; one in full with notes, history, interviews |
-| `search_jobs`, `get_job`, `today` | Jobs by text, fit, status or age; one posting in full; the curator's list for a day |
-| `list_resumes`, `get_resume` | Résumé names; one résumé as text or JSON |
+| `search_jobs`, `get_job`, `today` | Jobs by text, fit, status or age; one posting in full (by id or number); the curator's list for a day |
+| `list_resumes`, `get_resume` | Résumé names (base, tailored, one job's copies); one résumé as text or JSON |
 | `get_profile` | Contact, work authorization, preferences, networking profile; projects and saved answers on request |
 | `list_leads`, `get_lead` | People to reach out to; one in full with talking points and drafts |
 | `list_hiring_posts` | Fresh LinkedIn hiring posts on the Emails screen (see [HIRING_POSTS.md](HIRING_POSTS.md)) |
@@ -49,8 +51,9 @@ machine `http://localhost/mcp` works too. A token is shown once and lasts a year
 | `ask_varad`, `resolve_ask`, `complete_outreach` | Only with **update** access: raise an ask (pushed to Telegram with Done / Snooze), close or snooze one, close an outreach task with the leads it produced |
 
 Lists are short rows with ids; a `get_` tool returns one item in full, so an answer costs few
-tokens. A connection sees one account's data. It cannot change settings, run scrapes, send
-anything (an ask only reaches the user's own Telegram), delete anything, or read demographics answers.
+tokens. A connection sees one account's data. The same server also has the tools of
+[MCP.md](MCP.md) (searches, companies, cover letters, settings, scrapes, ...). A read-only
+connection calls the read tools only: a write tool answers "This connection can only read".
 
 ## Logging people other agents contact
 
@@ -79,7 +82,8 @@ checking first, and two agents reporting the same message make one row.
 Over MCP, with a **Read + update** token:
 
 ```sh
-curl -s https://jobs.example.com/mcp -H "Authorization: Bearer <connector token>" \
+curl -s https://jobs.example.com/api/mcp -H "Authorization: Bearer <connector token>" \
+  -H "Accept: application/json, text/event-stream" \
   -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":
   {"name":"add_lead","arguments":{"name":"Asha Rao","company":"Acme","status":"requested",
    "linkedin_url":"https://www.linkedin.com/in/asha-rao","contacted_on":"2026-11-13",
@@ -216,8 +220,10 @@ does the same. In Claude you can also remove the connector.
 
 ## For developers
 
-`backend/connector/`: `routes.py` (`POST /mcp`, Streamable HTTP, stateless JSON), `tools.py`
-(add a tool: one function and one `Tool(...)` entry), `oauth.py` (OAuth 2.1 with PKCE and
-dynamic client registration; metadata under `/.well-known/`), `tokens.py`. Nothing is stored:
-clients, codes and tokens are values signed with the install secret. Tests:
-`backend/tests/test_connector.py`.
+`backend/connector/`: `tools.py` (add a tool: one function and one `Tool(...)` entry; a name must
+not clash with a tool of `backend/mcp_server.py`, which refuses to start then), `routes.py`
+(`/api/connector/tools/<name>`, the route `/api/mcp` sends each connector tool call to, and the
+Settings API), `oauth.py` (OAuth 2.1 with PKCE and dynamic client registration; metadata under
+`/.well-known/`, for `/api/mcp`), `tokens.py`. `backend/mcp_server.py` registers the connector
+tools with their JSON schemas. Nothing is stored: clients, codes and tokens are values signed with
+the install secret. Tests: `backend/tests/test_connector.py`, `backend/tests/test_mcp_server.py`.

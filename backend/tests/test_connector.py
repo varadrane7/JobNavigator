@@ -1,4 +1,4 @@
-"""The connector (backend/connector): /mcp, its tokens, the OAuth sign-in and the tools."""
+"""The connector (backend/connector): its tokens, the OAuth sign-in and its tools, served at /api/mcp."""
 import base64
 import hashlib
 import json
@@ -26,9 +26,15 @@ def _bearer(db, account, scope="read") -> dict:
     return {"Authorization": "Bearer " + tokens.make_access(db, _acc(account), scope, "test")}
 
 
+MCP = "/api/mcp"
+# The bearer token alone: blank install-password and account headers, so the test client's own
+# do not let the request in first.
+_ONLY_BEARER = {"X-API-Key": "", "X-Account-Token": "", "Accept": "application/json, text/event-stream"}
+
+
 def _rpc(c, headers, method, params=None, msg_id=1):
-    return c.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": msg_id, "method": method,
-                                                 "params": params or {}})
+    return c.post(MCP, headers={**_ONLY_BEARER, **headers},
+                  json={"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params or {}})
 
 
 def _call(c, headers, name, args=None):
@@ -36,8 +42,8 @@ def _call(c, headers, name, args=None):
     r = _rpc(c, headers, "tools/call", {"name": name, "arguments": args or {}})
     assert r.status_code == 200, r.text
     result = r.json()["result"]
-    text = result["content"][0]["text"]
-    return (text if result["isError"] else json.loads(text)), result["isError"]
+    text, failed = result["content"][0]["text"], bool(result.get("isError"))
+    return (text if failed else json.loads(text)), failed
 
 
 def _seed(db, account_id, tag="a"):
@@ -58,26 +64,35 @@ def _seed(db, account_id, tag="a"):
         return {"job": str(job.id), "app": str(app.id), "lead": str(lead.id), "resume": str(resume.id)}
 
 
-# ── /mcp: auth ───────────────────────────────────────────────────────────────
+# ── /api/mcp: auth ───────────────────────────────────────────────────────────
 
 def test_no_token_is_401_and_points_at_the_oauth_metadata(browser, owner):
     browser.headers.pop("X-API-Key", None)
-    r = browser.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    r = browser.post(MCP, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                     headers={"Accept": "application/json, text/event-stream"})
     assert r.status_code == 401
-    assert r.headers["www-authenticate"] == f'Bearer resource_metadata="{BASE}/.well-known/oauth-protected-resource/mcp"'
-    meta = browser.get("/.well-known/oauth-protected-resource/mcp").json()
-    assert meta["resource"] == f"{BASE}/mcp" and meta["authorization_servers"] == [BASE]
+    assert r.headers["www-authenticate"] == f'Bearer resource_metadata="{BASE}/.well-known/oauth-protected-resource/api/mcp"'
+    for path in ("/.well-known/oauth-protected-resource/api/mcp", "/.well-known/oauth-protected-resource"):
+        meta = browser.get(path).json()
+        assert meta["resource"] == f"{BASE}/api/mcp" and meta["authorization_servers"] == [BASE], path
     server = browser.get("/.well-known/oauth-authorization-server").json()
     assert server["code_challenge_methods_supported"] == ["S256"]
     assert server["token_endpoint_auth_methods_supported"] == ["none"]
     assert server["registration_endpoint"] == f"{BASE}/oauth/register"
 
 
-def test_the_install_key_and_an_account_api_token_do_not_open_mcp(browser, test_db, owner):
+def test_the_old_mcp_endpoint_is_gone(browser, test_db, owner):
+    headers = _bearer(test_db, owner)
+    assert browser.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code == 404
+    assert browser.post("/mcp", headers={**_ONLY_BEARER, **headers},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code == 401
+    assert "resource" not in browser.get("/.well-known/oauth-protected-resource/mcp").text
+
+
+def test_an_account_api_token_is_not_a_bearer_token(browser, test_db, owner):
     from backend.accounts import auth as acct_auth
     api_token = acct_auth.make_api_token(test_db, _acc(owner))
-    for headers in ({"X-API-Key": API_KEY}, {"Authorization": f"Bearer {API_KEY}"},
-                    {"Authorization": f"Bearer {api_token}"}, {"X-Account-Token": api_token}):
+    for headers in ({"Authorization": f"Bearer {API_KEY}"}, {"Authorization": f"Bearer {api_token}"}):
         assert _rpc(browser, headers, "tools/list").status_code == 401
     # nor does a connector token open the dashboard API
     browser.headers.pop("X-API-Key", None)
@@ -96,41 +111,34 @@ def test_a_token_dies_with_revoke_and_with_a_pin_change(browser, test_db, owner)
     assert _rpc(browser, headers, "ping").status_code == 401
 
 
-# ── /mcp: protocol ───────────────────────────────────────────────────────────
+# ── /api/mcp: protocol ───────────────────────────────────────────────────────
 
-def test_initialize_list_notification_and_unknown_method(browser, test_db, owner):
+def test_initialize_has_the_connector_instructions(browser, test_db, owner):
     headers = _bearer(test_db, owner)
     init = _rpc(browser, headers, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                                   "clientInfo": {"name": "t", "version": "1"}}).json()["result"]
-    assert init["protocolVersion"] == "2025-06-18" and init["capabilities"] == {"tools": {"listChanged": False}}
-    assert init["serverInfo"]["name"] == "jobnavigator" and init["instructions"]
-    assert _rpc(browser, headers, "initialize", {"protocolVersion": "1999-01-01"}).json()["result"][
-        "protocolVersion"] == "2025-11-25"
-    r = browser.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-    assert r.status_code == 202 and r.content == b""
-    assert _rpc(browser, headers, "resources/list").json()["error"]["code"] == -32601
-    assert browser.post("/mcp", headers=headers, content=b"{nope").status_code == 400
-    assert browser.get("/mcp", headers=headers).status_code == 405
-    batch = browser.post("/mcp", headers=headers, json=[
-        {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]).json()
-    assert [m["id"] for m in batch] == [1, 2]
+    assert init["serverInfo"]["name"] == "JobNavigator" and "tools" in init["capabilities"]
+    assert init["instructions"].startswith("JobNavigator holds one person's job search")
+    assert "muse_queue" in init["instructions"] and "get_settings" in init["instructions"]
 
 
-def test_a_read_token_sees_no_write_tools_and_cannot_call_them(browser, test_db, owner):
+def test_a_read_token_cannot_call_the_write_tools(browser, test_db, owner):
     ids = _seed(test_db, owner.id)
     read, write = _bearer(test_db, owner), _bearer(test_db, owner, "write")
-    names = lambda h: {t["name"] for t in _rpc(browser, h, "tools/list").json()["result"]["tools"]}
-    assert names(write) - names(read) == {"update_lead", "add_lead", "update_application", "log_note", "set_everify",
-                                          "add_hiring_post", "update_hiring_post", "ask_varad",
-                                              "resolve_ask", "complete_outreach", "resume_link"}
-    for tool in _rpc(browser, write, "tools/list").json()["result"]["tools"]:
+    listed = {t["name"]: t for t in _rpc(browser, read, "tools/list").json()["result"]["tools"]}
+    connector_writes = {"update_lead", "add_lead", "update_application", "log_note", "set_everify",
+                        "add_hiring_post", "update_hiring_post", "ask_varad", "resolve_ask", "complete_outreach",
+                        "resume_link"}
+    for name in {"overview", "muse_queue", "get_lead", "today"} | connector_writes:
+        tool = listed[name]
         assert tool["inputSchema"]["type"] == "object" and tool["description"]
-        assert tool["annotations"]["readOnlyHint"] == (tool["name"] in names(read))
+        assert tool["annotations"]["readOnlyHint"] == (name not in connector_writes), name
     text, failed = _call(browser, read, "update_lead", {"lead_id": ids["lead"], "status": "requested"})
-    assert failed and "read-only" in text
+    assert failed and "only read" in text
     with use_account(owner.id):
         assert test_db.query(Contact).one().status == "new"
+    lead, failed = _call(browser, write, "update_lead", {"lead_id": ids["lead"], "status": "requested"})
+    assert not failed and lead["status"] == "requested"
 
 
 # ── Tools ────────────────────────────────────────────────────────────────────
@@ -180,6 +188,7 @@ def test_bad_calls_are_tool_errors_the_model_can_read(browser, test_db, owner):
     headers = _bearer(test_db, owner)
     for name, args, needle in (("nope", {}, "Unknown tool"), ("get_job", {}, "Missing required"),
                                ("get_job", {"job_id": "not-an-id"}, "must be an id"),
+                               ("get_job", {"job_id": 7}, "No job"),
                                ("overview", {"x": 1}, "Unknown argument"),
                                ("get_profile", {"sections": ["demographics"]}, "sections may be")):
         text, failed = _call(browser, headers, name, args)
@@ -234,9 +243,9 @@ def test_settings_token_is_for_the_callers_own_account(browser, test_db, owner):
     _seed(test_db, member.id, "b")
     assert _switch(browser, member.id, "4321").status_code == 200
     info = browser.get("/api/connector").json()
-    assert info["url"] == f"{BASE}/mcp" and {"overview", "update_lead"} <= {t["name"] for t in info["tools"]}
+    assert info["url"] == f"{BASE}/api/mcp" and {"overview", "update_lead"} <= {t["name"] for t in info["tools"]}
     made = browser.post("/api/connector/token", json={"scope": "write", "label": "agent"}).json()
-    assert made["scope"] == "write" and made["url"] == f"{BASE}/mcp"
+    assert made["scope"] == "write" and made["url"] == f"{BASE}/api/mcp"
     headers = {"Authorization": "Bearer " + made["token"]}
     assert [a["company"] for a in _call(browser, headers, "list_applications")[0]["applications"]] == ["Co-b"]
     assert "add_lead" in {t["name"] for t in _rpc(browser, headers, "tools/list").json()["result"]["tools"]}
@@ -432,4 +441,4 @@ def test_insights_and_the_journal(browser, test_db, owner):
     notes, _ = _call(browser, headers, "journal", {"query": "max years"})
     assert notes["total"] == 1 and notes["entries"][0] == {**notes["entries"][0], "by": "claude", "note": "max years 6 -> 5"}
     text, failed = _call(browser, _bearer(test_db, owner), "log_note", {"note": "x"})
-    assert failed and "read-only" in text
+    assert failed and "only read" in text

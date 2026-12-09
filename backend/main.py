@@ -204,9 +204,9 @@ from backend.accounts import auth as acct_auth
 # Paths that NEVER require auth (exact or prefix match)
 _PUBLIC_PREFIXES = ("/health", "/docs", "/openapi.json", "/redoc", "/cv", "/r", "/api/telegram/webhook", "/api/auth/set-session", "/api/auth/verify", "/api/auth/logout", "/api/auth/oidc",
                     "/api/gmail/callback",  # Google redirects the browser there (MT-19; signed state)
-                    # The connector (backend/connector): /mcp takes its own bearer token; the OAuth
-                    # endpoints are how a client gets one (the consent page checks the dashboard session).
-                    "/mcp", "/oauth", "/.well-known")
+                    # The connector's OAuth endpoints (backend/connector): how an MCP client gets the
+                    # bearer token that opens /api/mcp (the consent page checks the dashboard session).
+                    "/oauth", "/.well-known")
 # Need the install password but no account (the picker reads and calls these).
 _ACCOUNT_OPTIONAL = ("/api/auth/accounts", "/api/auth/switch", "/api/auth/verify-pin")
 

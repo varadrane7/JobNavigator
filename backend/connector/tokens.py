@@ -4,9 +4,8 @@ Every value the connector hands out is `sign_cookie(install secret, payload)`, t
 its kind ("k"). An account's tokens die together when it bumps its revocation counter
 ("g", the `connector_epoch` setting), changes its PIN ("p") or is removed.
 
-A connector token is not an account API token: it opens the tools in tools.py (at /mcp) and
-the tools of backend/mcp_server.py (at /api/mcp, see `access`) and nothing else; an account
-API token does not open /mcp.
+A connector token is not an account API token: it opens the MCP server at /api/mcp
+(backend/mcp_server.py, see `access`) and nothing else; it does not open the REST API.
 """
 import hmac
 import os
@@ -16,7 +15,7 @@ from typing import Optional
 
 from backend.accounts import auth as acct_auth
 
-KIND_ACCESS = "mcp"            # bearer for /mcp
+KIND_ACCESS = "mcp"            # bearer for /api/mcp
 KIND_REFRESH = "mcp_rt"
 KIND_CODE = "mcp_code"         # authorization code
 KIND_CLIENT = "mcp_client"     # a dynamically registered client: its client_id is this value

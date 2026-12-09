@@ -77,7 +77,7 @@ def test_list_filter_patch_delete(browser, test_db):
 def test_connector_tools_add_list_and_update(browser, test_db, owner):
     read, write = _bearer(test_db, owner, "read"), _bearer(test_db, owner, "write")
     text, failed = _call(browser, read, "add_hiring_post", _post())
-    assert failed and "read-only" in text
+    assert failed and "only read" in text
 
     added, failed = _call(browser, write, "add_hiring_post", _post(
         summary="Acme wants a founding engineer.", roles=["Founding Engineer"], likes=12, posted_hours_ago=3,

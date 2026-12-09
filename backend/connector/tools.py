@@ -1,4 +1,4 @@
-"""The connector's tools.
+"""The connector's tools, served at /api/mcp (backend/mcp_server.py) next to the REST-backed ones.
 
 Each tool answers one question with the fewest fields that answer it: lists are short rows
 with ids, and a `get_*` tool returns one item in full. Empty fields are left out. A tool runs
@@ -63,6 +63,13 @@ def _limit(args: dict, default: int) -> int:
         return default
 
 
+def _offset(args: dict) -> int:
+    try:
+        return max(0, int(args.get("offset") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _since(args: dict, key: str = "since_days") -> Optional[datetime]:
     try:
         days = int(args.get(key) or 0)
@@ -85,6 +92,17 @@ def _date(value, what: str) -> Optional[date]:
         return date.fromisoformat(str(value))
     except ValueError:
         raise ToolError(f"{what} must be a date like 2026-01-31")
+
+
+def _moment(value, what: str) -> Optional[datetime]:
+    """An ISO date or time (UTC when it names no zone), or None."""
+    if value in (None, ""):
+        return None
+    try:
+        moment = datetime.fromisoformat(str(value).strip())
+    except ValueError:
+        raise ToolError(f"{what} must be an ISO time like 2026-01-31 or 2026-01-31T09:00:00Z")
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def _like(column, text: str):
@@ -295,7 +313,7 @@ def list_applications(db, args):
     if since:
         q = q.filter(Application.applied_at >= since)
     total = q.count()
-    rows = q.order_by(Application.updated_at.desc()).limit(_limit(args, 20)).all()
+    rows = q.order_by(Application.updated_at.desc()).offset(_offset(args)).limit(_limit(args, 20)).all()
     return {"total": total, "applications": [{
         "id": str(a.id), "company": a.job.company, "title": a.job.title, "status": a.status,
         "applied": _day(a.applied_at), "updated": _day(a.updated_at),
@@ -383,17 +401,28 @@ def today(db, args):
 
 
 def list_resumes(db, args):
-    resumes = db.query(Resume).order_by(Resume.is_base.desc(), Resume.updated_at.desc()).all()
-    if not args.get("tailored"):
-        shown = [r for r in resumes if r.is_base]
-    else:
-        shown = resumes[:MAX_ROWS]
+    q = db.query(Resume)
+    if args.get("job_id"):
+        q = q.filter(Resume.job_id == _job(db, args["job_id"]).id)
+    elif not args.get("tailored"):
+        q = q.filter(Resume.is_base.is_(True))
+    after = _moment(args.get("created_after"), "created_after")
+    if after is not None:
+        q = q.filter(Resume.created_at >= after)
+    try:
+        limit = max(1, min(500, int(args.get("limit") or MAX_ROWS)))
+    except (TypeError, ValueError):
+        limit = MAX_ROWS
+    shown = q.order_by(Resume.is_base.desc(), Resume.updated_at.desc()).limit(limit).all()
     job_ids = {r.job_id for r in shown if r.job_id}
     jobs = {j.id: j for j in db.query(Job).filter(Job.id.in_(job_ids)).all()} if job_ids else {}
-    return {"base": sum(1 for r in resumes if r.is_base), "tailored": sum(1 for r in resumes if not r.is_base),
+    base = db.query(Resume).filter(Resume.is_base.is_(True)).count()
+    return {"base": base, "tailored": db.query(Resume).count() - base,
             "resumes": [{"id": str(r.id), "name": r.name, "kind": "base" if r.is_base else "tailored",
+                         "job_id": str(r.job_id) if r.job_id else None,
                          "for": (f"{jobs[r.job_id].company}: {jobs[r.job_id].title}" if r.job_id in jobs else None),
                          "template": r.template, "updated": _day(r.updated_at)} for r in shown]}
+
 
 
 def get_resume(db, args):
@@ -410,7 +439,8 @@ def get_resume(db, args):
     if resume is None:
         raise ToolError(f"No résumé {ref!r}")
     out = {"id": str(resume.id), "name": resume.name, "kind": "base" if resume.is_base else "tailored",
-           "updated": _day(resume.updated_at)}
+           "job_id": str(resume.job_id) if resume.job_id else None, "template": resume.template,
+           "page_format": resume.page_format, "updated": _day(resume.updated_at)}
     if args.get("format") == "json":
         out["data"] = resume.json_data or {}
     else:
@@ -615,6 +645,8 @@ def add_lead(db, args):
 def update_application(db, args):
     from backend.api.routes_applications import VALID_STATUSES
     from backend.models.db import record_transition
+    if not any(k in args for k in ("status", "append_note", "notes", "next", "next_date")):
+        raise ToolError("Give at least one of status, append_note, notes, next, next_date")
     a = db.query(Application).filter(Application.id == _uuid(args.get("application_id"), "application_id")).first()
     if a is None:
         raise ToolError("No such application")
@@ -625,6 +657,8 @@ def update_application(db, args):
         if status != a.status:
             record_transition(a, status, "connector")
             a.status = status
+    if "notes" in args:
+        a.notes = args["notes"] or None
     if "append_note" in args and args["append_note"]:
         stamp = local_today().isoformat()
         a.notes = f"{a.notes.rstrip()}\n\n[{stamp}] {args['append_note']}" if a.notes else f"[{stamp}] {args['append_note']}"
@@ -731,7 +765,10 @@ def list_hiring_posts(db, args):
                      since_hours=args.get("since_hours"), fresh=bool(args.get("fresh")))
     except hp.PostError as exc:
         raise ToolError(str(exc))
-    return {"total": q.count(), "posts": [_post_row(p) for p in q.limit(_limit(args, 20)).all()]}
+    from backend.models.db import HiringPost
+    counts = dict(db.query(HiringPost.status, func.count(HiringPost.id)).group_by(HiringPost.status).all())
+    return {"total": q.count(), "counts": {s: counts.get(s, 0) for s in hp.STATUSES},
+            "posts": [_post_row(p) for p in q.offset(_offset(args)).limit(_limit(args, 20)).all()]}
 
 
 def add_hiring_post(db, args):
@@ -796,6 +833,7 @@ def _schema(props: dict, required=()) -> dict:
 
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": MAX_ROWS, "description": "Rows to return"}
 _SINCE = {"type": "integer", "minimum": 1, "description": "Only the last N days"}
+_OFFSET = {"type": "integer", "minimum": 0, "description": "Rows to skip, for the next page"}
 _LEAD_STATUS = "new, requested (connection sent), connected, messaged, replied, referral, snoozed, skip"
 
 def _post_schema(required=()) -> dict:
@@ -830,9 +868,11 @@ TOOLS: tuple[Tool, ...] = (
          "changing a setting. Filter by text or to the last N days.",
          _schema({"query": {"type": "string"}, "since_days": _SINCE, "limit": _LIMIT}), journal, title="Search journal"),
     Tool("list_applications", "Applications, most recently updated first, as short rows. Filter by status "
-         "(applied, interview, offer, rejected; comma-separated), by company or title text, or to the last N days.",
+         "(applied, interview, offer, rejected; comma-separated), by company or title text, or to the last N days. "
+         "total counts every match; offset pages through them.",
          _schema({"status": {"type": "string"}, "query": {"type": "string", "description": "Company or title text"},
-                  "since_days": _SINCE, "limit": _LIMIT}), list_applications, title="List applications"),
+                  "since_days": _SINCE, "limit": _LIMIT, "offset": _OFFSET}), list_applications,
+         title="List applications"),
     Tool("get_application", "One application in full: notes, status history, interviews with prep notes, the last "
          "email heard, and its job.", _schema({"application_id": {"type": "string"}}, ["application_id"]),
          get_application, title="Application details"),
@@ -850,10 +890,15 @@ TOOLS: tuple[Tool, ...] = (
     Tool("today", "The curator's ranked list of jobs to apply to for a day (today by default), each with why it "
          "was picked.", _schema({"day": {"type": "string", "description": "YYYY-MM-DD"}, "limit": _LIMIT}),
          today, title="Today's picks"),
-    Tool("list_resumes", "The base résumés (name and id). Pass tailored=true to include copies tailored to a job.",
-         _schema({"tailored": {"type": "boolean"}}), list_resumes, title="List résumés"),
-    Tool("get_resume", "A résumé's full content as plain text, by id or name. format=json returns the structured "
-         "data instead.", _schema({"resume": {"type": "string", "description": "Id or name"},
+    Tool("list_resumes", "The base résumés (name and id), most recently updated first. Pass tailored=true to "
+         "include the copies tailored to a job, job_id for one job's copies only, created_after (an ISO time) "
+         "for the newest ones. limit is 50 by default, 500 at most.",
+         _schema({"tailored": {"type": "boolean"}, "job_id": {"type": "string", "description": "A job's id or number"},
+                  "created_after": {"type": "string", "description": "ISO date or time"},
+                  "limit": {"type": "integer", "minimum": 1, "maximum": 500}}), list_resumes, title="List résumés"),
+    Tool("get_resume", "A résumé's full content as plain text, by id or name, with its template and job. "
+         "format=json returns the structured data (json_data: header, summary, experience, skills) instead: the "
+         "paths that update_resume's changes use.", _schema({"resume": {"type": "string", "description": "Id or name"},
                                    "format": {"type": "string", "enum": ["text", "json"]}}, ["resume"]),
          get_resume, title="Read a résumé"),
     Tool("resume_link", "A public link to a résumé's PDF (https://<host>/r/<token>, opens with no sign-in), made "
@@ -924,10 +969,12 @@ TOOLS: tuple[Tool, ...] = (
          "ats); agent is your name.",
          _schema({"note": {"type": "string"}, "topic": {"type": "string"}, "agent": {"type": "string"}}, ["note"]),
          log_note, write=True, title="Add a journal note"),
-    Tool("update_application", "Update an application: move its status (applied, interview, offer, rejected), "
-         "append a dated note, or set the next step and its date.",
+    Tool("update_application", "Update an application: move its status (applied, interview, offer, rejected; "
+         "written to its status history), append a dated note, replace all its notes (notes; read them first "
+         "with get_application), or set the next step and its date.",
          _schema({"application_id": {"type": "string"}, "status": {"type": "string"},
-                  "append_note": {"type": "string"}, "next": {"type": "string"},
+                  "append_note": {"type": "string"}, "notes": {"type": "string", "description": "Replaces all notes"},
+                  "next": {"type": "string"},
                   "next_date": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"}},
                  ["application_id"]), update_application, write=True, title="Update an application"),
     Tool("ask_varad", "Ask Varad to do something only he can do, and push it to his Telegram at once with Done and "
@@ -976,10 +1023,11 @@ TOOLS: tuple[Tool, ...] = (
                   "note": {"type": "string"}, "skip": {"type": "boolean"}}, ["task_id"]),
          complete_outreach, write=True, title="Complete an outreach task"),
     Tool("list_hiring_posts", "Fresh LinkedIn hiring posts on the Emails screen, newest first, as short rows: "
-         "company, poster, email if known, summary, likes and age. fresh=true keeps posts under a day old. Filter by "
-         "status (new, emailed, skipped), text, or the last N hours.",
+         "company, poster, email if known, summary, likes and age, plus counts by status over every post. fresh=true "
+         "keeps posts under a day old. Filter by status (new, emailed, skipped; comma-separated), text, or the last "
+         "N hours; offset pages through them.",
          _schema({"status": {"type": "string"}, "query": {"type": "string"}, "fresh": {"type": "boolean"},
-                  "since_hours": {"type": "number", "minimum": 0}, "limit": _LIMIT}),
+                  "since_hours": {"type": "number", "minimum": 0}, "limit": _LIMIT, "offset": _OFFSET}),
          list_hiring_posts, title="List hiring posts"),
     Tool("add_hiring_post", "Add a LinkedIn \"we're hiring\" post to the Emails screen, where the user emails the "
          "poster directly. Look for posts under a day old with under 100 likes (others are stored too, and "
@@ -1007,17 +1055,17 @@ INSTRUCTIONS = (
 )
 
 
+def annotations(t: Tool) -> dict:
+    """The MCP tool annotations of a tool: read-only or not, and whether a repeat call adds a row."""
+    return {"title": t.title or t.name, "readOnlyHint": not t.write, "destructiveHint": False,
+            "idempotentHint": not t.write or t.name not in ("add_lead", "log_note", "add_hiring_post", "ask_varad"),
+            "openWorldHint": False}
+
+
 def listing(can_write: bool) -> list:
-    out = []
-    for t in TOOLS:
-        if t.write and not can_write:
-            continue
-        out.append({"name": t.name, "title": t.title or t.name, "description": t.description,
-                    "inputSchema": t.schema,
-                    "annotations": {"title": t.title or t.name, "readOnlyHint": not t.write,
-                                    "destructiveHint": False, "idempotentHint": not t.write or t.name not in ("add_lead", "log_note", "add_hiring_post", "ask_varad"),
-                                    "openWorldHint": False}})
-    return out
+    """The tools a connection with or without the write scope may call, as MCP tool entries."""
+    return [{"name": t.name, "title": t.title or t.name, "description": t.description, "inputSchema": t.schema,
+             "annotations": annotations(t)} for t in TOOLS if can_write or not t.write]
 
 
 def call(db, name: str, args, can_write: bool) -> str:

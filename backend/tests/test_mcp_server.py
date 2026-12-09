@@ -50,6 +50,9 @@ WRITE_TOOLS = {"update_jobs", "mark_job_applied", "generate_cover_letter",
                "delete_interview", "add_job", "score_job", "delete_search", "create_company",
                "update_company", "delete_company", "scrape_company",
                "update_settings", "refresh_llm_models", "telegram_link_code", "telegram_test",
+               # the connector's write tools
+               "update_lead", "add_lead", "log_note", "set_everify", "ask_varad", "resolve_ask",
+               "complete_outreach", "resume_link",
                "add_qa_entry", "clone_search", "clone_company", "test_search", "test_company_scrape",
                "import_yc_companies", "bulk_activate_companies", "run_all_scrapes",
                "backfill_descriptions", "bulk_update_applications", "add_hiring_post",
@@ -60,6 +63,9 @@ NEW_READ_TOOLS = {"get_settings", "get_setting_defaults", "list_llm_models", "li
                   "check_apify", "gmail_status", "credentials_status", "list_apify_boards",
                   "list_search_countries", "list_search_clone_sources", "list_company_clone_sources",
                   "get_search_test_result", "list_hiring_posts"}
+# The connector's read tools (backend/connector/tools.py).
+CONNECTOR_READ_TOOLS = {"overview", "insights", "patterns", "journal", "get_application", "search_jobs",
+                        "today", "get_profile", "list_leads", "get_lead", "list_asks", "muse_queue"}
 # Read tools that need an id or reach out to the internet: not called in the loop below.
 _NOT_IN_READ_LOOP = {"get_search_test_result", "list_llm_models", "check_apify"}
 
@@ -71,12 +77,13 @@ def _tools(c):
 def test_tool_list_marks_the_write_tools(client):
     tools = _tools(client)
     names = {t["name"] for t in tools}
-    assert {"get_stats", "list_jobs", "get_job", "list_searches",
+    assert {"get_stats", "list_jobs", "get_job", "get_job_record", "list_searches",
             "list_applications", "list_scheduled_jobs", "list_active_runs",
             "list_run_history", "get_scrape_log", "list_failing_sources",
             "get_activity_log", "list_runners", "list_in_flight", "get_run",
             "list_resumes", "list_cover_letters", "get_resume", "get_cover_letter",
-            "get_persona", "get_batch", "get_pdf_link", "get_interview_prep", "list_companies"} | NEW_READ_TOOLS | WRITE_TOOLS == names
+            "get_persona", "get_batch", "get_pdf_link", "get_interview_prep", "list_companies"} | NEW_READ_TOOLS \
+        | CONNECTOR_READ_TOOLS | WRITE_TOOLS == names
     assert {t["name"] for t in tools if not t["annotations"]["readOnlyHint"]} == WRITE_TOOLS
     # The request context is not a tool argument.
     assert all("ctx" not in t["inputSchema"].get("properties", {}) for t in tools)
@@ -101,9 +108,13 @@ def test_every_read_tool_reaches_its_endpoint(client, test_db):
     from backend.models.db import Application
     application = Application(job_id=job.id)
     test_db.add(application)
+    from backend.models.db import Contact
+    lead = Contact(name="Lead", company="Acme", status="new")
+    test_db.add(lead)
     test_db.commit()
-    args = {"get_job": {"job_id": str(job.id)}, "get_run": {"run_id": str(run.id)},
-            "get_resume": {"resume_id": str(resume.id)},
+    args = {"get_job": {"job_id": str(job.id)}, "get_job_record": {"job_id": str(job.id)},
+            "get_run": {"run_id": str(run.id)}, "get_resume": {"resume": str(resume.id)},
+            "get_application": {"application_id": str(application.id)}, "get_lead": {"lead_id": str(lead.id)},
             "get_cover_letter": {"cover_letter_id": str(letter.id)},
             "get_batch": {"batch_id": str(batch.id)},
             "get_pdf_link": {"resume_id": str(resume.id)},
@@ -194,9 +205,50 @@ def test_get_job_has_description(client, test_db):
 
 
 def test_api_error_is_a_tool_error(client):
-    result = _call(client, "get_job", {"job_id": "00000000-0000-0000-0000-000000000000"})
+    result = _call(client, "get_job_record", {"job_id": "00000000-0000-0000-0000-000000000000"})
     assert result["isError"]
     assert "404" in result["content"][0]["text"]
+    # a connector tool's own error is the message itself
+    result = _call(client, "get_job", {"job_id": "00000000-0000-0000-0000-000000000000"})
+    assert result["isError"] and result["content"][0]["text"] == "No job '00000000-0000-0000-0000-000000000000'"
+
+
+def test_connector_tools_run_as_the_caller(client, test_db):
+    """The install password and account header open the connector tools as they open the others."""
+    from backend.accounts.context import use_account
+    make_job(test_db, title="Owner job", status="saved")
+    member = _member(test_db)
+    with use_account(member.id):
+        make_job(test_db, title="Member job", status="saved")
+    assert [j["title"] for j in _data(_call(client, "search_jobs"))["jobs"]] == ["Owner job"]
+    as_member = _data(_call(client, "search_jobs", **{ACT_AS: str(member.id)}))
+    assert [j["title"] for j in as_member["jobs"]] == ["Member job"]
+    assert _data(_call(client, "overview"))["jobs"]["saved"] == 1
+    bad = _call(client, "overview", {"x": 1})
+    assert bad["isError"] and "Unknown argument" in bad["content"][0]["text"]
+
+
+def test_merged_tools_keep_what_the_rest_versions_offered(client, test_db):
+    from backend.models.db import Application, Resume
+    job = make_job(test_db)
+    base = Resume(name="Base", is_base=True, json_data={"summary": "s"}, template="classic")
+    test_db.add(base)
+    test_db.commit()
+    copy = Resume(name="Copy", is_base=False, parent_id=base.id, job_id=job.id, json_data={})
+    app = Application(job_id=job.id, status="applied", notes="old")
+    test_db.add_all([copy, app])
+    test_db.commit()
+    rows = _data(_call(client, "list_resumes", {"job_id": str(job.id)}))["resumes"]
+    assert [(r["name"], r["job_id"]) for r in rows] == [("Copy", str(job.id))]
+    assert [r["name"] for r in _data(_call(client, "list_resumes", {"created_after": "2000-01-01"}))["resumes"]] == ["Base"]
+    assert _call(client, "list_resumes", {"created_after": "soon"})["isError"]
+    got = _data(_call(client, "get_resume", {"resume": str(base.id), "format": "json"}))
+    assert got["data"] == {"summary": "s"} and got["template"] == "classic"
+    out = _data(_call(client, "update_application", {"application_id": str(app.id), "notes": "new",
+                                                     "status": "interview"}))
+    assert (out["notes"], out["status"]) == ("new", "interview")
+    page = _data(_call(client, "list_applications", {"offset": 1}))
+    assert page["total"] == 1 and "applications" not in page     # an empty list is left out
 
 
 def test_wrong_install_password_is_refused(client):
@@ -582,8 +634,6 @@ def test_no_credentials_is_401_with_the_oauth_pointer(client):
     meta = client.get("/.well-known/oauth-protected-resource/api/mcp").json()
     assert meta["resource"] == "http://testserver/api/mcp"
     assert meta["authorization_servers"] == ["http://testserver"]
-    # /mcp keeps its own metadata
-    assert client.get("/.well-known/oauth-protected-resource/mcp").json()["resource"] == "http://testserver/mcp"
     bad = _rpc(client, "tools/list", Authorization="Bearer not-a-token")
     assert bad.status_code == 401 and "invalid_token" in bad.headers["www-authenticate"]
 
@@ -659,8 +709,9 @@ def test_setup_and_trigger_tools_reach_their_endpoints(client, test_db):
                                                    "text": "We're hiring"}))
     post_id = post.get("id") or post.get("post", {}).get("id")
     assert post_id
-    assert _data(_call(client, "list_hiring_posts"))["total"] == 1
-    _data(_call(client, "update_hiring_post", {"post_id": post_id, "updates": {"status": "skipped"}}))
+    listed = _data(_call(client, "list_hiring_posts"))
+    assert listed["total"] == 1 and listed["counts"]["new"] == 1
+    _data(_call(client, "update_hiring_post", {"post_id": post_id, "status": "skipped"}))
     _data(_call(client, "delete_hiring_post", {"post_id": post_id}))
     assert _data(_call(client, "list_hiring_posts"))["total"] == 0
     gone = _data(_call(client, "bulk_delete_applications", {"application_ids": [missing]}))

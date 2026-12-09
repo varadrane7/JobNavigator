@@ -1,6 +1,6 @@
 # MCP server
 
-JobNavigator has an MCP server at `<dashboard>/api/mcp`. An MCP client, for example Claude Code, can do the daily work of a job search through it: searches and companies, the job feed, base and tailored resumes, cover letters and their PDFs, the Persona, applications and interviews, and the account's own settings (models and API keys, filters, notifications). claude.ai connects with OAuth (no header to paste); Claude Code and other clients use headers. The dashboard is needed only for the items in [What stays in the dashboard](#what-stays-in-the-dashboard).
+JobNavigator has one MCP server, at `<dashboard>/api/mcp`. An MCP client, for example Claude Code, can do the daily work of a job search through it: searches and companies, the job feed, base and tailored resumes, cover letters and their PDFs, the Persona, applications and interviews, and the account's own settings (models and API keys, filters, notifications). It also serves the connector tools for an agent working the search (overview and insights, leads, asks, Muse's outreach queue; see [CONNECTOR.md](CONNECTOR.md)). claude.ai connects with OAuth (no header to paste); Claude Code and other clients use headers or a connector token. The dashboard is needed only for the items in [What stays in the dashboard](#what-stays-in-the-dashboard).
 
 The tools in the first table only read. The write tools change data, and the tools that are marked destructive replace or delete data. An MCP client asks before it calls a tool that is not read-only.
 
@@ -10,9 +10,9 @@ There are two ways in. Both give the tools of one account only.
 
 ### claude.ai (OAuth)
 
-In claude.ai: Settings › Connectors › **Add custom connector**, URL `https://your-host/api/mcp`. claude.ai finds the sign-in itself (`/.well-known/oauth-protected-resource/api/mcp`, the same OAuth server as the connector at `/mcp`, see [CONNECTOR.md](CONNECTOR.md)). Click **Connect**: a JobNavigator page opens in a browser that is signed in to the dashboard (sign in there first, with SSO or the password). It names the account and asks for approval. Tick **Also let it make changes** for the write tools; without the tick the connection can only call read tools, and a write tool answers "This connection can only read". Disconnect every client at once in Settings › Connector.
+In claude.ai: Settings › Connectors › **Add custom connector**, URL `https://your-host/api/mcp`. claude.ai finds the sign-in itself (`/.well-known/oauth-protected-resource/api/mcp`, see [CONNECTOR.md](CONNECTOR.md)). Click **Connect**: a JobNavigator page opens in a browser that is signed in to the dashboard (sign in there first, with SSO or the password). It names the account and asks for approval. Tick **Also let it make changes** for the write tools; without the tick the connection can only call read tools, and a write tool answers "This connection can only read". Disconnect every client at once in Settings › Connector.
 
-The connection's bearer token opens `/api/mcp` and nothing else: the REST API refuses it.
+The connection's bearer token opens `/api/mcp` and nothing else: the REST API refuses it. A token made in Settings › Connector (**Read token** or **Read + update token**) works the same way for Claude Code and other agents: `--header "Authorization: Bearer <token>"`.
 
 ### Headers (Claude Code, Antigravity, scripts)
 
@@ -65,9 +65,10 @@ Then ask Claude Code, for example: "Which searches failed in their last runs?"
 |---|---|
 | `get_stats` | Counts of jobs and of applications by status |
 | `list_jobs` | Jobs with filters (status, company, score, search, source, location, title, `open_state`, `apply_ats`, `needs_account`), without the long text fields |
-| `get_job` | One job with its description and scoring report |
+| `get_job` | One job by id or dashboard number: the posting text (cut at 6,000 characters; `description=false` leaves it out), fit summary, visa note, its application |
+| `get_job_record` | One job by id with every stored field, as the REST API returns it: the whole description and scoring report |
 | `list_searches` | Searches with their configuration and last run |
-| `list_applications` | Applications, most recently updated first |
+| `list_applications`, `get_application` | Applications as short rows (status, company or title text, last N days, `offset`); one in full with notes, history and interviews |
 | `list_scheduled_jobs` | Scheduler jobs with their next run time |
 | `list_active_runs` | Background runs in progress |
 | `list_run_history` | Background runs, newest first |
@@ -77,9 +78,9 @@ Then ask Claude Code, for example: "Which searches failed in their last runs?"
 | `list_runners` | State of the CLI runner containers |
 | `list_in_flight` | Runs in progress per job (cover letter, scoring) |
 | `get_run` | One background run: status, the error text of a failure, and the ids of what it created (`meta.created`) |
-| `list_resumes` | Resumes without their content; filters for base or tailored, one job, creation time, count |
+| `list_resumes` | Resumes without their content: the base ones, or with `tailored=true` the copies too; `job_id`, `created_after` and `limit` narrow it |
 | `list_cover_letters` | Cover letters, optionally for one job |
-| `get_resume` | One resume with its content |
+| `get_resume` | One resume by id or name, as text, or `format=json` for its `json_data` |
 | `get_cover_letter` | One cover letter with its text |
 | `get_persona` | The Persona of the account: contact data and career facts |
 | `get_batch` | A batch of `generate_for_jobs`: status, counts, and the jobs of one state |
@@ -94,7 +95,12 @@ Then ask Claude Code, for example: "Which searches failed in their last runs?"
 | `list_apify_boards`, `list_search_countries` | Choices for a new search |
 | `list_search_clone_sources`, `list_company_clone_sources` | Other accounts' searches and companies that can be copied |
 | `get_search_test_result` | The result of a background `test_search` |
-| `list_hiring_posts` | LinkedIn hiring posts on the Emails screen |
+| `list_hiring_posts` | LinkedIn hiring posts on the Emails screen, with counts by status |
+| `overview`, `insights`, `patterns`, `journal` | The search at a glance; what works and what does not; the search journal |
+| `search_jobs`, `today` | Jobs as short rows, best fit first; the curator's picks for a day |
+| `get_profile` | Who the user is, for writing in their voice |
+| `list_leads`, `get_lead` | People to reach out to |
+| `list_asks`, `muse_queue` | Asks waiting for the user; an outreach agent's queue |
 
 Write tools. D = destructive: the tool replaces or deletes data.
 
@@ -105,7 +111,7 @@ Write tools. D = destructive: the tool replaces or deletes data.
 | | `check_job_open` | | Checks if the posting is still open and stores the answer on the job (an answer under a day old is reused unless `force`); also tells where the application goes: `apply_ats`, `needs_account`, `needs_linkedin_session`, `apply_link`, `apply_reason` |
 | | `score_job` | | Starts a background run that scores the base resumes against one job again |
 | Applications | `mark_job_applied` | | Sets one job to `applied` and creates its application, as the dashboard does. The reply is short: the job's id, status and the ids it created |
-| | `update_application` | | Changes the status (`applied`, `interview`, `offer`, `rejected`), notes or next action |
+| | `update_application` | | Changes the status (`applied`, `interview`, `offer`, `rejected`), appends a dated note (`append_note`) or replaces the notes (`notes`), sets the next step (`next`, `next_date`) |
 | | `delete_application` | D | Deletes an application, for example one that `mark_job_applied` created by mistake. A job in status `applied` goes back to `saved` |
 | | `add_interview`, `update_interview` | | Adds or changes an interview round |
 | | `delete_interview` | D | Deletes an interview round |
@@ -144,13 +150,14 @@ Write tools. D = destructive: the tool replaces or deletes data.
 | | `refresh_llm_models` | | Syncs the CLI model list |
 | Telegram | `telegram_link_code` | | A code that links a Telegram chat to the account |
 | | `telegram_test` | | Sends a test message |
-| Hiring posts | `add_hiring_post`, `update_hiring_post` | | Saves or changes a LinkedIn hiring post |
+| Hiring posts | `add_hiring_post`, `update_hiring_post` | | Saves or changes a LinkedIn hiring post (`update_hiring_post` takes the fields flat, next to `post_id`) |
 | | `delete_hiring_post` | D | Deletes a hiring post |
 | Sources | `acknowledge_source_warning` | | Mutes the current scrape warning of a search or company |
 | | `auto_create_companies_from_jobs` | | Adds the employers of the account's jobs as inactive companies |
 | Applications | `bulk_delete_applications` | D | Deletes many applications; their jobs go back to `saved` |
+| Leads and asks | `add_lead`, `update_lead`, `log_note`, `set_everify`, `resume_link`, `ask_varad`, `resolve_ask`, `complete_outreach` | | The connector tools that change data; see [CONNECTOR.md](CONNECTOR.md) |
 
-Each tool is one request to the REST API with your headers: a `GET` for a read tool, the dashboard's own `POST`, `PATCH` or `DELETE` for a write tool. A tool therefore shows and does exactly what the same API call shows and does. One exception: `update_resume` and `update_base_resume` first read the resume and refuse the other kind. A base resume has its own tool because each later copy and score starts from it: an error in it goes into every new copy, while the copies made before keep the old text. Allow `update_base_resume` in your client only with a prompt.
+Each tool is one request to the REST API with your headers: a `GET` for a read tool, the dashboard's own `POST`, `PATCH` or `DELETE` for a write tool. The connector tools send theirs to `/api/connector/tools/<name>` (a `GET` for a read tool, a `POST` for a write tool). A tool therefore shows and does exactly what the same API call shows and does. One exception: `update_resume` and `update_base_resume` first read the resume and refuse the other kind. A base resume has its own tool because each later copy and score starts from it: an error in it goes into every new copy, while the copies made before keep the old text. Allow `update_base_resume` in your client only with a prompt.
 
 The update tools replace each value that they send as a whole: `json_data` of a resume or letter, a Persona part, a list field of a search or company. Read the value first, change it, and send all of it. For a resume or a letter, `changes` is the short way: `{path: new value}` sets single values in `json_data` and keeps the rest, for example `{"body_paragraphs.1": "..."}` for a letter or `{"experience.0.bullets.2": "..."}` for a resume (keys and list indexes from 0, joined with dots). The tool reads the document, sets the values and sends it back, and its reply has only the changed values. Every step of a path must exist; to add or remove a list item, set the whole list. A new cover-letter run for the job replaces a change of its document.
 
@@ -224,5 +231,5 @@ These need the dashboard on purpose:
 
 ## Notes
 
-- The transport is streamable HTTP, stateless, with JSON replies. The path is under `/api/`, so a reverse proxy that already passes `/api/*` needs no change for it. The bundled Caddy sends `/.well-known/oauth-*` to the backend, which serves the OAuth metadata of `/api/mcp` and of the connector at `/mcp` ([CONNECTOR.md](CONNECTOR.md), a separate MCP server with its own tools and sign-in).
+- The transport is streamable HTTP, stateless, with JSON replies. The path is under `/api/`, so a reverse proxy that already passes `/api/*` needs no change for it. The bundled Caddy sends `/.well-known/oauth-*` to the backend, which serves the OAuth metadata of `/api/mcp` ([CONNECTOR.md](CONNECTOR.md)). The old connector endpoint `/mcp` is gone: a client set up with it must use `/api/mcp`.
 - The server needs the `mcp` Python package, which is part of the backend image. After an upgrade from source, rebuild the backend image. Until then the backend starts without the MCP server and writes `MCP server is off` to its log.

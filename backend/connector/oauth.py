@@ -1,8 +1,7 @@
 """The OAuth 2.1 authorization server a hosted MCP client (claude.ai) signs in through.
 
-    GET  /.well-known/oauth-protected-resource[/mcp]   RFC 9728: where /mcp's tokens come from
-    GET  /.well-known/oauth-protected-resource/api/mcp the same for /api/mcp (backend/mcp_server.py)
-    GET  /.well-known/oauth-authorization-server       RFC 8414
+    GET  /.well-known/oauth-protected-resource[/api/mcp]  RFC 9728: where /api/mcp's tokens come from
+    GET  /.well-known/oauth-authorization-server[/api/mcp] RFC 8414
     POST /oauth/register                               RFC 7591, public clients only
     GET  /oauth/authorize                              consent page for the signed-in dashboard account
     POST /oauth/authorize                              the decision; redirects back with a code
@@ -50,15 +49,12 @@ async def _form(request: Request) -> dict:
 
 # ── Metadata ─────────────────────────────────────────────────────────────────
 
+API_MCP = "/api/mcp"   # the one MCP server (backend/mcp_server.py)
+
+
 def resource_url(request: Request) -> str:
-    return tokens.public_base(request) + "/mcp"
-
-
-def resource_metadata_url(request: Request) -> str:
-    return tokens.public_base(request) + "/.well-known/oauth-protected-resource/mcp"
-
-
-API_MCP = "/api/mcp"
+    """The address an MCP client connects to."""
+    return tokens.public_base(request) + API_MCP
 
 
 def api_resource_metadata_url(request: Request) -> str:
@@ -72,19 +68,13 @@ def _resource(request: Request, path: str) -> dict:
 
 
 @router.get("/.well-known/oauth-protected-resource", include_in_schema=False)
-@router.get("/.well-known/oauth-protected-resource/mcp", include_in_schema=False)
-def protected_resource(request: Request):
-    return _resource(request, "/mcp")
-
-
 @router.get("/.well-known/oauth-protected-resource" + API_MCP, include_in_schema=False)
-def api_protected_resource(request: Request):
-    """The full tool set (backend/mcp_server.py): same sign-in, same tokens as /mcp."""
+def protected_resource(request: Request):
+    """RFC 9728 for /api/mcp, the only MCP server (the bare path serves clients that ask there)."""
     return _resource(request, API_MCP)
 
 
 @router.get("/.well-known/oauth-authorization-server", include_in_schema=False)
-@router.get("/.well-known/oauth-authorization-server/mcp", include_in_schema=False)
 @router.get("/.well-known/oauth-authorization-server" + API_MCP, include_in_schema=False)
 def authorization_server(request: Request):
     base = tokens.public_base(request)
