@@ -649,6 +649,70 @@ async def test_an_employer_site_without_a_known_system_is_direct(test_db):
     assert ll.pending_ids(test_db, 50) == []
 
 
+def _member(db, name="Member"):
+    acc = Account(name=name, role="member")
+    db.add(acc)
+    db.commit()
+    return acc
+
+
+@pytest.mark.asyncio
+async def test_a_members_own_linkedin_jobs_spend_no_mock_loads(test_db):
+    """The mock session is the owner's: an id only a member has is never asked about; an id the
+    owner also has is asked once and the answer reaches the member's row too."""
+    from backend.accounts.context import unscoped, use_account
+    mine_id = _li(test_db, lid="4461186961").id
+    member = _member(test_db)
+    with use_account(member.id, test_db):
+        shared_id = _li(test_db, lid="4461186961", title="PM shared").id
+        only_theirs_id = _li(test_db, lid="4461186962", title="PM theirs").id
+    fake = FakeLinkedIn({"4461186961": {"apply_url": GH, "apply_type": "OffsiteApply"},
+                         "4461186962": {"apply_url": GH, "apply_type": "OffsiteApply"}})
+    out = await _run(fake)
+    assert fake.calls == ["4461186961"] and out["looked_up"] == 1
+    with unscoped():
+        test_db.expire_all()
+        get = lambda i: test_db.query(Job).filter(Job.id == i).one()
+        assert get(mine_id).link_kind == get(shared_id).link_kind == "direct"
+        assert get(only_theirs_id).link_kind == "board"
+
+
+@pytest.mark.asyncio
+async def test_a_members_job_still_gets_a_stored_answer(test_db):
+    from backend.accounts.context import unscoped, use_account
+    test_db.add(LinkedinLookup(linkedin_id="4461186962", apply_url=GH, result="employer"))
+    test_db.commit()
+    member = _member(test_db)
+    with use_account(member.id, test_db):
+        theirs_id = _li(test_db, lid="4461186962").id
+    fake = FakeLinkedIn({})
+    out = await _run(fake)
+    assert fake.calls == [] and out["cached"] == 1
+    with unscoped():
+        test_db.expire_all()
+        assert test_db.query(Job).filter(Job.id == theirs_id).one().apply_url == GH
+
+
+@pytest.mark.asyncio
+async def test_owner_only_off_asks_about_every_accounts_jobs(test_db):
+    from backend.accounts.context import use_account
+    test_db.add(Setting(key="linkedin_lookup_owner_only", value="false"))
+    test_db.commit()
+    member = _member(test_db)
+    with use_account(member.id, test_db):
+        _li(test_db, lid="4461186962")
+    fake = FakeLinkedIn({"4461186962": {"apply_url": GH, "apply_type": "OffsiteApply"}})
+    await _run(fake)
+    assert fake.calls == ["4461186962"]
+
+
+def test_owner_only_is_an_owner_setting_on_by_default():
+    from backend.seed import DEFAULT_SETTINGS
+    from backend.accounts.settings import KEY_SECTION, SETTING_SECTIONS, OWNER_ONLY
+    assert DEFAULT_SETTINGS["linkedin_lookup_owner_only"][0] == "true"
+    assert SETTING_SECTIONS[KEY_SECTION["linkedin_lookup_owner_only"]]["scope"] == OWNER_ONLY
+
+
 def test_ids_with_a_final_answer_leave_the_pending_set(test_db):
     """Review #3: a cached gone/board answer cannot change the row; it must not hold a slot."""
     _li(test_db, lid="4461186960", title="A")

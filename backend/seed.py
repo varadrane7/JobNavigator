@@ -143,6 +143,7 @@ DEFAULT_SETTINGS = {
     "linkedin_run_reserve": ("2", "Weight held back from the curator's runs for the lead scout and other callers (default 2 of 15 loads). Ignored with one run a day"),
     "linkedin_cooldown_hours": ("6", "Hours a LinkedIn session is left alone after a 429, checkpoint or sign-in wall"),
     "linkedin_lookup_max_per_scrape": ("40", "Most LinkedIn jobs the employer-link lookup asks the mock session about after one scrape"),
+    "linkedin_lookup_owner_only": ("true", "The employer-link lookup spends mock-session loads only on the owner's LinkedIn jobs; a member's jobs get answers already stored"),
     "dedup_copy_link": ("ignored", "A copy of a posting under another link in the same city: ignored or new"),
     "dedup_copy_city": ("ignored", "A copy of a posting or role in another city: ignored or new"),
     "dedup_copy_repost": ("ignored", "The same role reposted under a new id in the same city: ignored or new"),

@@ -6,6 +6,9 @@ job API does (`companyApplyUrl`). This module asks it, once per LinkedIn job, th
 account's browser session that the extension import already uses, and never through the user's own
 account: it refuses to run when that session is the personal account.
 
+- Only the owner's jobs spend mock loads (`linkedin_lookup_owner_only`, default true): the mock
+  session is the owner's, so a LinkedIn job id that only a member account has is never asked
+  about. An answer already stored still reaches every account's rows with that id (no load).
 - One answer per LinkedIn job id, install-wide (`LinkedinLookup`), applied to every account's rows:
   `employer` (the link, followed when it is a short link), `easy_apply` (no employer link exists),
   `board` (LinkedIn names another board), `gone` (closed). Throttling and errors are not cached.
@@ -50,15 +53,28 @@ def mock_session_problem(db):
     return None
 
 
-def pending_ids(db, limit: int) -> list:
-    """LinkedIn ids of rows still on a board link (any account), newest first."""
+def owner_only(db) -> bool:
+    """`linkedin_lookup_owner_only` (install setting, default true): only the owner's rows spend
+    mock loads."""
+    from backend.accounts.background import acting_as
+    from backend.accounts.settings import get_setting
+    with acting_as(None):
+        raw = get_setting(db, "linkedin_lookup_owner_only")
+    return str(raw if raw is not None else "true").strip().lower() not in ("false", "0", "no", "off")
+
+
+def pending_ids(db, limit: int, account_id=None) -> list:
+    """LinkedIn ids of rows still on a board link, newest first: any account's, or only
+    `account_id`'s rows."""
     from sqlalchemy import or_
     from backend.models.db import Job
-    rows = (db.query(Job.posting_key)
-            .filter(Job.posting_key.like("linkedin:%"),
-                    or_(Job.link_kind == BOARD, Job.link_kind.is_(None)),
-                    Job.status.notin_(("ignored", "duplicate")), Job.duplicate_of.is_(None))
-            .order_by(Job.discovered_at.desc()).limit(limit * 5).all())
+    q = (db.query(Job.posting_key)
+         .filter(Job.posting_key.like("linkedin:%"),
+                 or_(Job.link_kind == BOARD, Job.link_kind.is_(None)),
+                 Job.status.notin_(("ignored", "duplicate")), Job.duplicate_of.is_(None)))
+    if account_id is not None:
+        q = q.filter(Job.account_id == account_id)
+    rows = q.order_by(Job.discovered_at.desc()).limit(limit * 5).all()
     ids = list(dict.fromkeys(k.split(":", 1)[1] for (k,) in rows))
     # an id whose cached answer cannot change its rows (gone, another board) holds no slot
     from backend.models.db import LinkedinLookup
@@ -335,7 +351,9 @@ async def resolve_stored_short_links(limit: int = 50, follow=None) -> int:
 
 async def run_lookup(per_run: int, fetch=None, pause: float = PAUSE, resolve=None, follow=None,
                      check=None) -> dict:
-    """One lookup run: every account's pending LinkedIn rows, then stored short links (install-level).
+    """One lookup run: stored answers for every account's pending LinkedIn rows, mock loads for the
+    owner's (or, with `linkedin_lookup_owner_only` off, every account's), then stored short links
+    (install-level).
     `check` replaces still_open.check_link (tests)."""
     out = await _linkedin_pass(per_run, fetch, pause, resolve, check)
     out["short_links"] = await resolve_stored_short_links(limit=50, follow=follow)
@@ -355,15 +373,21 @@ async def _linkedin_pass(per_run: int, fetch, pause: float, resolve, check=None)
     with unscoped():
         db = SessionLocal()
         try:
-            ids = pending_ids(db, limit=max(per_run * 5, 50))
+            limit = max(per_run * 5, 50)
+            ids = pending_ids(db, limit=limit)
+            # the mock session is the owner's: a member's LinkedIn ids get stored answers only
+            from backend.models.db import get_owner_id
+            owner = get_owner_id(db) if owner_only(db) else None
+            askable = pending_ids(db, limit=limit, account_id=owner) if owner is not None else ids
+            every = list(dict.fromkeys(ids + askable))
             cached = {r.linkedin_id: r for r in
-                      db.query(LinkedinLookup).filter(LinkedinLookup.linkedin_id.in_(ids)).all()} if ids else {}
-            for lid in ids:
+                      db.query(LinkedinLookup).filter(LinkedinLookup.linkedin_id.in_(every)).all()} if every else {}
+            for lid in every:
                 if lid in cached:
                     apply_result(db, lid, cached[lid].apply_url, cached[lid].result,
                                  _cached_closed(cached[lid]))
                     out["cached"] += 1
-            todo = [i for i in ids if i not in cached][:per_run]
+            todo = [i for i in askable if i not in cached][:per_run]
             if not todo:
                 return out
             if fetch is None:

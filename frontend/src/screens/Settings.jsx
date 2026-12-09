@@ -733,6 +733,7 @@ export default function Settings() {
         B('Run reserve · weight', 'Weight held back for the lead scout and other callers (2 of 15 loads). Ignored with one run a day.', 'linkedin_run_reserve', { mono: true, int: true, w: '135px' }),
         B('Cooldown after a 429', 'Hours a throttled LinkedIn session is left alone.', 'linkedin_cooldown_hours', { mono: true, int: true, w: '135px' }),
         B('Link lookups per scrape', 'LinkedIn jobs the mock session is asked about after each scrape (employer link). Lower saves the mock session for people.', 'linkedin_lookup_max_per_scrape', { mono: true, int: true, w: '135px', hide: () => member }),
+        SW('Link lookups · owner only', 'The mock session is yours: only your LinkedIn jobs spend its loads. A member’s jobs still get answers already stored.', 'Off — every account’s jobs spend mock loads.', 'linkedin_lookup_owner_only', { dflt: true, hide: () => member }),
         BT('Run now', 'Builds today\u2019s list now (a few minutes).', 'Run curator', () => api.post('/curator/run')),
       ]],
       ['exclude', '', 'Global exclude', '', [

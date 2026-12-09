@@ -144,7 +144,7 @@ _SECTIONS = [
         "curator_fallback_llm_effort"]),
     ("curator_infra", "Curator infrastructure", OWNER_ONLY, INHERIT, ["curator"], [
         "curate_cron", "network_scout_cron", "nag_cron", "curate_concurrency", "curate_embed_model", "llm_local_base_url", "llm_local_api_key",
-        "linkedin_lookup_max_per_scrape"]),
+        "linkedin_lookup_max_per_scrape", "linkedin_lookup_owner_only"]),
     ("advanced", "Advanced", OWNER_ONLY, INHERIT, ["advanced"], ["proxy_url", "dashboard_api_key"]),
     # OIDC single sign-on (MT-20): the provider the install trusts; env OIDC_* are the defaults.
     ("oidc", "Single sign-on (OIDC)", OWNER_ONLY, INHERIT, ["advanced"], [
