@@ -236,6 +236,7 @@ async def _send_message(chat_id: str, text: str, reply_markup: dict = None, pars
     from backend import public_links
     public_links.note_sent(text)      # Telegram's link preview fetches a public résumé link right away
     parts = split_message(text, parse_mode)
+    last_message_id.set(None)
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             for n, part in enumerate(parts, 1):
@@ -251,9 +252,43 @@ async def _send_message(chat_id: str, text: str, reply_markup: dict = None, pars
                     where = f" (part {n} of {len(parts)})" if len(parts) > 1 else ""
                     logger.error(f"Telegram send failed{where}: {resp.text}")
                     return False
+                if n == len(parts):
+                    last_message_id.set(_message_id(resp))
             return True
     except Exception as e:
         logger.error(f"Telegram send error: {e}")
+        return False
+
+
+# The id of the last part _send_message sent (the one with the buttons), for the caller to keep:
+# an ask stores it to edit the message when it is resolved (curator/actions.py). None = unknown.
+last_message_id: ContextVar = ContextVar("jn_telegram_last_message_id", default=None)
+
+
+def _message_id(resp):
+    try:
+        return (resp.json().get("result") or {}).get("message_id")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _edit_message(chat_id: str, message_id: int, text: str, parse_mode: str = "HTML",
+                        token: str = None) -> bool:
+    """Replace a sent message's text and drop its inline buttons (no reply_markup). True on HTTP 200;
+    never raises. `text` must fit TELEGRAM_MAX_TEXT (an edit cannot be split)."""
+    if not (token or TELEGRAM_BOT_TOKEN) or not chat_id or not message_id:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(f"{_api(token)}/editMessageText",
+                                     json={"chat_id": chat_id, "message_id": message_id, "text": text,
+                                           "parse_mode": parse_mode})
+        if resp.status_code != 200:
+            logger.warning(f"Telegram edit failed: {resp.text[:200]}")
+            return False
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Telegram edit error: {e}")
         return False
 
 
@@ -732,6 +767,12 @@ async def handle_message(message: dict, bot_account=None, token: str = None) -> 
     chat_id = str(chat_id)
     text = message.get("text")
     text = text.strip() if isinstance(text, str) else ""
+    if _ASKS_RE.match(text):
+        linked = (household_chat_account(chat_id) if bot_account is None
+                  else own_bot_chat_account(bot_account, chat_id))
+        reply = NOT_LINKED_TEXT if linked is NOT_LINKED else asks_checklist(linked)
+        await _send_message(chat_id, reply, None, "HTML", **_bot(token))
+        return reply
     m = _CODE_RE.match(text)
     if m:
         if _locked_out(chat_id):
@@ -760,6 +801,33 @@ async def handle_message(message: dict, bot_account=None, token: str = None) -> 
         reply = NOT_LINKED_TEXT
     await _send_message(chat_id, reply, None, "HTML", **_bot(token))
     return reply
+
+
+_ASKS_RE = re.compile(r"^/asks(@\w+)?$", re.IGNORECASE)
+ASKS_SHOWN = 30
+
+
+def asks_checklist(account) -> str:
+    """/asks: the account's open asks as a numbered checklist (HTML), oldest first, short text."""
+    from backend.accounts.context import use_account
+    from backend.curator import actions
+    with use_account(account):
+        db = SessionLocal()
+        try:
+            rows = [actions.row(db, i) for i in actions.open_items(db, actions.VARAD)]
+        finally:
+            db.close()
+    if not rows:
+        return "✅ Nothing waiting on you."
+    lines = [f"📋 <b>Open asks · {len(rows)}</b>"]
+    for n, r in enumerate(rows[:ASKS_SHOWN], 1):
+        text = " ".join((r.get("text") or "").split())
+        text = text if len(text) <= 90 else text[:89].rstrip() + "…"
+        where = f" ({r['company']})" if r.get("company") and r["company"] not in text else ""
+        lines.append(f"{n}. ☐ {html.escape(text + where, quote=False)}")
+    if len(rows) > ASKS_SHOWN:
+        lines.append(f"… and {len(rows) - ASKS_SHOWN} more on Today.")
+    return "\n".join(lines)
 
 
 def update_chat_id(update_part: dict):
@@ -900,6 +968,10 @@ async def _handle_callback(callback_data: str, message_id: int = None):
                     item = actions.get_item(db, ref)
                 except actions.ActionError:
                     return "That ask is gone."
+                if not item.tg_message_id and message_id:     # an ask pushed before ids were kept
+                    chat_id, _ = resolve_target()
+                    if chat_id:
+                        item.tg_chat_id, item.tg_message_id = str(chat_id), int(message_id)
                 actions.resolve(db, item, "done" if done else "snooze", days=1)
                 db.commit()
                 return "Done ✓" if done else "Snoozed until tomorrow"

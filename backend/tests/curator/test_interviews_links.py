@@ -208,8 +208,8 @@ def test_an_old_interview_raises_nothing(test_db):
 async def test_run_pushes_new_asks_to_telegram(test_db, telegram):
     from backend.curator import interviews
     _interviewing(test_db, email=False)
-    assert await interviews.run(test_db) == 1
-    assert len(telegram) == 1 and "Interview prep" in telegram[0]
+    assert await interviews.run(test_db) == 2          # the evening-before prep (undated: now) and the prompt
+    assert len(telegram) == 2 and all("Interview prep" in t for t in telegram)
 
 
 # ── posting snapshot, acknowledgements, patterns ─────────────────────────────

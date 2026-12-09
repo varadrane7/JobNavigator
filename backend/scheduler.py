@@ -238,10 +238,12 @@ def _register_jobs(scrape_interval, email_interval, backup_cron, digest_cron, h1
         next_run_time=next_model_sync_time(),
     )
 
-    # Interview asks (curator/interviews.py): prep the evening before, thank-you after, check-ins; per account.
+    # Interview asks (curator/interviews.py): the prep prompt at once (the routes raise it too), prep the
+    # evening before, thank-you after, check-ins; per account. Every 5 minutes: cheap, and a move to
+    # interview from a path with no hook (email sync, bulk update) still gets its prompt soon.
     scheduler.add_job(
         run_interview_asks,
-        IntervalTrigger(minutes=30),
+        IntervalTrigger(minutes=5),
         id="interview_asks",
         replace_existing=True,
     )

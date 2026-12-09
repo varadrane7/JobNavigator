@@ -102,7 +102,7 @@ function ContactCard({ c, job, onStatus, push }) {
   )
 }
 
-const ASK_LABEL = { send_resume: 'Send résumé', send_email: 'Send email', reply_decision: 'Reply needs a decision', other: 'Ask', app_follow_up: 'Application follow-up', interview_prep: 'Interview prep' }
+const ASK_LABEL = { send_resume: 'Send résumé', send_email: 'Send email', reply_decision: 'Reply needs a decision', other: 'Ask', app_follow_up: 'Application follow-up', interview_prep: 'Interview prep', interview_docs: 'Interview prep prompt' }
 
 // The morning plan (backend/curator/plan.py, also sent to Telegram at 9): open asks from Muse and the
 // app, today's fresh apply list with sponsor record and base résumé, and the outreach waiting for Muse.
@@ -167,12 +167,12 @@ function DraftPreview({ a, onSend, onSaved }) {
   )
 }
 
-// Emails sent from the app in the last 14 days (resolved send_email asks; GET /plan/today `sent`).
+// Emails sent from the app today (resolved send_email asks; GET /plan/today `sent`); older ones are in the mail Sent folder.
 function SentList({ sent = [] }) {
   if (!sent.length) return null
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 10 }}>
-      <Heading strong={600} size={16}>Sent · {sent.length}</Heading>
+      <Heading strong={600} size={16}>Sent today · {sent.length}</Heading>
       {sent.map((m) => (
         <Card key={m.id} style={{ display: 'flex', flexDirection: 'column', gap: 2, padding: '6px 12px' }}>
           <div style={{ fontSize: 12.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={m.subject}>{m.subject}</div>
@@ -187,7 +187,7 @@ function SentList({ sent = [] }) {
   )
 }
 
-function MorningPlan({ plan, onResolve, onSend, onDraftSaved, onApplied, onSkip, onTailor, onMore }) {
+function MorningPlan({ plan, onResolve, onSend, onDraftSaved, onApplied, onSkip, onTailor, onMore, onCopy }) {
   if (!plan) return null
   const { apply = [], asks = [], outreach = [], sent = [], target = 0, applied_today: done = 0 } = plan
   return (
@@ -229,6 +229,7 @@ function MorningPlan({ plan, onResolve, onSend, onDraftSaved, onApplied, onSkip,
             {a.kind === 'send_email' && a.draft && <DraftPreview a={a} onSend={onSend} onSaved={onDraftSaved} />}
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               {(a.link || a.job_url) && <Link href={a.link || a.job_url} target="_blank" rel="noreferrer">Open</Link>}
+              {a.prompt && <Button size="xs" variant="ai" title="Paste into Claude desktop (JobNavigator MCP) to build the interview docs" onClick={() => onCopy(a.prompt, 'Prompt')}>Copy prompt</Button>}
               <Button size="xs" variant="primary" style={{ marginLeft: 'auto' }} onClick={() => onResolve(a, 'done')}>Done</Button>
               <Button size="xs" variant="ghost" onClick={() => onResolve(a, 'snooze')}>Snooze 1 day</Button>
             </div>
@@ -409,7 +410,7 @@ export default function Today() {
 
       <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '16px 30px 40px', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' }}>
         {err && <Notice tone="bad" style={{ width: '100%' }}>{err}</Notice>}
-        <MorningPlan plan={plan} onResolve={resolveAsk} onSend={sendAsk} onDraftSaved={draftSaved} onApplied={applyPlanJob} onSkip={skipPlanJob} onTailor={setTailorJob} onMore={() => setPlanMore((m) => m + 5)} />
+        <MorningPlan plan={plan} onResolve={resolveAsk} onSend={sendAsk} onDraftSaved={draftSaved} onApplied={applyPlanJob} onSkip={skipPlanJob} onTailor={setTailorJob} onMore={() => setPlanMore((m) => m + 5)} onCopy={(text, what) => copy(text, push, what)} />
         {!data && !err && <Spinner />}
         {data && (
           <>
