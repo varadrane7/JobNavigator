@@ -832,6 +832,10 @@ def run_migrations(db):
         "ALTER TABLE companies ADD COLUMN IF NOT EXISTS board_count INTEGER",
         # an email ask's ready draft (curator/mailer.py): to, cc, subject, body, attachments (résumé ids)
         "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS draft JSON",
+        # interview_docs prompt; the Telegram message an ask went out as (edited when it is resolved)
+        "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS prompt TEXT",
+        "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS tg_chat_id VARCHAR(32)",
+        "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS tg_message_id BIGINT",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS fit_summary",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS fit_strengths",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS fit_gaps",

@@ -320,7 +320,21 @@ def get_application(db, args):
                         for t in (a.status_transitions or [])],
             "interviews": [{"what": i.what, "when": i.when_at.isoformat() if i.when_at else None,
                             "where": i.where_text, "status": i.status, "prep": i.prep} for i in (a.interviews or [])],
+            "interview_prep_prompt": _prep_prompt(db, a),
             "job": _job_row(job) if job else None}
+
+
+def _prep_prompt(db, a):
+    """The Claude desktop prep prompt of the application's next interview (curator/interviews.py), for an
+    application at interview; None otherwise."""
+    if a.status != "interview" or a.job is None:
+        return None
+    from backend.curator import interviews
+    try:
+        iv, when, dated = interviews.anchor(a, datetime.now(timezone.utc))
+        return interviews.docs_prompt(db, a, a.job, iv, when, dated)
+    except Exception:
+        return None
 
 
 def search_jobs(db, args):
@@ -619,12 +633,14 @@ def update_application(db, args):
     if a is None:
         raise ToolError("No such application")
     status = args.get("status")
+    became_interview = False
     if status is not None:
         if status not in VALID_STATUSES:
             raise ToolError(f"status must be one of {sorted(VALID_STATUSES)}")
         if status != a.status:
             record_transition(a, status, "connector")
             a.status = status
+            became_interview = status == "interview"
     if "append_note" in args and args["append_note"]:
         stamp = local_today().isoformat()
         a.notes = f"{a.notes.rstrip()}\n\n[{stamp}] {args['append_note']}" if a.notes else f"[{stamp}] {args['append_note']}"
@@ -634,6 +650,9 @@ def update_application(db, args):
         a.next_action_date = _date(args["next_date"], "next_date")
     a.updated_at = utcnow()
     db.commit()
+    if became_interview:
+        from backend.curator import interviews
+        interviews.raise_docs_now(db, a.id)        # the prep prompt for Claude desktop, at once
     return get_application(db, {"application_id": str(a.id)})
 
 
@@ -834,7 +853,8 @@ TOOLS: tuple[Tool, ...] = (
          _schema({"status": {"type": "string"}, "query": {"type": "string", "description": "Company or title text"},
                   "since_days": _SINCE, "limit": _LIMIT}), list_applications, title="List applications"),
     Tool("get_application", "One application in full: notes, status history, interviews with prep notes, the last "
-         "email heard, and its job.", _schema({"application_id": {"type": "string"}}, ["application_id"]),
+         "email heard, and its job; at interview also interview_prep_prompt, the prompt that builds the interview "
+         "docs.", _schema({"application_id": {"type": "string"}}, ["application_id"]),
          get_application, title="Application details"),
     Tool("search_jobs", "Jobs in the feed as short rows, best résumé fit first (sort: newest for most recent). "
          "Filter by company or title text, location text, minimum fit score (0-100), status (new, saved, applied, "

@@ -146,7 +146,7 @@ def plan_today(more: int = 0, db: Session = Depends(get_db)):
                      **({"older": True} if older else {})})
     return {"apply": jobs, "target": target, "applied_today": done, "asks": [actions.row(db, a) for a in actions.open_items(db, actions.VARAD)],
             "outreach": [actions.row(db, o) for o in actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))],
-            "sent": actions.sent_emails(db)}
+            "sent": actions.sent_emails(db, today_only=True)}
 
 
 class AskIn(BaseModel):

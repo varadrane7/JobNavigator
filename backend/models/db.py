@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    Column, String, Integer, Float, Boolean, Text, DateTime, Date,
+    Column, String, Integer, BigInteger, Float, Boolean, Text, DateTime, Date,
     ForeignKey, JSON, Index, UniqueConstraint, create_engine, text
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -734,7 +734,7 @@ class ActionItem(AccountScoped, Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     owner = Column(String(16), nullable=False, default="varad")      # varad | muse
-    kind = Column(String(32), nullable=False)       # send_resume | send_email | reply_decision | other | app_follow_up | outreach
+    kind = Column(String(32), nullable=False)       # send_resume | send_email | reply_decision | other | app_follow_up | outreach | interview_*
     status = Column(String(16), nullable=False, default="open", index=True)   # open | snoozed | done
     text = Column(Text, nullable=True)
     lead_id = Column(UUID(as_uuid=True), ForeignKey("contacts.id", ondelete="SET NULL"), nullable=True)
@@ -751,6 +751,10 @@ class ActionItem(AccountScoped, Base):
     snoozed_until = Column(Date, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     done_at = Column(DateTime(timezone=True), nullable=True)
+    prompt = Column(Text, nullable=True)            # interview_docs: the prep prompt to paste into Claude desktop
+    # the Telegram message the ask was pushed as, edited when the ask is resolved (actions.ask_edit_text)
+    tg_chat_id = Column(String(32), nullable=True)
+    tg_message_id = Column(BigInteger, nullable=True)
 
 
 class ScrapeLog(AccountScoped, Base):
@@ -1117,6 +1121,21 @@ def _queue_outreach_on_applied(session, flush_context, instances):
     from backend.curator.actions import queue_outreach_for_flush, snapshot_jd_for_flush
     snapshot_jd_for_flush(session)
     queue_outreach_for_flush(session)
+
+
+# A resolved ask's Telegram message is edited (✅ Done, buttons dropped) once its resolve is committed
+# (curator/actions.py note_resolved / send_ask_edits); a rollback drops the queued edits.
+@event.listens_for(_ActionsSession, "after_commit")
+def _edit_resolved_asks(session):
+    edits = session.info.pop("jn_ask_edits", None)
+    if edits:
+        from backend.curator.actions import send_ask_edits
+        send_ask_edits(edits)
+
+
+@event.listens_for(_ActionsSession, "after_rollback")
+def _drop_ask_edits(session):
+    session.info.pop("jn_ask_edits", None)
 
 
 # ── Account scoping listeners (MT-2) ─────────────────────────────────────────

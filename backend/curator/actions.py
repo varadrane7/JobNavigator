@@ -118,7 +118,8 @@ def row(db, item: ActionItem, full: bool = False) -> dict:
            "lead": f"{lead.name} ({lead.company})" if lead and lead.company else (lead.name if lead else None),
            "resume": item.resume_name, "attachments": item.attachments or None, "link": item.link,
            "agent": item.agent, "snoozed_until": item.snoozed_until.isoformat() if item.snoozed_until else None,
-           "result": item.result, "lead_ids": item.lead_ids or None, "draft": item.draft or None}
+           "result": item.result, "lead_ids": item.lead_ids or None, "draft": item.draft or None,
+           "prompt": item.prompt or None}
     if item.kind == OUTREACH and job is not None and full:
         out.update(jd_hints(job.description))
         linked = (db.query(Contact).filter(Contact.job_id == job.id).count())
@@ -126,10 +127,12 @@ def row(db, item: ActionItem, full: bool = False) -> dict:
     return out
 
 
-def sent_emails(db, days: int = 14, limit: int = 50) -> list:
-    """send_email asks sent from the app (done with a "Sent:" result) in the last `days`, newest first:
-    to, subject, when, the job and the lead, and whether the copy reached the Sent folder."""
-    since = datetime.now(timezone.utc) - timedelta(days=days)
+def sent_emails(db, days: int = 14, limit: int = 50, today_only: bool = False) -> list:
+    """send_email asks sent from the app (done with a "Sent:" result) in the last `days` (or, with
+    `today_only`, since local midnight), newest first: to, subject, when, the job and the lead, and whether
+    the copy reached the Sent folder."""
+    from backend.tz import day_start
+    since = day_start() if today_only else datetime.now(timezone.utc) - timedelta(days=days)
     items = (db.query(ActionItem).filter(ActionItem.owner == VARAD, ActionItem.kind == "send_email",
                                          ActionItem.status == "done", ActionItem.done_at >= since,
                                          ActionItem.result.like("Sent:%"))
@@ -275,6 +278,7 @@ def resolve(db, item: ActionItem, action: str, days: int = 1, note: Optional[str
         raise ActionError("action must be done or snooze")
     if note:
         item.result = _short_text(note, "note")
+    note_resolved(db, item)
     return item
 
 
@@ -420,6 +424,7 @@ def raise_app_follow_ups(db, today: Optional[date] = None) -> list:
                 for old in db.query(ActionItem).filter(ActionItem.dedupe_key == f"{APP_FOLLOW_UP}:{app.id}:1",
                                                        ActionItem.status != "done").all():
                     old.status, old.done_at, old.result = "done", utcnow(), "replaced by the second follow-up"
+                    note_resolved(db, old)
             text = (f"Email a follow-up on your application to {job.company or 'this company'} "
                     f"({job.title or 'the role'}): {age} business days, no reply."
                     + (" Second and last follow-up." if n == 2 else " Send it to the recruiter or hiring manager."))
@@ -434,7 +439,7 @@ def raise_app_follow_ups(db, today: Optional[date] = None) -> list:
 
 KIND_LABEL = {"send_resume": "Send résumé", "send_email": "Send email", "reply_decision": "Reply needs a decision",
               "other": "Ask", APP_FOLLOW_UP: "Application follow-up", OUTREACH: "Outreach",
-              "interview_prep": "Interview prep"}
+              "interview_prep": "Interview prep", "interview_docs": "Interview prep prompt"}
 
 
 def draft_ready(d: Optional[dict]) -> bool:
@@ -477,6 +482,10 @@ def ask_message(r: dict) -> tuple[str, dict]:
                      + (f"\nAttach: {len(d['attachments'])} résumé PDF{'s' if len(d['attachments']) != 1 else ''}"
                         if d.get("attachments") else "")
                      + f"\n<pre>{_h.escape((d.get('body') or '')[:1500])}</pre>")
+    if r.get("prompt"):
+        # tap a <pre> block to copy it; a long prompt is split over several messages (one block each)
+        lines.append("<b>Prompt for Claude desktop</b> (tap to copy):")
+        lines.append(f"<pre>{_h.escape(r['prompt'], quote=False)}</pre>")
     if r.get("agent"):
         lines.append(f"<i>from {_h.escape(r['agent'])}</i>")
     buttons = [{"text": "✅ Done", "callback_data": CB_DONE + r["id"]},
@@ -495,6 +504,23 @@ def confirm_send_message(r: dict) -> tuple[str, dict]:
     return text, {"inline_keyboard": [[{"text": f"Yes, send to {to}"[:60], "callback_data": CB_SEND_OK + r["id"]}]]}
 
 
+def _sent_ids(tg, ok) -> tuple:
+    """(sent, message id or None) after a _send_message call in this context."""
+    return bool(ok), (tg.last_message_id.get() if ok else None)
+
+
+def _remember_message(db, item: ActionItem, chat_id, message_id) -> None:
+    """Keep the Telegram message an ask went out as, so resolving it can edit that message. Commits."""
+    if not message_id:
+        return
+    try:
+        item.tg_chat_id, item.tg_message_id = str(chat_id), int(message_id)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"could not keep the Telegram message of ask {item.id}: {e}")
+
+
 def push_ask_sync(db, item: ActionItem) -> bool:
     """Send one ask to the current account's chat now (called from a sync tool or route, in a worker
     thread or with no event loop running). Never raises: an ask is recorded even when Telegram is off."""
@@ -508,17 +534,20 @@ def push_ask_sync(db, item: ActionItem) -> bool:
         text, kb = ask_message(row(db, item))
 
         async def _go():
-            return await tg._send_message(chat_id, text, reply_markup=kb, **tg._bot(token))
+            tg.last_message_id.set(None)
+            return _sent_ids(tg, await tg._send_message(chat_id, text, reply_markup=kb, **tg._bot(token)))
         try:
             import anyio.from_thread
-            return bool(anyio.from_thread.run(_go))      # a worker thread of the running app
+            sent, mid = anyio.from_thread.run(_go)      # a worker thread of the running app
         except RuntimeError:
             import asyncio
             try:
                 asyncio.get_running_loop()
                 return False                              # on the loop itself: use push_ask
             except RuntimeError:
-                return bool(asyncio.run(_go()))           # no loop at all (a script)
+                sent, mid = asyncio.run(_go())            # no loop at all (a script)
+        _remember_message(db, item, chat_id, mid)
+        return sent
     except Exception as e:
         logger.warning(f"ask push failed: {e}")
         return False
@@ -534,7 +563,112 @@ async def push_ask(db, item: ActionItem) -> bool:
         if not chat_id:
             return False
         text, kb = ask_message(row(db, item))
-        return bool(await tg._send_message(chat_id, text, reply_markup=kb, **tg._bot(token)))
+        tg.last_message_id.set(None)
+        sent, mid = _sent_ids(tg, await tg._send_message(chat_id, text, reply_markup=kb, **tg._bot(token)))
+        _remember_message(db, item, chat_id, mid)
+        return sent
     except Exception as e:
         logger.warning(f"ask push failed: {e}")
         return False
+
+
+# ── Editing the Telegram message of a resolved ask ───────────────────────────
+# resolve() (and the app's own closes: interview asks, replaced follow-ups) queue an edit on the session;
+# a listener in models/db.py sends them once the session commits (send_ask_edits), so a rolled-back
+# resolve edits nothing. The edit marks the message (✅ Done / 💤 Snoozed until / 📧 Sent to), strikes
+# the ask through and drops its buttons. Never raises and never blocks the resolve.
+
+EDITS_KEY = "jn_ask_edits"
+_EDIT_TASKS: set = set()
+
+
+def _when_day(iso_day: Optional[str]) -> str:
+    try:
+        d = date.fromisoformat(iso_day)
+        return f"{d:%a %b} {d.day}"
+    except (TypeError, ValueError):
+        return "later"
+
+
+def ask_edit_text(r: dict) -> str:
+    """The HTML an ask's Telegram message becomes once it is resolved. Pure; fits one message."""
+    import html as _h
+    from backend.notifier.telegram import TELEGRAM_MAX_TEXT, _u16
+    esc = lambda s: _h.escape(str(s), quote=False)
+    result = r.get("result") or ""
+    if r.get("status") == "snoozed":
+        head = f"💤 Snoozed until {_when_day(r.get('snoozed_until'))}"
+    elif result.startswith("Sent:"):
+        to = ", ".join((r.get("draft") or {}).get("to") or [])
+        head = f"📧 Sent to {to}" if to else "📧 Sent"
+    else:
+        head = "✅ Done"
+    note = result if r.get("status") == "done" and result and not result.startswith("Sent:") else ""
+    original = "\n".join(x for x in (
+        f"Ask Varad · {KIND_LABEL.get(r.get('kind'), r.get('kind'))}", ask_line(r, html_mode=False),
+        f"Job: {r['company']} · {r.get('title') or ''}" if r.get("company") else None) if x)
+
+    def build(orig):
+        return (f"<b>{esc(head)}</b>\n<s>{esc(orig)}</s>" + (f"\n<i>{esc(note[:300])}</i>" if note else ""))
+    text = build(original)
+    while _u16(text) > TELEGRAM_MAX_TEXT and len(original) > 20:
+        original = original[:int(len(original) * 0.8)].rstrip() + "…"
+        text = build(original)
+    return text
+
+
+def note_resolved(db, item: ActionItem) -> None:
+    """Queue the edit of the ask's Telegram message (if it has one) for when the session commits."""
+    if not (item.tg_chat_id and item.tg_message_id):
+        return
+    try:
+        edits = db.info.setdefault(EDITS_KEY, {})
+        edits[str(item.id)] = {"chat_id": item.tg_chat_id, "message_id": item.tg_message_id,
+                               "text": ask_edit_text(row(db, item))}
+    except Exception as e:
+        logger.warning(f"could not queue the Telegram edit of ask {item.id}: {e}")
+
+
+def _run_soon(factory) -> None:
+    """Run the coroutine `factory()`: as a task when on the event loop (not awaited), through the loop
+    from a worker thread, else with asyncio.run (a script)."""
+    import asyncio
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None:
+        task = loop.create_task(factory())
+        _EDIT_TASKS.add(task)
+        task.add_done_callback(_EDIT_TASKS.discard)
+        return
+    try:
+        import anyio.from_thread
+        anyio.from_thread.run(factory)
+        return
+    except RuntimeError:
+        pass
+    asyncio.run(factory())
+
+
+def send_ask_edits(edits) -> None:
+    """Edit each queued message ({chat_id, message_id, text}) with the current account's bot. Never raises."""
+    edits = list(edits.values()) if isinstance(edits, dict) else list(edits or [])
+    if not edits:
+        return
+    try:
+        from backend.notifier import telegram as tg
+        try:
+            token = tg._own_bot_token()
+        except Exception:
+            token = None
+
+        async def _go():
+            for e in edits:
+                try:
+                    await tg._edit_message(e["chat_id"], e["message_id"], e["text"], **tg._bot(token))
+                except Exception as exc:
+                    logger.warning(f"Telegram edit of an ask failed: {exc}")
+        _run_soon(_go)
+    except Exception as e:
+        logger.warning(f"Telegram edits of resolved asks failed: {e}")

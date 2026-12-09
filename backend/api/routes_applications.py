@@ -450,6 +450,7 @@ def update_application(app_id: str, updates: dict, db: Session = Depends(get_db)
         raise HTTPException(status_code=400,
                             detail=f"status must be one of {sorted(VALID_STATUSES)}")
     changed = False
+    was_interview = app.status == "interview"
     undo = bool(updates.pop("undo", False))   # the toast's Undo: reverse the last move, do not log a new one
     if "status" in updates:
         if updates["status"] != app.status:
@@ -469,6 +470,9 @@ def update_application(app_id: str, updates: dict, db: Session = Depends(get_db)
     if changed:
         app.updated_at = utcnow()
     db.commit()
+    if app.status == "interview" and not was_interview:
+        from backend.curator import interviews
+        interviews.raise_docs_now(db, app.id)      # the prep prompt for Claude desktop, at once
     from backend.models.db import build_company_lookup
     lookup = build_company_lookup(db)
     return _app_to_dict(app, lookup)
@@ -811,6 +815,8 @@ def add_interview(app_id: str, data: InterviewCreate, db: Session = Depends(get_
     db.add(iv)
     app.updated_at = utcnow()
     db.commit()
+    from backend.curator import interviews
+    interviews.raise_docs_now(db, app.id)      # the prep prompt for Claude desktop, at once
     return _interview_to_dict(iv)
 
 
@@ -826,6 +832,8 @@ def update_interview(interview_id: str, updates: dict, db: Session = Depends(get
     if "when_at" in updates:
         iv.when_at = _parse_dt(updates["when_at"])
     db.commit()
+    from backend.curator import interviews
+    interviews.raise_docs_now(db, iv.application_id)
     return _interview_to_dict(iv)
 
 
