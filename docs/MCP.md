@@ -1,10 +1,20 @@
 # MCP server
 
-JobNavigator has an MCP server at `<dashboard>/api/mcp`. An MCP client, for example Claude Code, can do the daily work of a job search through it: searches and companies, the job feed, base and tailored resumes, cover letters and their PDFs, the Persona, applications and interviews. The dashboard is needed for the first setup (the API token, model settings) and for the items in [What stays in the dashboard](#what-stays-in-the-dashboard).
+JobNavigator has an MCP server at `<dashboard>/api/mcp`. An MCP client, for example Claude Code, can do the daily work of a job search through it: searches and companies, the job feed, base and tailored resumes, cover letters and their PDFs, the Persona, applications and interviews, and the account's own settings (models and API keys, filters, notifications). claude.ai connects with OAuth (no header to paste); Claude Code and other clients use headers. The dashboard is needed only for the items in [What stays in the dashboard](#what-stays-in-the-dashboard).
 
 The tools in the first table only read. The write tools change data, and the tools that are marked destructive replace or delete data. An MCP client asks before it calls a tool that is not read-only.
 
 ## Authentication
+
+There are two ways in. Both give the tools of one account only.
+
+### claude.ai (OAuth)
+
+In claude.ai: Settings › Connectors › **Add custom connector**, URL `https://your-host/api/mcp`. claude.ai finds the sign-in itself (`/.well-known/oauth-protected-resource/api/mcp`, the same OAuth server as the connector at `/mcp`, see [CONNECTOR.md](CONNECTOR.md)). Click **Connect**: a JobNavigator page opens in a browser that is signed in to the dashboard (sign in there first, with SSO or the password). It names the account and asks for approval. Tick **Also let it make changes** for the write tools; without the tick the connection can only call read tools, and a write tool answers "This connection can only read". Disconnect every client at once in Settings › Connector.
+
+The connection's bearer token opens `/api/mcp` and nothing else: the REST API refuses it.
+
+### Headers (Claude Code, Antigravity, scripts)
 
 The MCP server uses the same two headers as the REST API. It has no access of its own.
 
@@ -16,6 +26,8 @@ The MCP server uses the same two headers as the REST API. It has no access of it
 A client inside a signed-in dashboard tab can use its session cookies in place of the two headers.
 
 With one account, `X-Account-Token` is optional. With two or more accounts it is required, and each tool returns only the data of that account. The token is valid for a year. A PIN change ends it.
+
+With SSO (OIDC) on, `X-Account-Token` alone is enough: a member who signs in with SSO never learns the install password and leaves `X-API-Key` out.
 
 ## Claude Code
 
@@ -32,6 +44,14 @@ bash or zsh:
 ```bash
 claude mcp add --scope user --transport http jobnavigator https://your-host/api/mcp --header "X-API-Key: ${JN_API_KEY}" --header "X-Account-Token: ${JN_ACCOUNT_TOKEN}"
 ```
+
+With SSO on, leave out the `X-API-Key` header:
+
+```bash
+claude mcp add --scope user --transport http jobnavigator https://your-host/api/mcp --header "X-Account-Token: ${JN_ACCOUNT_TOKEN}"
+```
+
+Antigravity and other clients take the same URL and headers in their MCP configuration (for example `"serverUrl": "https://your-host/api/mcp", "headers": {"X-Account-Token": "..."}`).
 
 The shell replaces the two variables. Claude Code then stores the values in its user configuration file on your computer. Do not use `--scope project`: that scope writes the values to `.mcp.json` in the repository.
 
@@ -66,6 +86,15 @@ Then ask Claude Code, for example: "Which searches failed in their last runs?"
 | `get_pdf_link` | A 5-minute link that downloads the PDF of a resume or cover letter with no header; with both ids, one link for each |
 | `get_interview_prep` | The interview preparation of an application: role, resume sent, posting, closing question |
 | `list_companies` | Companies whose career pages the account scrapes, with the last result; `fields` keeps the reply small |
+| `get_settings` | The account's settings with section, source and `editable` per key, and the sections with their scope and mode; `section` or `keys` narrow it. Secrets are always masked (`""` or `••••••`) |
+| `get_setting_defaults` | Default values (prompts included), for a reset |
+| `list_llm_models`, `list_llm_efforts` | Models a provider serves; reasoning-effort values per provider |
+| `check_apify` | Checks the stored Apify key without a paid run |
+| `gmail_status`, `credentials_status` | Gmail connection; stored CLI runner logins (no secrets) |
+| `list_apify_boards`, `list_search_countries` | Choices for a new search |
+| `list_search_clone_sources`, `list_company_clone_sources` | Other accounts' searches and companies that can be copied |
+| `get_search_test_result` | The result of a background `test_search` |
+| `list_hiring_posts` | LinkedIn hiring posts on the Emails screen |
 
 Write tools. D = destructive: the tool replaces or deletes data.
 
@@ -101,6 +130,21 @@ Write tools. D = destructive: the tool replaces or deletes data.
 | | `update_company` | D | Changes fields of a company; `active=false` pauses it |
 | | `scrape_company` | | Starts a scrape of one company now |
 | | `delete_company` | D | Deletes a company; its jobs stay |
+| | `bulk_activate_companies` | D | Turns many companies on or off, optionally by tier |
+| | `import_yc_companies` | | Adds hiring YC startups with a public board (paused) in the background |
+| | `test_company_scrape` | | Scrapes one company now and shows the result without saving |
+| | `clone_company` | | Copies a company of another account |
+| Searches | `test_search` | | Tries a search without saving (an Apify test is a small paid run) |
+| | `clone_search` | | Copies a search of another account |
+| Scrapes | `run_all_scrapes` | | Runs every active search and company of the account now |
+| | `backfill_descriptions` | | Fetches missing job descriptions |
+| Applications | `bulk_update_applications` | | Moves many applications to one status |
+| Persona | `add_qa_entry` | | Adds one question and answer to the Q&A bank |
+| Settings | `update_settings` | D | Changes settings (`{key: value}`). A member changes only keys whose `editable` is true; others give a 403 and nothing is written |
+| | `refresh_llm_models` | | Syncs the CLI model list |
+| Telegram | `telegram_link_code` | | A code that links a Telegram chat to the account |
+| | `telegram_test` | | Sends a test message |
+| Hiring posts | `add_hiring_post`, `update_hiring_post` | | Saves or changes a LinkedIn hiring post |
 
 Each tool is one request to the REST API with your headers: a `GET` for a read tool, the dashboard's own `POST`, `PATCH` or `DELETE` for a write tool. A tool therefore shows and does exactly what the same API call shows and does. One exception: `update_resume` and `update_base_resume` first read the resume and refuse the other kind. A base resume has its own tool because each later copy and score starts from it: an error in it goes into every new copy, while the copies made before keep the old text. Allow `update_base_resume` in your client only with a prompt.
 
@@ -167,16 +211,14 @@ These need the dashboard on purpose:
 
 | Item | Reason |
 |---|---|
-| The API token (Settings › Accounts) | The MCP client needs it before it can call a tool |
-| Settings: models and API keys, runners, scheduler, scoring and tailoring options, global filters, Telegram, Gmail, backup, updates, telemetry | Most of them are install settings for the owner, and some hold secrets. An account token must not reach them. The account's own options are set once and are rarely changed |
+| The API token (Settings › Accounts) | A header client needs it before it can call a tool (claude.ai signs in with OAuth instead) |
+| Install-wide (owner-only) settings, section policies, runner logins | A member's `update_settings` is refused for them (403); `get_settings` shows them as not `editable` |
 | Accounts, PINs, account export | They change who can sign in, or produce a zip of all account data |
 | LinkedIn session, Gmail connection | They need a sign-in in a browser |
-| Search Test and company Test scrape | They show a preview in the editor; a paid board bills the Test. Use `run_search` and `scrape_company`, then read the result with `get_run` |
-| Copy a search or company from another account | It reads the rows of another account |
 | The visual resume and letter editor, template preview, Word export | A layout is checked by eye. `get_pdf_link` gives the final PDF |
 | Charts and LLM cost statistics | They are charts. `get_stats` and `list_run_history` give the counts |
 
 ## Notes
 
-- The transport is streamable HTTP, stateless, with JSON replies. The path is under `/api/`, so a reverse proxy that already passes `/api/*` needs no change for it. The bundled Caddy sends `/.well-known/oauth-*` to the backend, which serves the OAuth metadata of the connector at `/mcp` ([CONNECTOR.md](CONNECTOR.md), a separate MCP server with its own tools and sign-in).
+- The transport is streamable HTTP, stateless, with JSON replies. The path is under `/api/`, so a reverse proxy that already passes `/api/*` needs no change for it. The bundled Caddy sends `/.well-known/oauth-*` to the backend, which serves the OAuth metadata of `/api/mcp` and of the connector at `/mcp` ([CONNECTOR.md](CONNECTOR.md), a separate MCP server with its own tools and sign-in).
 - The server needs the `mcp` Python package, which is part of the backend image. After an upgrade from source, rebuild the backend image. Until then the backend starts without the MCP server and writes `MCP server is off` to its log.

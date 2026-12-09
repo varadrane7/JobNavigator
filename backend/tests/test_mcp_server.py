@@ -48,7 +48,19 @@ WRITE_TOOLS = {"update_jobs", "mark_job_applied", "generate_cover_letter",
                "delete_resume", "get_upload_link", "update_persona", "import_persona_from_resume",
                "delete_cover_letter", "update_application", "add_interview", "update_interview",
                "delete_interview", "add_job", "score_job", "delete_search", "create_company",
-               "update_company", "delete_company", "scrape_company"}
+               "update_company", "delete_company", "scrape_company",
+               "update_settings", "refresh_llm_models", "telegram_link_code", "telegram_test",
+               "add_qa_entry", "clone_search", "clone_company", "test_search", "test_company_scrape",
+               "import_yc_companies", "bulk_activate_companies", "run_all_scrapes",
+               "backfill_descriptions", "bulk_update_applications", "add_hiring_post",
+               "update_hiring_post"}
+
+NEW_READ_TOOLS = {"get_settings", "get_setting_defaults", "list_llm_models", "list_llm_efforts",
+                  "check_apify", "gmail_status", "credentials_status", "list_apify_boards",
+                  "list_search_countries", "list_search_clone_sources", "list_company_clone_sources",
+                  "get_search_test_result", "list_hiring_posts"}
+# Read tools that need an id or reach out to the internet: not called in the loop below.
+_NOT_IN_READ_LOOP = {"get_search_test_result", "list_llm_models", "check_apify"}
 
 
 def _tools(c):
@@ -63,7 +75,7 @@ def test_tool_list_marks_the_write_tools(client):
             "list_run_history", "get_scrape_log", "list_failing_sources",
             "get_activity_log", "list_runners", "list_in_flight", "get_run",
             "list_resumes", "list_cover_letters", "get_resume", "get_cover_letter",
-            "get_persona", "get_batch", "get_pdf_link", "get_interview_prep", "list_companies"} | WRITE_TOOLS == names
+            "get_persona", "get_batch", "get_pdf_link", "get_interview_prep", "list_companies"} | NEW_READ_TOOLS | WRITE_TOOLS == names
     assert {t["name"] for t in tools if not t["annotations"]["readOnlyHint"]} == WRITE_TOOLS
     # The request context is not a tool argument.
     assert all("ctx" not in t["inputSchema"].get("properties", {}) for t in tools)
@@ -95,7 +107,7 @@ def test_every_read_tool_reaches_its_endpoint(client, test_db):
             "get_batch": {"batch_id": str(batch.id)},
             "get_pdf_link": {"resume_id": str(resume.id)},
             "get_interview_prep": {"application_id": str(application.id)}}
-    for tool in (t["name"] for t in _tools(client) if t["name"] not in WRITE_TOOLS):
+    for tool in (t["name"] for t in _tools(client) if t["name"] not in WRITE_TOOLS | _NOT_IN_READ_LOOP):
         _data(_call(client, tool, args.get(tool)))
     assert _data(_call(client, "get_run", args["get_run"]))["error"] == "runner lost"
 
@@ -514,3 +526,137 @@ def test_pdf_link_for_both_documents(client, test_db):
     assert set(out) == {"resume", "cover_letter"}
     assert out["resume"]["path"].startswith(f"/api/resumes/{tailored.id}/pdf?link=")
     assert out["cover_letter"]["url"].startswith(f"http://testserver/api/cover-letters/{letter.id}/pdf?link=")
+
+
+# ── Settings tools ───────────────────────────────────────────────────────────
+
+def test_get_settings_masks_every_secret(client, test_db):
+    from backend.models.db import Setting
+    test_db.add_all([Setting(key="jobright_password", value="hunter2-secret"),
+                     Setting(key="github_token", value="ghp_realtoken123")])
+    test_db.commit()
+    result = _call(client, "get_settings")
+    raw = result["content"][0]["text"]
+    assert "hunter2-secret" not in raw and "ghp_realtoken123" not in raw
+    out = _data(result)
+    assert out["settings"]["jobright_password"]["value"] == "••••••"
+    assert out["settings"]["github_token"]["value"] == "••••••"
+    assert out["settings"]["jobright_password"]["section"] == "jobright"
+    assert out["settings"]["jobright_password"]["editable"] is True
+    assert any(s["id"] == "models" for s in out["sections"])
+    one = _data(_call(client, "get_settings", {"section": "jobright"}))
+    assert set(one["settings"]) <= {"jobright_email", "jobright_password", "jobright_session_id",
+                                    "jobright_session_obtained_at"}
+    assert [s["id"] for s in one["sections"]] == ["jobright"]
+    assert _call(client, "get_settings", {"section": "nope"})["isError"]
+
+
+def test_update_settings_writes_and_validates(client, test_db):
+    from backend.accounts.settings import get_install_setting
+    _data(_call(client, "update_settings", {"changes": {"fit_score_threshold": 77}}))
+    test_db.expire_all()
+    assert str(get_install_setting(test_db, "fit_score_threshold")) == "77"
+    bad = _call(client, "update_settings", {"changes": {"no_such_key": 1}})
+    assert bad["isError"] and "400" in bad["content"][0]["text"]
+    assert _call(client, "update_settings", {"changes": {}})["isError"]
+
+
+# ── Connector bearer tokens (claude.ai) on /api/mcp ──────────────────────────
+
+def _bearer_client(client, db, account, scope):
+    from backend.connector import tokens
+    client.headers.pop("X-API-Key", None)
+    client.headers.pop(ACT_AS, None)
+    acc = {"id": account.id, "name": account.name, "pin_hash": account.pin_hash}
+    return {"Authorization": "Bearer " + tokens.make_access(db, acc, scope, "test")}
+
+
+def test_no_credentials_is_401_with_the_oauth_pointer(client):
+    client.headers.pop("X-API-Key", None)
+    client.headers.pop(ACT_AS, None)
+    resp = _rpc(client, "tools/list")
+    assert resp.status_code == 401
+    assert resp.headers["www-authenticate"] == (
+        'Bearer resource_metadata="http://testserver/.well-known/oauth-protected-resource/api/mcp"')
+    meta = client.get("/.well-known/oauth-protected-resource/api/mcp").json()
+    assert meta["resource"] == "http://testserver/api/mcp"
+    assert meta["authorization_servers"] == ["http://testserver"]
+    # /mcp keeps its own metadata
+    assert client.get("/.well-known/oauth-protected-resource/mcp").json()["resource"] == "http://testserver/mcp"
+    bad = _rpc(client, "tools/list", Authorization="Bearer not-a-token")
+    assert bad.status_code == 401 and "invalid_token" in bad.headers["www-authenticate"]
+
+
+def test_bearer_token_runs_tools_as_its_account(client, test_db):
+    from backend.accounts.context import use_account
+    make_job(test_db, title="Owner job")
+    member = _member(test_db)
+    with use_account(member.id):
+        make_job(test_db, title="Member job")
+    auth = _bearer_client(client, test_db, member, "write")
+    out = _data(_call(client, "list_jobs", **auth))
+    assert [j["title"] for j in out["jobs"]] == ["Member job"]
+    job_id = out["jobs"][0]["id"]
+    _data(_call(client, "update_jobs", {"job_ids": [job_id], "saved": True}, **auth))
+
+
+def test_bearer_token_does_not_open_the_rest_api(client, test_db):
+    from backend.connector import tokens
+    member = _member(test_db)
+    auth = _bearer_client(client, test_db, member, "write")
+    assert client.get("/api/jobs", headers=auth).status_code == 401
+    forged = {**auth, tokens.INTERNAL_HEADER: "guess"}
+    assert client.get("/api/jobs", headers=forged).status_code == 401
+
+
+def test_read_scope_token_cannot_call_write_tools(client, test_db):
+    member = _member(test_db)
+    auth = _bearer_client(client, test_db, member, "read")
+    _data(_call(client, "get_settings", **auth))
+    for tool, args in (("update_settings", {"changes": {"fit_score_threshold": 5}}),
+                       ("run_all_scrapes", {}), ("create_company", {"company": {"name": "X"}})):
+        result = _call(client, tool, args, **auth)
+        assert result["isError"] and "only read" in result["content"][0]["text"], (tool, result)
+    # the in-process call itself is refused too (defence in depth)
+    from backend.connector import tokens
+    internal = {**auth, tokens.INTERNAL_HEADER: tokens.INTERNAL_KEY}
+    assert client.patch("/api/settings", json={"fit_score_threshold": 5}, headers=internal).status_code == 403
+    assert client.get("/api/settings", headers=internal).status_code == 200
+
+
+def test_member_cannot_set_owner_only_keys(client, test_db):
+    from backend.accounts.settings import get_install_setting
+    from backend.models.db import Setting
+    test_db.add_all([Setting(key="backup_cron", value="0 3 * * *"), Setting(key="jobright_email", value="")])
+    test_db.commit()
+    member = _member(test_db)
+    auth = _bearer_client(client, test_db, member, "write")
+    before = get_install_setting(test_db, "backup_cron")
+    denied = _call(client, "update_settings", {"changes": {"backup_cron": "0 1 * * *"}}, **auth)
+    assert denied["isError"] and "403" in denied["content"][0]["text"]
+    test_db.expire_all()
+    assert get_install_setting(test_db, "backup_cron") == before
+    settings = _data(_call(client, "get_settings", {"keys": "backup_cron,jobright_email"}, **auth))["settings"]
+    assert settings["backup_cron"]["editable"] is False
+    assert settings["jobright_email"]["editable"] is True
+    _data(_call(client, "update_settings", {"changes": {"jobright_email": "me@example.com"}}, **auth))
+
+
+def test_setup_and_trigger_tools_reach_their_endpoints(client, test_db):
+    out = _data(_call(client, "add_qa_entry", {"question": "Why us?", "answer": "Because."}))
+    assert out["count"] == 1
+    missing = "00000000-0000-0000-0000-000000000000"
+    for tool, args in (("test_company_scrape", {"company_id": missing}),
+                       ("test_search", {"search_id": missing}),
+                       ("get_search_test_result", {"run_id": "nope"})):
+        result = _call(client, tool, args)
+        assert result["isError"] and "404" in result["content"][0]["text"], (tool, result)
+    assert _data(_call(client, "bulk_activate_companies", {"active": False}))["updated"] == 0
+    upd = _data(_call(client, "bulk_update_applications", {"application_ids": [missing], "status": "rejected"}))
+    assert upd["not_found"] == [missing]
+    post = _data(_call(client, "add_hiring_post", {"post_url": "https://www.linkedin.com/posts/x-activity-1",
+                                                   "text": "We're hiring"}))
+    post_id = post.get("id") or post.get("post", {}).get("id")
+    assert post_id
+    assert _data(_call(client, "list_hiring_posts"))["total"] == 1
+    _data(_call(client, "update_hiring_post", {"post_id": post_id, "updates": {"status": "skipped"}}))

@@ -11,6 +11,7 @@ Transport: streamable HTTP, stateless, plain JSON replies (no SSE stream, no ses
 See docs/MCP.md for the client setup.
 """
 import copy
+import functools
 import json
 from contextlib import asynccontextmanager
 from typing import Literal, Optional
@@ -27,14 +28,17 @@ PATH = "/api/mcp"
 # in; a subset made the tool fail with a 401 after the MCP request itself passed.
 _FORWARDED = ("x-api-key", "x-account-token", "cookie")
 _ERROR_CHARS = 500
+_MASK = "•" * 6
 
 server = MCPServer(
     "JobNavigator",
     instructions=(
-        "A JobNavigator install: jobs, searches, applications, resumes, "
-        "cover letters, scrape runs and logs. All data belongs to the account of the "
-        "X-Account-Token header. Most tools only read; the tools that change data are "
-        "marked as not read-only. For "
+        "A JobNavigator install: jobs, searches, companies, applications, resumes, "
+        "cover letters, settings, scrape runs and logs. All data belongs to the signed-in "
+        "account (OAuth connection or X-Account-Token header). Most tools only read; the "
+        "tools that change data are marked as not read-only, and a read-only connection "
+        "cannot call them. Settings: get_settings first (secrets come back masked), then "
+        "update_settings with only the keys whose `editable` is true. For "
         "more than one job use generate_for_jobs: its queue is on the server and holds "
         "the limit of LLM runs. With generate_cover_letter, start at most 2 runs, then "
         "wait with get_run."
@@ -42,10 +46,50 @@ server = MCPServer(
 )
 
 
+def _bearer_of(ctx: Optional[Context]) -> str:
+    """The connector access token the MCP request was let in with (see main.py), else ""."""
+    sent = (ctx.headers if ctx is not None else None) or {}
+    if sent.get("x-api-key") or sent.get("x-account-token"):
+        return ""   # the middleware lets these in first and ignores the bearer
+    scheme, _, value = (sent.get("authorization") or "").partition(" ")
+    return value.strip() if scheme.lower() == "bearer" else ""
+
+
+async def _require_write(ctx: Optional[Context]) -> None:
+    """A connection made with a read-only connector token cannot run a write tool."""
+    token = _bearer_of(ctx)
+    if not token:
+        return
+    from fastapi.concurrency import run_in_threadpool
+    from backend.connector import tokens
+    from backend.models.db import SessionLocal
+
+    def _scope():
+        db = SessionLocal()
+        try:
+            return tokens.access(db, token)[1]
+        finally:
+            db.close()
+    if await run_in_threadpool(_scope) != "write":
+        raise ToolError("This connection can only read. Connect again and tick "
+                        "\"Also let it make changes\" to use this tool.")
+
+
 def _tool(**hints):
     # structured_output=False: the reply is the API's JSON text, sent one time.
-    return server.tool(annotations=ToolAnnotations(**{"openWorldHint": False, **hints}),
-                       structured_output=False)
+    register = server.tool(annotations=ToolAnnotations(**{"openWorldHint": False, **hints}),
+                           structured_output=False)
+    if hints.get("readOnlyHint"):
+        return register
+
+    def guarded(fn):
+        @functools.wraps(fn)
+        async def run(*args, **kwargs):
+            ctx = kwargs.get("ctx") or next((a for a in args if isinstance(a, Context)), None)
+            await _require_write(ctx)
+            return await fn(*args, **kwargs)
+        return register(run)
+    return guarded
 
 
 _read_tool = _tool(readOnlyHint=True)
@@ -61,6 +105,12 @@ async def _request(ctx: Context, method: str, path: str, *, params=None, body=No
 
     sent = ctx.headers or {}
     headers = {name: sent[name] for name in _FORWARDED if sent.get(name)}
+    if _bearer_of(ctx):
+        # A connector token (claude.ai): it opens this in-process call only with the
+        # per-process secret, never the REST API from outside (main._connector_bearer_auth).
+        from backend.connector import tokens
+        headers["authorization"] = sent["authorization"]
+        headers[tokens.INTERNAL_HEADER] = tokens.INTERNAL_KEY
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                  base_url="http://jobnavigator") as client:
         resp = await client.request(method, path, params=params, json=body, headers=headers)
@@ -815,6 +865,299 @@ async def scrape_company(ctx: Context, company_id: str) -> str:
     """Start a scrape of one company's career pages now. The reply has `run_id`; wait
     with `get_run`. A scrape of the same company in progress gives a 409."""
     return await _request(ctx, "POST", f"/api/scrape/company/{company_id}")
+
+
+# ── Settings, models and keys ────────────────────────────────────────────────
+
+def _settings_secret(key: str) -> bool:
+    """The API's own redaction list, plus any other token or cookie (github_token)."""
+    from backend.api.routes_settings import _is_secret
+    return _is_secret(key) or key.endswith(("_token", "_cookie", "_cookies"))
+
+
+_LONG = 300
+
+
+@_read_tool
+async def get_settings(ctx: Context, section: Optional[str] = None,
+                       keys: Optional[str] = None) -> str:
+    """The account's settings: {settings: {key: {value, section, source, editable,
+    set_by_owner?}}, sections: [...]}. Secrets (API keys, tokens, passwords, cookies) are
+    always masked: "" when not set, "••••••" when set. The real value is never returned.
+
+    `editable` says whether `update_settings` may change that key for this account. A
+    member owns some sections (models, linkedin, jobright, apify by default: their own
+    keys) and reads the owner's values in the others (`source` "install", not editable).
+    `sections` lists each section's id, label, scope (`policy`, `own_always`,
+    `owner_only`), `mode` for a member (`own` or `inherit`) and its keys.
+
+    `section` keeps one section's keys (an id from `sections`, such as `models`);
+    `keys` is a comma-separated list of keys. Without either, text values longer than
+    300 characters (prompts) are cut; ask for that key with `keys` to read it whole.
+    """
+    data = json.loads(await _get(ctx, "/api/settings", meta=True))
+    sections = json.loads(await _get(ctx, "/api/settings/sections"))
+    meta = data.pop("_meta", None) or {}
+    data.pop("_effective", None)
+    wanted = {k.strip() for k in (keys or "").split(",") if k.strip()}
+    if section:
+        found = next((s for s in sections if s.get("id") == section), None)
+        if found is None:
+            raise ToolError(f"No section {section!r}; sections: "
+                            + ", ".join(str(s.get("id")) for s in sections))
+        wanted |= set(found.get("keys") or [])
+    out = {}
+    for key, value in data.items():
+        if wanted and key not in wanted:
+            continue
+        if _settings_secret(key):
+            value = _MASK if value else ""
+        elif not wanted and isinstance(value, str) and len(value) > _LONG:
+            value = value[:_LONG] + f"… ({len(value)} characters; ask with keys={key})"
+        out[key] = {"value": value, **(meta.get(key) or {})}
+    if section:
+        sections = [s for s in sections if s.get("id") == section]
+    return json.dumps({"settings": out, "sections": sections})
+
+
+@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
+async def update_settings(ctx: Context, changes: dict) -> str:
+    """Change settings: `changes` is {key: value}, only the keys to change.
+
+    Unknown keys give a 400 and nothing is written; a bad value (a negative number, a
+    broken cron, an unknown provider) gives a 400. A member can change only the keys
+    whose `editable` is true in `get_settings` (its own sections); any other key gives a
+    403 and nothing is written. To keep a secret as it is, leave it out (sending the
+    "••••••" placeholder also keeps it). An empty string clears a value. Read the keys
+    of a section with `get_settings(section=...)` first.
+    """
+    if not changes:
+        raise ToolError("Give at least one key in changes")
+    return await _request(ctx, "PATCH", "/api/settings", body=changes)
+
+
+@_read_tool
+async def get_setting_defaults(ctx: Context, keys: Optional[str] = None) -> str:
+    """The default value of each setting (prompts included), for a reset to default.
+
+    `keys` is a comma-separated list; without it, values longer than 300 characters
+    are cut.
+    """
+    data = json.loads(await _get(ctx, "/api/settings/defaults"))
+    wanted = {k.strip() for k in (keys or "").split(",") if k.strip()}
+    if wanted:
+        return json.dumps({k: v for k, v in data.items() if k in wanted})
+    return json.dumps({k: (v[:_LONG] + "…" if isinstance(v, str) and len(v) > _LONG else v)
+                       for k, v in data.items()})
+
+
+@_read_tool
+async def list_llm_models(ctx: Context, provider: str = "openrouter") -> str:
+    """The models a provider serves now (cached about 1 hour), for the model settings.
+
+    `provider`: `openrouter` (needs no key), `openai`, `claude_api`, `claude_code`,
+    `antigravity_cli` and the others in the Models section. A provider whose key is not
+    set gives a 400.
+    """
+    return await _get(ctx, "/api/llm/models", provider=provider)
+
+
+@_read_tool
+async def list_llm_efforts(ctx: Context) -> str:
+    """The reasoning-effort values each provider takes ({efforts: {provider: [...]}})."""
+    return await _get(ctx, "/api/llm/efforts")
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+async def refresh_llm_models(ctx: Context) -> str:
+    """Sync the model list of the subscription CLIs this account uses (the daily sync does
+    the same). 403 for a member that uses the owner's Models section; 409 while a sync runs."""
+    return await _request(ctx, "POST", "/api/llm/models/refresh")
+
+
+@_tool(readOnlyHint=True, openWorldHint=True)
+async def check_apify(ctx: Context) -> str:
+    """Check that the stored Apify key works, without a paid run: {ok, username}.
+    A 400 names what Apify said about the key."""
+    return await _request(ctx, "POST", "/api/settings/apify/check")
+
+
+@_read_tool
+async def gmail_status(ctx: Context) -> str:
+    """Whether this account has connected Gmail (used for reply tracking and outreach)."""
+    return await _get(ctx, "/api/gmail/status")
+
+
+@_read_tool
+async def credentials_status(ctx: Context) -> str:
+    """Which CLI runner logins (Codex, Antigravity) this account has stored; no secrets."""
+    return await _get(ctx, "/api/credentials")
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
+async def telegram_link_code(ctx: Context) -> str:
+    """A 6-digit code, valid 10 minutes, that links a Telegram chat to this account: send
+    `/start <code>` (or just the code) to the bot named in the reply."""
+    return await _request(ctx, "POST", "/api/telegram/link-code")
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+async def telegram_test(ctx: Context) -> str:
+    """Send a test message to this account's Telegram chat. The reply has `run_id`; a
+    failure shows in `get_run`."""
+    return await _request(ctx, "POST", "/api/telegram/test")
+
+
+# ── Persona ──────────────────────────────────────────────────────────────────
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
+async def add_qa_entry(ctx: Context, question: str, answer: str) -> str:
+    """Add one question and answer to the Persona's Q&A bank (the answers the browser
+    extension fills into application forms). Reply: {count}."""
+    return await _post(ctx, "/api/persona/qa-bank", question=question, answer=answer)
+
+
+# ── Searches and companies: setup helpers ────────────────────────────────────
+
+@_read_tool
+async def list_apify_boards(ctx: Context) -> str:
+    """The job boards an Apify search can use (`value` goes in the search's board field),
+    with the price per 1,000 results and the cap of a test run."""
+    return await _get(ctx, "/api/searches/apify-boards")
+
+
+@_read_tool
+async def list_search_countries(ctx: Context) -> str:
+    """The countries a keyword (Indeed) search accepts: [{value, label}]."""
+    return await _get(ctx, "/api/searches/countries")
+
+
+@_read_tool
+async def list_search_clone_sources(ctx: Context) -> str:
+    """Other accounts' searches that this account can copy with `clone_search`:
+    {accounts: [{id, name, items: [{id, name, search_mode, ...}]}]}."""
+    return await _get(ctx, "/api/searches/clone-sources")
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
+async def clone_search(ctx: Context, source_id: str) -> str:
+    """Copy one search of another account (an item id from `list_search_clone_sources`)
+    into this account; it runs at the next scrape. A name clash gets " (copy)"."""
+    return await _post(ctx, "/api/searches/clone", source_id=source_id)
+
+
+@_read_tool
+async def list_company_clone_sources(ctx: Context) -> str:
+    """Other accounts' companies that this account can copy with `clone_company`
+    (`exists` marks a name this account already has)."""
+    return await _get(ctx, "/api/companies/clone-sources")
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
+async def clone_company(ctx: Context, source_id: str) -> str:
+    """Copy one company of another account (an item id from
+    `list_company_clone_sources`) into this account: its scrape settings only, no jobs or
+    notes. A name this account already has gives a 409."""
+    return await _post(ctx, "/api/companies/clone", source_id=source_id)
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+async def test_search(ctx: Context, search_id: str) -> str:
+    """Try a search without saving jobs. Keyword searches answer with the results; other
+    modes answer {run_id}: read the results with `get_search_test_result`. An Apify test
+    is a paid run (small cap; see `list_apify_boards`)."""
+    return await _request(ctx, "POST", f"/api/searches/{search_id}/test")
+
+
+@_read_tool
+async def get_search_test_result(ctx: Context, run_id: str) -> str:
+    """The result of a background `test_search`; {status: "running"} until it ends."""
+    return await _get(ctx, f"/api/searches/test-result/{run_id}")
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+async def test_company_scrape(ctx: Context, company_id: str) -> str:
+    """Scrape one company's career pages now and show what it finds, without saving
+    anything. Can take a minute."""
+    return await _request(ctx, "POST", f"/api/companies/{company_id}/test-scrape")
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+async def import_yc_companies(ctx: Context, limit: int = 30, activate: bool = False) -> str:
+    """Add up to `limit` (1-100) hiring Y Combinator startups that have a public job board
+    to this account's companies, paused unless `activate`. Runs in the background: the
+    reply has `run_id` for `get_run`."""
+    return await _request(ctx, "POST", "/api/companies/import-yc",
+                          params={"limit": limit, "activate": activate})
+
+
+@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
+async def bulk_activate_companies(ctx: Context, active: bool,
+                                  tiers: Optional[list[str]] = None) -> str:
+    """Turn the scrapes of many companies on (`active=true`) or off. `tiers` limits it to
+    those tiers (numbers as text, `none` = no tier); without it, every company. Reply:
+    {updated, active}."""
+    return await _post(ctx, "/api/companies/bulk-activate", active=active, tiers=tiers)
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+async def run_all_scrapes(ctx: Context) -> str:
+    """Run every active search and company scrape of this account now, then score the new
+    jobs. Reply: {run_id}; follow it with `get_run` or `list_active_runs`."""
+    return await _request(ctx, "POST", "/api/scrape/run-all")
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+async def backfill_descriptions(ctx: Context) -> str:
+    """Fetch the description of each new, saved or applied job that has none. Reply:
+    {run_id}."""
+    return await _request(ctx, "POST", "/api/jobs/backfill-descriptions")
+
+
+# ── Applications ─────────────────────────────────────────────────────────────
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
+async def bulk_update_applications(ctx: Context, application_ids: list[str],
+                                   status: Literal["applied", "interview", "offer", "rejected"]) -> str:
+    """Move many applications to one `status`. Rows already in it are skipped. Reply:
+    {updated, skipped, not_found}."""
+    return await _post(ctx, "/api/applications/bulk-update", ids=application_ids, status=status)
+
+
+# ── Hiring posts (the Emails screen) ─────────────────────────────────────────
+
+@_read_tool
+async def list_hiring_posts(ctx: Context, status: Optional[str] = None, q: Optional[str] = None,
+                            fresh: bool = False, limit: int = 50, offset: int = 0) -> str:
+    """LinkedIn "we're hiring" posts saved for this account, newest first, with counts by
+    status. `status`: `new`, `emailed`, `skipped` (comma-separated); `q` searches company,
+    poster and text; `fresh` keeps posts under a day old."""
+    return await _get(ctx, "/api/hiring-posts", status=status, q=q, fresh=fresh,
+                      limit=limit, offset=offset)
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
+async def add_hiring_post(ctx: Context, post_url: str, text: str, summary: Optional[str] = None,
+                          author_name: Optional[str] = None, author_title: Optional[str] = None,
+                          author_url: Optional[str] = None, company: Optional[str] = None,
+                          email: Optional[str] = None, roles: Optional[list[str]] = None,
+                          location: Optional[str] = None, posted_hours_ago: Optional[float] = None,
+                          likes: Optional[int] = None, comments: Optional[int] = None) -> str:
+    """Save a LinkedIn hiring post for the user to email the poster. The same `post_url`
+    again updates that post (blanks never wipe a value)."""
+    return await _post(ctx, "/api/hiring-posts", post_url=post_url, text=text, summary=summary,
+                       author_name=author_name, author_title=author_title, author_url=author_url,
+                       company=company, email=email, roles=roles, location=location,
+                       posted_hours_ago=posted_hours_ago, likes=likes, comments=comments)
+
+
+@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
+async def update_hiring_post(ctx: Context, post_id: str, updates: dict) -> str:
+    """Change fields of one hiring post, such as `status` (`new`, `emailed` after the user
+    really wrote, `skipped`), `summary` or `email`. A blank clears a field."""
+    if not updates:
+        raise ToolError("Give at least one field in updates")
+    return await _request(ctx, "PATCH", f"/api/hiring-posts/{post_id}", body=updates)
 
 
 # ── ASGI endpoint ────────────────────────────────────────────────────────────

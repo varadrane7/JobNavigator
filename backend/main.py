@@ -232,7 +232,68 @@ def _secret_eq(given, expected) -> bool:
 
 @app.middleware("http")
 async def api_key_auth(request: Request, call_next):
-    return await _api_key_auth(request, call_next)
+    resp = await _api_key_auth(request, call_next)
+    if resp.status_code == 401 and request.url.path == _API_MCP and "www-authenticate" not in resp.headers:
+        # RFC 9728: tells an MCP client (claude.ai) where to sign in for /api/mcp.
+        from backend.connector import oauth as _oauth
+        resp.headers["WWW-Authenticate"] = f'Bearer resource_metadata="{_oauth.api_resource_metadata_url(request)}"'
+    return resp
+
+
+# ── Connector bearer tokens on /api/mcp ──────────────────────────────────────
+# claude.ai signs in through the connector's OAuth (backend/connector) and sends its access
+# token as `Authorization: Bearer`. It opens /api/mcp as the token's account, and the tool's
+# own in-process REST calls when they carry the per-process secret (tokens.INTERNAL_HEADER),
+# never the REST API from outside. A read token may only read: its tool calls may send GETs
+# and the few POSTs that change nothing.
+_API_MCP = "/api/mcp"
+_READ_SCOPE_POSTS = frozenset({"/api/auth/download-link", "/api/settings/apify/check"})
+
+
+def _connector_bearer(request: Request) -> str:
+    scheme, _, value = (request.headers.get("authorization") or "").partition(" ")
+    return value.strip() if scheme.lower() == "bearer" else ""
+
+
+def _connector_access_sync(token: str):
+    from backend.connector import tokens as _ctokens
+    db = SessionLocal()
+    try:
+        account, scope = _ctokens.access(db, token)
+        if account is not None:
+            acct_auth.touch_last_active(db, account["id"])
+        return account, scope
+    except _PoolTimeout:
+        return "busy", None
+    finally:
+        db.close()
+
+
+async def _connector_bearer_auth(request: Request, call_next, token: str, internal: bool):
+    account, scope = await run_in_threadpool(_connector_access_sync, token)
+    if account == "busy":
+        return _pool_busy_response()
+    if account is None:
+        from backend.connector import oauth as _oauth
+        return JSONResponse(status_code=401, content={"detail": "The token is expired or was revoked"}, headers={
+            "WWW-Authenticate": f'Bearer resource_metadata="{_oauth.api_resource_metadata_url(request)}", '
+                                'error="invalid_token"'})
+    if (internal and scope != "write" and request.method not in ("GET", "HEAD")
+            and not (request.method == "POST" and request.url.path in _READ_SCOPE_POSTS)):
+        return JSONResponse(status_code=403, content={"detail": "read_only_token"})
+    request.state.account_id = account["id"]
+    request.state.owner_unlocked_until = 0
+    request.state.owner_unlock_id = None
+    # One verified person, like an OIDC browser: it can never switch to another account.
+    request.state.oidc_session = True
+    oidc_token = acct_auth.oidc_session.set(True)
+    try:
+        with use_account(account["id"]), owner_unlocked(False):
+            resp = await call_next(request)
+    finally:
+        acct_auth.oidc_session.reset(oidc_token)
+    resp.headers[acct_auth.ACCOUNT_HEADER] = str(account["id"])
+    return resp
 
 
 async def _as_owner(request: Request, call_next):
@@ -267,6 +328,14 @@ async def _api_key_auth(request: Request, call_next):
         request.state.owner_unlock_id = None
         with use_account(acc["id"]):
             return await call_next(request)
+
+    # A connector bearer token (OAuth from claude.ai) on /api/mcp and its tools' own calls.
+    bearer = _connector_bearer(request)
+    if bearer and not request.headers.get("X-API-Key") and not request.headers.get(acct_auth.TOKEN_HEADER):
+        from backend.connector import tokens as _ctokens
+        internal = _ctokens.is_internal(request.headers.get(_ctokens.INTERNAL_HEADER))
+        if path == _API_MCP or internal:
+            return await _connector_bearer_auth(request, call_next, bearer, internal)
 
     # Accept either X-API-Key header (API clients, extension) OR jn_session cookie (browser)
     header_key = request.headers.get("X-API-Key", "")

@@ -1,6 +1,7 @@
 """The OAuth 2.1 authorization server a hosted MCP client (claude.ai) signs in through.
 
     GET  /.well-known/oauth-protected-resource[/mcp]   RFC 9728: where /mcp's tokens come from
+    GET  /.well-known/oauth-protected-resource/api/mcp the same for /api/mcp (backend/mcp_server.py)
     GET  /.well-known/oauth-authorization-server       RFC 8414
     POST /oauth/register                               RFC 7591, public clients only
     GET  /oauth/authorize                              consent page for the signed-in dashboard account
@@ -57,16 +58,34 @@ def resource_metadata_url(request: Request) -> str:
     return tokens.public_base(request) + "/.well-known/oauth-protected-resource/mcp"
 
 
+API_MCP = "/api/mcp"
+
+
+def api_resource_metadata_url(request: Request) -> str:
+    return tokens.public_base(request) + "/.well-known/oauth-protected-resource" + API_MCP
+
+
+def _resource(request: Request, path: str) -> dict:
+    base = tokens.public_base(request)
+    return {"resource": base + path, "authorization_servers": [base], "scopes_supported": list(tokens.SCOPES),
+            "bearer_methods_supported": ["header"], "resource_name": "JobNavigator"}
+
+
 @router.get("/.well-known/oauth-protected-resource", include_in_schema=False)
 @router.get("/.well-known/oauth-protected-resource/mcp", include_in_schema=False)
 def protected_resource(request: Request):
-    base = tokens.public_base(request)
-    return {"resource": base + "/mcp", "authorization_servers": [base], "scopes_supported": list(tokens.SCOPES),
-            "bearer_methods_supported": ["header"], "resource_name": "JobNavigator"}
+    return _resource(request, "/mcp")
+
+
+@router.get("/.well-known/oauth-protected-resource" + API_MCP, include_in_schema=False)
+def api_protected_resource(request: Request):
+    """The full tool set (backend/mcp_server.py): same sign-in, same tokens as /mcp."""
+    return _resource(request, API_MCP)
 
 
 @router.get("/.well-known/oauth-authorization-server", include_in_schema=False)
 @router.get("/.well-known/oauth-authorization-server/mcp", include_in_schema=False)
+@router.get("/.well-known/oauth-authorization-server" + API_MCP, include_in_schema=False)
 def authorization_server(request: Request):
     base = tokens.public_base(request)
     return {"issuer": base, "authorization_endpoint": base + "/oauth/authorize",
@@ -232,10 +251,11 @@ def _authorize_get(request: Request):
         return _page(
             f"<h1>Let {html.escape(client.get('n') or 'this app')} use your JobNavigator?</h1>"
             f"<p>Account <b>{html.escape(account.get('name') or 'you')}</b>. It will be able to read your jobs, "
-            "applications, résumés, profile and leads.</p>"
+            "applications, résumés, profile, searches, companies, settings and leads.</p>"
             f"<form method='post' action='/oauth/authorize'>{hidden}"
-            f"<label><input type='checkbox' name='write' value='1' {write}><span>Also let it update leads and "
-            "applications <span class='dim'>(status, notes, drafts, new leads)</span></span></label>"
+            f"<label><input type='checkbox' name='write' value='1' {write}><span>Also let it make changes "
+            "<span class='dim'>(leads, applications, searches, companies, résumés, settings; start scrapes)</span>"
+            "</span></label>"
             f"<p class='dim'>You will be sent back to <code>{host}</code>. Remove access any time in "
             "Settings › Connector.</p><div class='row'><button class='go' name='decision' value='allow'>Allow"
             "</button><button name='decision' value='deny'>Cancel</button></div></form>")

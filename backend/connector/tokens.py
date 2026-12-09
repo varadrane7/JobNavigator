@@ -4,9 +4,11 @@ Every value the connector hands out is `sign_cookie(install secret, payload)`, t
 its kind ("k"). An account's tokens die together when it bumps its revocation counter
 ("g", the `connector_epoch` setting), changes its PIN ("p") or is removed.
 
-A connector token is not an account API token: it opens the tools in tools.py and nothing
-else, and an account API token does not open /mcp.
+A connector token is not an account API token: it opens the tools in tools.py (at /mcp) and
+the tools of backend/mcp_server.py (at /api/mcp, see `access`) and nothing else; an account
+API token does not open /mcp.
 """
+import hmac
 import os
 import secrets
 import time
@@ -84,6 +86,28 @@ def account_of(db, payload: Optional[dict]) -> Optional[dict]:
     if payload.get("g") != epoch(db, acc["id"]):
         return None
     return acc
+
+
+def access(db, token) -> tuple:
+    """(account, scope) of a valid access token, else (None, None)."""
+    payload = read(db, KIND_ACCESS, token)
+    account = account_of(db, payload)
+    if account is None:
+        return None, None
+    return account, ("write" if payload.get("s") == "write" else "read")
+
+
+# ── /api/mcp: a tool's own REST calls ────────────────────────────────────────
+# The tools of backend/mcp_server.py call the REST API in-process with the caller's
+# credentials. A connector token opens those calls only when they carry this per-process
+# secret (it never leaves the process), so the token stays a key to the MCP tools and
+# does not open the REST API from outside.
+INTERNAL_HEADER = "x-jn-mcp-internal"
+INTERNAL_KEY = secrets.token_urlsafe(32)
+
+
+def is_internal(value) -> bool:
+    return isinstance(value, str) and hmac.compare_digest(value.encode(), INTERNAL_KEY.encode())
 
 
 def make_access(db, account: dict, scope: str, client: str, ttl: int = ACCESS_SECONDS) -> str:
