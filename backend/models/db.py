@@ -544,6 +544,10 @@ class Job(AccountScoped, Base):
     curated_on = Column(Date, nullable=True, index=True)
     curated_rank = Column(Integer, nullable=True)
     curation = Column(JSON, nullable=True)
+    # Keyword (ATS) coverage of the posting against the persona's point bank (analyzer/ats_check.py, no LLM):
+    # the percent, and {coverage_pct, matched, gaps, blockers, v: bank stamp}. Read by the apply list.
+    ats_coverage = Column(Integer, nullable=True)
+    ats_report = Column(JSON, nullable=True)
 
     # Computed in SQL without loading the deferred blob columns; .columns[0] reaches
     # the raw Column since .isnot on the deferred() property itself yields NotImplemented.

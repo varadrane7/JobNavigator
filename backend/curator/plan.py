@@ -3,7 +3,8 @@
 nag.send_nag).
 
 Morning plan (09:00): today's apply list (status new, posted in the last 48 hours, then up to 7 days when too
-few, in the US, fit at or above `fit_score_threshold`, best fit then freshest, at most 3 per company,
+few, in the US, fit at or above `fit_score_threshold`, keyword coverage at or above `ats_min_coverage`, best
+fit and coverage blend then freshest, at most 3 per company,
 `nag_apply_target` of them), each with its sponsor
 record and the base résumé of its lane; follow-ups due (Muse's leads, Varad's application emails); open
 asks; outreach tasks waiting for Muse. On Sundays, a line asking for the weekly review with Claude.
@@ -16,7 +17,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import case, func
+from sqlalchemy import case, func, or_
 
 from backend.models.db import Application, Contact, Job, Resume
 from backend.tz import day_start, local_today
@@ -96,8 +97,16 @@ def _company_counts(db) -> dict:
     return out
 
 
+def pick_score():
+    """SQL: the apply list's rank, half fit and half keyword coverage (analyzer/ats_check.py); fit alone when the
+    job has no coverage (no description, or not checked yet)."""
+    return case((Job.ats_coverage.is_(None), Job.best_cv_score),
+                else_=0.5 * Job.best_cv_score + 0.5 * Job.ats_coverage)
+
+
 def apply_list_rows(db, limit: Optional[int] = None, now: Optional[datetime] = None) -> list:
-    """Today's apply list as (job, older) pairs: new, US, fit at or above the threshold; best fit, then freshest.
+    """Today's apply list as (job, older) pairs: new, US, fit at or above the threshold, keyword coverage at or
+    above `ats_min_coverage` (a job with no coverage passes); best pick_score (fit and coverage), then freshest.
     Jobs posted in the last FRESH_HOURS come first; when fewer than `limit` remain, the rest is filled with jobs
     posted up to OLDER_DAYS ago (same filters and order, `older` True), after the fresh ones.
     Postings a visa holder cannot take (no sponsorship, citizenship or clearance required) are left out (course
@@ -109,6 +118,7 @@ def apply_list_rows(db, limit: Optional[int] = None, now: Optional[datetime] = N
     from backend.curator.scoring import jd_blocker
     now = now or datetime.now(timezone.utc)
     threshold = _int_setting(db, "fit_score_threshold", 60)
+    min_cov = _int_setting(db, "ats_min_coverage", 35)
     limit = limit or _int_setting(db, "nag_apply_target", 15)
     posted = func.coalesce(Job.posted_at, Job.discovered_at)
     applied = _company_counts(db)
@@ -119,10 +129,11 @@ def apply_list_rows(db, limit: Optional[int] = None, now: Optional[datetime] = N
         if len(out) >= limit:
             break
         q = db.query(Job).filter(Job.status == "new", Job.loc_country == "US", posted >= lo,
-                                 Job.best_cv_score >= threshold)
+                                 Job.best_cv_score >= threshold,
+                                 or_(Job.ats_coverage.is_(None), Job.ats_coverage >= min_cov))
         if hi is not None:
             q = q.filter(posted < hi)
-        rows = (q.order_by(case((Job.h1b_verdict == "unlikely", 1), else_=0), Job.best_cv_score.desc(), posted.desc())
+        rows = (q.order_by(case((Job.h1b_verdict == "unlikely", 1), else_=0), pick_score().desc(), posted.desc())
                 .limit(limit * 6).all())
         for j in rows:
             if len(out) >= limit:
@@ -161,14 +172,18 @@ def _age(job: Job, now: datetime) -> str:
 def job_line(job: Job, resumes: dict, now: datetime, older: bool = False) -> str:
     ln = lane(job)
     base = resumes.get(ln)
-    score = f"{round(job.best_cv_score)}" if job.best_cv_score is not None else "?"
+    score = f"fit {round(job.best_cv_score)}" if job.best_cv_score is not None else "fit ?"
+    if job.ats_coverage is not None:
+        score += f" · kw {job.ats_coverage}%"
+    blockers = (job.ats_report.get("blockers") or [])[:3] if isinstance(job.ats_report, dict) else []
     e = lambda s: html.escape(str(s or ""), quote=False)
     url = job.apply_url or job.url
     head = f"<b>{e(job.company)}</b> · {e(job.title)}"
     if url:
         head = f'<a href="{html.escape(url, quote=True)}">{e(job.company)} · {e(job.title)}</a>'
     return (f"{head}\n    {score} · {_age(job, now)}{' <i>older</i>' if older else ''} · {sponsor_flag(job)} · {ln} → "
-            f"{e(base) if base else '<i>no ' + e(ln) + ' base yet</i>'}")
+            f"{e(base) if base else '<i>no ' + e(ln) + ' base yet</i>'}"
+            + (f"\n    ⚠ needs {e(', '.join(blockers))}" if blockers else ""))
 
 
 def _counts(db, today: date) -> dict:
@@ -197,7 +212,8 @@ def morning_plan(db, today: Optional[date] = None, now: Optional[datetime] = Non
     lines = [f"☀️ <b>Plan · {today.strftime('%a %b %d')}</b>"]
     count = f"{len(jobs) - n_older} fresh" + (f" + {n_older} older" if n_older else "")
     lines.append(f"\n<b>Apply today</b> ({count}, target {target}): new, under {FRESH_HOURS}h (then up to "
-                 f"{OLDER_DAYS}d), US, fit ≥ {_int_setting(db, 'fit_score_threshold', 60)}")
+                 f"{OLDER_DAYS}d), US, fit ≥ {_int_setting(db, 'fit_score_threshold', 60)}, "
+                 f"kw ≥ {_int_setting(db, 'ats_min_coverage', 35)}%")
     if jobs:
         lines += [f"{i}. {job_line(j, resumes, now, o)}" for i, (j, o) in enumerate(rows, 1)]
     else:

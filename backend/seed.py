@@ -36,6 +36,7 @@ def contacted_on_backfill_sql(dialect: str = "postgresql") -> str:
 
 DEFAULT_SETTINGS = {
     "fit_score_threshold": ("60", "Minimum fit score to trigger Telegram alert"),
+    "ats_min_coverage": ("35", "Minimum keyword coverage (percent of the posting's tech terms the point bank covers) for the apply list"),
     "scrape_interval_minutes": ("60", "How often the job checker runs"),    "email_check_interval_minutes": ("30", "How often Gmail is polled"),
     "telegram_enabled": ("false", "Toggle all Telegram notifications on/off"),
     "digest_cron": ("0 8 * * *", "Daily digest cron (min hour day month dow). Empty = disabled"),
@@ -829,6 +830,9 @@ def run_migrations(db):
         "CREATE INDEX IF NOT EXISTS ix_jobs_acct_role_hash ON jobs (account_id, role_hash)",
         # 3.2: postings missing from full company scrapes (missing_postings.py)
         "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS missed_scrapes INTEGER",
+        # keyword (ATS) coverage against the point bank (analyzer/ats_check.py)
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS ats_coverage INTEGER",
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS ats_report JSON",
         "ALTER TABLE companies ADD COLUMN IF NOT EXISTS board_signature VARCHAR(64)",
         "ALTER TABLE companies ADD COLUMN IF NOT EXISTS board_count INTEGER",
         # an email ask's ready draft (curator/mailer.py): to, cc, subject, body, attachments (résumé ids)

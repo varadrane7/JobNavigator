@@ -613,6 +613,23 @@ async def analyze_unscored_jobs(status: str = "saved"):
         await _analyze_unscored_jobs(status, attempted)
     finally:
         _sweep_claims.difference_update(attempted)
+    await asyncio.to_thread(_refresh_ats)
+
+
+def _refresh_ats():
+    """Keyword coverage (analyzer/ats_check.py, no LLM) for the account's new/saved jobs that lack it or were
+    checked against an older point bank. Runs after each scoring pass, so new jobs get it after a scrape."""
+    db = SessionLocal()
+    try:
+        from backend.analyzer import ats_check
+        n = ats_check.refresh_jobs(db)
+        if n:
+            logger.info(f"Keyword coverage computed for {n} jobs")
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Keyword coverage refresh failed: {e}")
+    finally:
+        db.close()
 
 
 # QA V-05: an account without base résumés is a normal state (a member that copied

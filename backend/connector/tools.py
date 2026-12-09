@@ -134,6 +134,7 @@ def _job_row(job: Job) -> dict:
     return {"id": str(job.id), "no": job.short_id, "company": job.company, "title": job.title,
             "location": job.location, "pay": _pay(job),
             "fit": round(job.best_cv_score) if job.best_cv_score is not None else None,
+            "kw": job.ats_coverage,
             "status": job.status, "h1b": job.h1b_verdict, "posted": _day(job.posted_at or job.discovered_at),
             "everify": _everify_of(job)}
 
@@ -386,6 +387,8 @@ def get_job(db, args):
         "fit_summary": report.get("summary") if isinstance(report.get("summary"), str) else None,
         "curation": (job.curation or {}).get("reason") if isinstance(job.curation, dict) else None,
         "application": [{"id": str(a.id), "status": a.status} for a in (job.applications or [])],
+        "keywords": ({k: job.ats_report.get(k) for k in ("matched", "gaps", "blockers")}
+                     if isinstance(job.ats_report, dict) else None),
     })
     if args.get("description", True):
         out["description"] = text[:DESCRIPTION_CHARS]
@@ -896,7 +899,8 @@ TOOLS: tuple[Tool, ...] = (
          "email heard, and its job; at interview also interview_prep_prompt, the prompt that builds the interview "
          "docs.", _schema({"application_id": {"type": "string"}}, ["application_id"]),
          get_application, title="Application details"),
-    Tool("search_jobs", "Jobs in the feed as short rows, best résumé fit first (sort: newest for most recent). "
+    Tool("search_jobs", "Jobs in the feed as short rows, best résumé fit first (sort: newest for most recent); kw is "
+         "the keyword coverage, the percent of the posting's tech terms the point bank covers. "
          "Filter by company or title text, location text, minimum fit score (0-100), status (new, saved, applied, "
          "skip) or the last N days.",
          _schema({"query": {"type": "string"}, "location": {"type": "string"},
@@ -904,6 +908,7 @@ TOOLS: tuple[Tool, ...] = (
                   "since_days": _SINCE, "sort": {"type": "string", "enum": ["fit", "newest"]}, "limit": _LIMIT}),
          search_jobs, title="Search jobs"),
     Tool("get_job", "One job in full, by id or by its dashboard number: the posting text, fit summary, visa note, "
+         "keywords (bank skills it names, tech terms the bank lacks, and those in its requirements) "
          "and any application to it. Pass description=false to leave the posting text out.",
          _schema({"job_id": {"type": "string", "description": "An id from a list, or the job number"},
                   "description": {"type": "boolean"}}, ["job_id"]), get_job, title="Job details"),

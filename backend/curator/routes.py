@@ -139,7 +139,7 @@ def plan_today(more: int = 0, db: Session = Depends(get_db)):
     for j, older in (plan.apply_list_rows(db, left, now=now) if left else []):
         ln = plan.lane(j)
         jobs.append({"id": str(j.id), "short_id": j.short_id, "company": j.company, "title": j.title,
-                     "url": j.apply_url or j.url, "score": j.best_cv_score,
+                     "url": j.apply_url or j.url, "score": j.best_cv_score, "kw": j.ats_coverage,
                      "posted_at": (j.posted_at or j.discovered_at).isoformat() if (j.posted_at or j.discovered_at) else None,
                      "h1b_verdict": j.h1b_verdict, "h1b_lca_count": j.h1b_company_lca_count,
                      "sponsor": plan.sponsor_flag(j), "lane": ln, "base_resume": resumes.get(ln),
