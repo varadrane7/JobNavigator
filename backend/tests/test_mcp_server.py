@@ -533,14 +533,14 @@ def test_pdf_link_for_both_documents(client, test_db):
 def test_get_settings_masks_every_secret(client, test_db):
     from backend.models.db import Setting
     test_db.add_all([Setting(key="jobright_password", value="hunter2-secret"),
-                     Setting(key="github_token", value="ghp_realtoken123")])
+                     Setting(key="claude_code_oauth_token", value="sk-ant-oat-real123")])
     test_db.commit()
     result = _call(client, "get_settings")
     raw = result["content"][0]["text"]
-    assert "hunter2-secret" not in raw and "ghp_realtoken123" not in raw
+    assert "hunter2-secret" not in raw and "sk-ant-oat-real123" not in raw
     out = _data(result)
     assert out["settings"]["jobright_password"]["value"] == "••••••"
-    assert out["settings"]["github_token"]["value"] == "••••••"
+    assert out["settings"]["claude_code_oauth_token"]["value"] == "••••••"
     assert out["settings"]["jobright_password"]["section"] == "jobright"
     assert out["settings"]["jobright_password"]["editable"] is True
     assert any(s["id"] == "models" for s in out["sections"])

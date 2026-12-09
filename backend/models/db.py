@@ -963,7 +963,7 @@ class Persona(AccountScoped, Base):
     resume_content = Column(JSON, default=dict)
     qa_bank = Column(JSON, default=list)
     # Who the user is to the people they network with (curator/scout.py): every project with what it
-    # shows, pitch, affinities (schools, past employers), asks, visa note. Projects sync from GitHub.
+    # shows, pitch, affinities (schools, past employers), asks, visa note. Projects are kept by hand or over MCP.
     networking = Column(JSON, default=dict)
     # Approved résumé wordings for pick-only tailoring (analyzer/pick_tailor.py): {points: [{id, entry,
     # wordings: [{id, text, lanes, keywords}]}], summaries: [{id, lanes, text}], skills_inventory, do_not_claim}.

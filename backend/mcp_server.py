@@ -870,7 +870,7 @@ async def scrape_company(ctx: Context, company_id: str) -> str:
 # ── Settings, models and keys ────────────────────────────────────────────────
 
 def _settings_secret(key: str) -> bool:
-    """The API's own redaction list, plus any other token or cookie (github_token)."""
+    """The API's own redaction list, plus any other token or cookie."""
     from backend.api.routes_settings import _is_secret
     return _is_secret(key) or key.endswith(("_token", "_cookie", "_cookies"))
 

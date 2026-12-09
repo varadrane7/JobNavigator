@@ -476,12 +476,6 @@ def linkedin_usage():
     return li_budget.status()
 
 
-@router.post("/persona/networking/sync", summary="Refresh the persona's projects from GitHub")
-async def persona_sync(force: bool = False):
-    from backend.curator.projects_sync import sync_projects
-    return await sync_projects(force=force)
-
-
 class DraftIn(BaseModel):
     stage: str = "after_acceptance"       # after_acceptance | follow_up
 

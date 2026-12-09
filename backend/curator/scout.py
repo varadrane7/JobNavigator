@@ -26,7 +26,9 @@ for its audience (curator/audience.py, curator/drafting.py) and validated agains
 import asyncio
 import logging
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+
+import httpx
 
 from backend.models.db import Contact, SessionLocal
 from backend.tz import local_today
@@ -174,6 +176,74 @@ async def score_lead(c: dict, brief: str, drafts: bool = True) -> dict | None:
             "project_ref": (out.get("project") or "")[:120] or None}
 
 
+# ── Networking profile ───────────────────────────────────────────────────────
+# personas.networking holds the projects the user (or an MCP client) keeps by hand; the blog's RSS
+# feed (networking.blog_rss) adds the latest posts as `writing`, refreshed weekly by the scout.
+
+async def blog_posts(client: httpx.AsyncClient, rss: str, limit: int = 8) -> list[dict]:
+    try:
+        r = await client.get(rss, headers={"User-Agent": "JobNavigator"}, follow_redirects=True)
+        r.raise_for_status()
+    except httpx.HTTPError as e:
+        logger.info(f"blog feed {rss}: {e}")
+        return []
+    posts = []
+    for item in re.findall(r"<(?:item|entry)\b.*?</(?:item|entry)>", r.text, re.S)[:limit]:
+        title = re.search(r"<title[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", item, re.S)
+        link = re.search(r"<link[^>]*?(?:href=\"([^\"]+)\"[^>]*/?>|>(.*?)</link>)", item, re.S)
+        if title:
+            posts.append({"title": title.group(1).strip(),
+                          "url": (link.group(1) or link.group(2) or "").strip() if link else None})
+    return posts
+
+
+async def refresh_writing_from_rss(rss: str) -> int:
+    """Store the feed's latest posts as the persona's `writing`; returns how many."""
+    from sqlalchemy.orm.attributes import flag_modified
+    from backend.accounts.owned import get_persona
+    async with httpx.AsyncClient(timeout=30) as client:
+        posts = await blog_posts(client, rss)
+    db = SessionLocal()
+    try:
+        p = get_persona(db)
+        net = dict(p.networking or {})
+        if posts:
+            net["writing"] = posts
+        net["writing_synced_at"] = datetime.now(timezone.utc).isoformat()
+        p.networking = net
+        flag_modified(p, "networking")
+        db.commit()
+    finally:
+        db.close()
+    return len(posts)
+
+
+def networking_brief(net: dict, limit: int = 12) -> str:
+    """The networking profile as text for the scout's prompts: pitch, asks, affinities, projects."""
+    if not net:
+        return ""
+    lines = []
+    for key, label in (("pitch", "Pitch"), ("visa_note", "Work authorization"), ("asks", "Asks"),
+                       ("target_roles", "Target roles"), ("target_domains", "Target domains"),
+                       ("affinities", "Affinities"), ("talking_points", "Talking points")):
+        v = net.get(key)
+        if isinstance(v, list):
+            v = "; ".join(str(x) for x in v if x)
+        if v:
+            lines.append(f"{label}: {v}")
+    shown = [x for x in net.get("projects") or [] if isinstance(x, dict) and not x.get("hidden")][:limit]
+    if shown:
+        lines.append("Projects:")
+        for x in shown:
+            stack = ", ".join(x.get("stack") or [])[:80]
+            lines.append(f"- {x.get('name')}: {x.get('one_liner') or ''}"
+                         + (f" ({stack})" if stack else "") + (f" [{x.get('url')}]" if x.get("url") else ""))
+    posts = net.get("writing") or []
+    if posts:
+        lines.append("Writing: " + "; ".join(f"{w.get('title')}" for w in posts[:4] if w.get("title")))
+    return "\n".join(lines)
+
+
 def _known_urls(db) -> set:
     return {u for (u,) in db.query(Contact.linkedin_url).filter(Contact.linkedin_url.isnot(None)).all()}
 
@@ -181,7 +251,6 @@ def _known_urls(db) -> set:
 def _profile() -> tuple[str, dict, dict]:
     """(brief for prompts, networking profile, persona contact)."""
     from backend.accounts.owned import get_persona
-    from backend.curator.projects_sync import networking_brief
     from backend.curator.run import _me
     _name, resume_brief, contact = _me()
     db = SessionLocal()
@@ -235,18 +304,18 @@ def li_queries(li_people: list, aff) -> list:
     return out
 
 
-async def run_network_scout(sync_projects: bool = True) -> dict:
+async def run_network_scout(refresh_writing: bool = True) -> dict:
     """One scout run for the current account; returns counts for the run summary."""
     from backend.curator import li_budget
     from backend.curator.run import _settings
     li_budget.begin_scout(await asyncio.to_thread(lambda: _settings()["runs_per_day"]))
     try:
-        return await _run_network_scout(sync_projects)
+        return await _run_network_scout(refresh_writing)
     finally:
         li_budget.end_run()
 
 
-async def _run_network_scout(sync_projects: bool) -> dict:
+async def _run_network_scout(refresh_writing: bool) -> dict:
     from backend.curator import llm
     from backend.curator.linkedin_people import LinkedInPeople
     from backend.curator import li_budget
@@ -262,18 +331,15 @@ async def _run_network_scout(sync_projects: bool) -> dict:
         return summary
 
     brief, net, contact = _profile()
-    if sync_projects and (net.get("github_user") or net.get("projects")):
-        from datetime import datetime, timezone
-        synced = net.get("projects_synced_at")
-        stale = not synced or datetime.fromisoformat(synced) < datetime.now(timezone.utc) - timedelta(days=7)
-        if stale and net.get("github_user"):
+    if refresh_writing and net.get("blog_rss"):
+        synced = net.get("writing_synced_at") or net.get("projects_synced_at")
+        if not synced or datetime.fromisoformat(synced) < datetime.now(timezone.utc) - timedelta(days=7):
             try:
-                from backend.curator.projects_sync import sync_projects as _sync
-                await _sync()
+                await refresh_writing_from_rss(net["blog_rss"])
                 brief, net, contact = _profile()
             except Exception as e:
-                logger.warning(f"scout: project sync failed: {e}")
-                summary["errors"].append(f"project sync: {e}")
+                logger.warning(f"scout: blog feed refresh failed: {e}")
+                summary["errors"].append(f"blog feed: {e}")
     if not brief.strip():
         summary["errors"].append("no persona or résumé to scout from")
         return summary

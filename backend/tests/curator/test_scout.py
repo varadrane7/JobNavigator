@@ -1,4 +1,4 @@
-"""The lead scout (curator/scout.py) and the persona project sync (curator/projects_sync.py):
+"""The lead scout (curator/scout.py) and its networking profile brief:
 who a search result or a post turns into, what is searched for, follow-ups, and a whole run with
 LinkedIn and the model replaced."""
 from datetime import timedelta
@@ -8,12 +8,11 @@ import pytest
 from backend.models.db import Contact, Persona, Resume, Setting
 from backend.tz import local_today
 
-NET = {"pitch": "Backend engineer who ships LLM systems", "github_user": "someone",
+NET = {"pitch": "Backend engineer who ships LLM systems",
        "target_roles": ["backend engineer"], "affinities": ["NJIT"],
        "projects": [{"name": "LazyCurl", "one_liner": "Terminal UI for HTTP APIs", "stack": ["Go"],
                      "domains": ["devtools"], "url": "https://github.com/x/lazycurl"},
-                    {"name": "dotfiles", "hidden": True, "domains": ["homelab"]}],
-       "projects_synced_at": "2999-01-01T00:00:00+00:00"}
+                    {"name": "dotfiles", "hidden": True, "domains": ["homelab"]}]}
 
 
 def test_company_from_headline():
@@ -79,29 +78,19 @@ async def test_run_saves_scored_leads_once(test_db, monkeypatch):
     monkeypatch.setattr("backend.curator.llm.ask_json", fake_ask_json)
     monkeypatch.setattr(li_budget, "available", lambda which: True)
 
-    s = await scout.run_network_scout(sync_projects=False)
+    s = await scout.run_network_scout(refresh_writing=False)
     assert s["saved"] == 2 and not s["errors"]
     rows = {c.name: c for c in test_db.query(Contact).all()}
     assert set(rows) == {"Bob Lee", "Amy Wu"}
     assert rows["Bob Lee"].lead_kind == "hiring_post" and rows["Bob Lee"].degree == 2 and rows["Bob Lee"].score == 90
     assert rows["Amy Wu"].project_ref == "LazyCurl" and rows["Amy Wu"].next_action_at == local_today()
     # a second run finds the same people and saves nobody twice
-    s2 = await scout.run_network_scout(sync_projects=False)
+    s2 = await scout.run_network_scout(refresh_writing=False)
     assert s2["saved"] == 0 and test_db.query(Contact).count() == 2
 
 
-def test_merge_project_keeps_user_edits_and_hides_dotfiles():
-    from backend.curator.projects_sync import merge_project
-    repo = {"name": "lazycurl", "html_url": "u", "pushed_at": "2026-01-01", "description": "TUI"}
-    edited = {"name": "lazycurl", "one_liner": "mine", "edited": True}
-    assert merge_project(edited, repo, {"one_liner": "theirs"}) is edited
-    out = merge_project(None, repo, {"one_liner": "A TUI", "stack": ["Go"], "trivial": False})
-    assert out["one_liner"] == "A TUI" and out["hidden"] is False and out["source"] == "github"
-    assert merge_project(None, {**repo, "name": "dotfiles"}, None)["hidden"] is True
-
-
 def test_networking_brief_lists_shown_projects():
-    from backend.curator.projects_sync import networking_brief
+    from backend.curator.scout import networking_brief
     b = networking_brief(NET)
     assert "Pitch: Backend engineer" in b and "LazyCurl" in b and "dotfiles" not in b
 
@@ -148,7 +137,7 @@ async def test_run_drafts_no_notes_and_loads_no_sender_facts_when_drafts_are_off
     monkeypatch.setattr("backend.curator.llm.ask", boom)
     monkeypatch.setattr("backend.curator.drafting.load_sender", boom)
     monkeypatch.setattr(li_budget, "available", lambda which: True)
-    s = await scout.run_network_scout(sync_projects=False)
+    s = await scout.run_network_scout(refresh_writing=False)
     assert s["saved"] == 1 and s["drafts"] == "off"
     row = test_db.query(Contact).one()
     assert row.note is None and row.audience == "hiring_manager" and not row.note_manual

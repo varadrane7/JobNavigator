@@ -155,10 +155,8 @@ function ColumnHead({ title, help }) {
 
 // ── Networking profile ─────────────────────────────────────────────────────
 // personas.networking: what the lead scout (backend/curator/scout.py) searches from and writes
-// outreach with. Projects sync from GitHub (POST /persona/networking/sync); an edited one-liner
-// marks the project `edited` so the sync never overwrites it.
+// outreach with. Projects are kept here by hand (or over MCP, update_persona).
 const NET_TEXT = [
-  ['github_user', 'GitHub user', 'Projects sync from this account’s repositories'],
   ['blog_rss', 'Blog RSS', 'Latest posts become talking points'],
   ['visa_note', 'Work authorization', 'Your current status and whether you will need sponsorship'],
 ]
@@ -170,22 +168,10 @@ const NET_LISTS = [
 ]
 const splitList = (v) => String(v || '').split(',').map((x) => x.trim()).filter(Boolean)
 
-function NetworkingCard({ net, open, onToggle, save, onSynced, pushToast }) {
-  const [syncing, setSyncing] = useState(false)
+function NetworkingCard({ net, open, onToggle, save }) {
   const projects = Array.isArray(net.projects) ? net.projects : []
   const set = (k, v) => { const next = { ...net }; if (v === '' || (Array.isArray(v) && !v.length)) delete next[k]; else next[k] = v; save(next) }
   const setProject = (i, patch) => save({ ...net, projects: projects.map((x, j) => (j === i ? { ...x, ...patch } : x)) })
-  const sync = async () => {
-    setSyncing(true)
-    try {
-      const { data } = await api.post('/persona/networking/sync', null, { params: { force: false } })
-      if (data?.error) pushToast({ kind: 'error', msg: data.error })
-      else pushToast({ kind: 'success', msg: `GitHub: ${data.repos} repositories, ${data.read} read, ${data.hidden} hidden` })
-      onSynced()
-    } catch (e) {
-      pushToast({ kind: 'error', msg: 'Sync failed' + (typeof e?.response?.data?.detail === 'string' ? ' — ' + e.response.data.detail : '') })
-    } finally { setSyncing(false) }
-  }
   const shown = projects.filter((x) => !x.hidden).length
   return (
     <Card style={{ padding: 0, display: 'flex', flexDirection: 'column' }}>
@@ -218,11 +204,8 @@ function NetworkingCard({ net, open, onToggle, save, onSynced, pushToast }) {
             placeholder="Things you can talk about: a hard bug, a benchmark result, a post" ariaLabel="Talking points" />
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Heading strong={600} size={13}>Projects</Heading>
-            <Helper size="xs">{net.projects_synced_at ? `synced ${new Date(net.projects_synced_at).toLocaleDateString()}` : 'not synced yet'}</Helper>
-            <Button size="xs" variant="secondary" busy={syncing} disabled={syncing} style={{ marginLeft: 'auto' }} onClick={sync}
-              title="Read every repository's README and summarise it (your edits are kept)">{syncing ? 'Syncing…' : 'Sync from GitHub'}</Button>
           </div>
-          {projects.length === 0 && <Helper size="xs">No projects yet: set the GitHub user and sync, or add one.</Helper>}
+          {projects.length === 0 && <Helper size="xs">No projects yet: add one.</Helper>}
           {projects.map((x, i) => (
             <div key={`${x.name}-${i}`} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, opacity: x.hidden ? 0.55 : 1 }}>
               <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
@@ -475,7 +458,7 @@ export default function Persona() {
             help="Details used to fill application forms: contact, work authorization, EEO answers, salary and reusable screener answers. Not used for résumés or scoring." />
           <div className="v2-scroll" style={{ flex: 1, overflow: 'auto', padding: '0 26px 24px', display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0 }}>
             <NetworkingCard net={p.networking || {}} open={groups.has('networking')} onToggle={() => toggleGroup('networking')}
-              save={(next) => saveNode('networking', next)} onSynced={loadPersona} pushToast={pushToast} />
+              save={(next) => saveNode('networking', next)} />
             {GROUPS.map(([id, title, fields]) => {
               const open = groups.has(id)
               const counted = fields.filter((f) => !f[4]?.uncounted)

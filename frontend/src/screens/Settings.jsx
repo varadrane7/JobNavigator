@@ -727,7 +727,6 @@ export default function Settings() {
         B('People · companies/day', 'Companies a day the US job lane looks up people at (alumni first, then recruiters; 2-3 LinkedIn loads each, inside the run\u2019s share). A company searched in the last 30 days is not searched again.', 'people_company_cap', { mono: true, int: true, w: '135px' }),
         B('Lead scout · people/day', 'New people the lead scout saves each morning (People screen), found from your persona, not today’s jobs.', 'scout_daily_leads', { mono: true, int: true, w: '135px' }),
         B('Lead scout · min score', 'Lowest score (0-100) a scouted person needs to be saved. Lower finds more people, and more noise.', 'scout_min_score', { mono: true, int: true, w: '135px' }),
-        B('GitHub token', 'Optional: lets the persona project sync read private repositories (read-only token).', 'github_token', { secret: true, mono: true, w: '340px' }),
         B('Mock session · searches/day', 'People and post searches per day on the mock LinkedIn session.', 'linkedin_mock_daily_cap', { mono: true, int: true, w: '135px' }),
         B('Main session · searches/day', 'Your own account: network (2nd/3rd) checks, and searches when the mock session is spent or throttled.', 'linkedin_main_daily_cap', { mono: true, int: true, w: '135px' }),
         B('Run split · weights', 'With two or more curator runs a day: how each session\u2019s daily cap is shared across the runs, as comma-separated weights (8,5 of 15 loads). Ignored with one run a day.', 'linkedin_run_split', { mono: true, w: '135px' }),

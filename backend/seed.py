@@ -109,7 +109,6 @@ DEFAULT_SETTINGS = {
     "outreach_count": ("20", "How many people to find each day for the curated jobs (founders, hiring managers, recruiters)"),
     "outreach_drafts_enabled": ("true", "Draft connection notes, cold emails and talking points for the people the curator and the network scout find. 'false' still finds and stores people but drafts nothing; drafts already written stay. Per profile."),
     "outreach_network_count": ("10", "How many decision makers to find each day at good companies, open role or not (job slots left unused add to this)"),
-    "github_token": ("", "GitHub token (read-only, repo scope) so the persona project sync sees private repositories. Empty = public repositories only"),
     "curate_max_years": ("5", "Drop a job whose posting asks for this many years of experience or more"),
     "curate_source_penalty": ("{}", "Share of the curator score a job loses for coming from a board that rarely answers, as JSON by source: {\"jobright\": 0.25}"),
     "curate_max_age_days": ("30", "A posting older than this many days is never picked, released or tracked"),
@@ -522,6 +521,7 @@ REMOVED_SETTING_KEYS = {
     "cv_tailor_prompt", "persona_tailor_prompt", "tailor_auto_quick_score",
     "cv_tailor_llm_provider", "cv_tailor_llm_model", "cv_tailor_llm_effort",
     "searxng_url", "people_searxng",       # SearXNG was removed: the live rows are deleted at startup
+    "github_token",                        # the GitHub project sync was removed (persona projects are edited by hand or over MCP)
 }
 
 # Settings the app writes at runtime but never seeds. PATCH /api/settings rejects
