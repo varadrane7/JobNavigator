@@ -197,3 +197,22 @@ BACKLOG.md
 MT-PLAN.md
 QA-PLAN.md
 qa-shots/
+
+# ── private / local-only ─────────────────────────────────────────────────────
+# Personal notes, course material and local planning files live in private notes Never commit it.
+.course/
+graphify-out/
+backend/autoapply_data/
+.env.*
+!.env.example
+# Claude Code runtime state
+**/.claude/scheduled_tasks.lock
+**/.claude/scheduled_tasks.json
+**/.claude/routines/.state/
+**/.claude/worktrees/
+**/.claude/checkpoints/
+**/.claude/mailbox/
+**/.claude/agent-registry.json
+**/.claude/agent-memory-local
+**/.claude/first-run
+**/.claude/assistant-daemon-state.json

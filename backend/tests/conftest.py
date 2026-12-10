@@ -50,6 +50,16 @@ def pytest_configure(config):
     )
 
 
+def pytest_collection_modifyitems(config, items):
+    """`live` tests hit the running stack or live Postgres: opt-in with JN_RUN_LIVE=1."""
+    if os.environ.get("JN_RUN_LIVE") == "1":
+        return
+    skip = pytest.mark.skip(reason="live test: set JN_RUN_LIVE=1 to run")
+    for item in items:
+        if item.get_closest_marker("live"):
+            item.add_marker(skip)
+
+
 # ── No network ───────────────────────────────────────────────────────────────
 # A test must not reach the internet: it made results depend on DNS and on live sites
 # (MyVisaJobs, h1bdata, OpenRouter, ...) and cost ~3 s a call. Name lookups and connects to

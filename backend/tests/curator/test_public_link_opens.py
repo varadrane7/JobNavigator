@@ -82,34 +82,34 @@ def test_a_stranger_is_announced_and_counted(api_client, test_db, fake_pdf, tele
 
 
 def test_an_owner_ipv4_open_is_logged_not_announced_or_counted(api_client, test_db, fake_pdf, telegram):
-    _owner_ips(test_db, ["203.0.113.51"])
+    _owner_ips(test_db, ["203.0.113.7"])
     link = _link(test_db)
-    _open(api_client, link, ip="203.0.113.51")
+    _open(api_client, link, ip="203.0.113.7")
     assert telegram == []
     ev = _events(test_db)[0]
     assert ev.is_owner is True
     assert public_links.describe(test_db, link)["opens"] == 0
     # the neighbour on the same /24 is not the owner (IPv4 matches exactly)
-    _open(api_client, link, ip="203.0.113.52")
+    _open(api_client, link, ip="203.0.113.8")
     assert len(telegram) == 1
 
 
 def test_an_owner_ipv6_matches_by_its_64(api_client, test_db, fake_pdf, telegram):
-    _owner_ips(test_db, ["2001:db8:4491:df00::/64"])
+    _owner_ips(test_db, ["2001:db8:0:1::/64"])
     link = _link(test_db)
-    _open(api_client, link, ip="2001:db8:4491:df00:1234:5678:9abc:def0")
+    _open(api_client, link, ip="2001:db8:0:1:1234:5678:9abc:def0")
     assert telegram == [] and _events(test_db)[0].is_owner is True
-    assert public_links.is_owner_ip(test_db, "2001:db8:4491:df00::1")
-    assert not public_links.is_owner_ip(test_db, "2001:db8:4491:df01::1")
+    assert public_links.is_owner_ip(test_db, "2001:db8:0:1::1")
+    assert not public_links.is_owner_ip(test_db, "2001:db8:0:2::1")
     # a single IPv6 address in the list widens to its /64
     _owner_ips(test_db, ["2001:db8:1:2::7"])
     assert public_links.is_owner_ip(test_db, "2001:db8:1:2:ffff::1")
 
 
 def test_cf_connecting_ip_wins_over_forwarded_for(api_client, test_db, fake_pdf, telegram):
-    _owner_ips(test_db, ["203.0.113.51"])
+    _owner_ips(test_db, ["203.0.113.7"])
     link = _link(test_db)
-    api_client.get(f"/r/{link.token}", headers={"user-agent": HUMAN_UA, "cf-connecting-ip": "203.0.113.51",
+    api_client.get(f"/r/{link.token}", headers={"user-agent": HUMAN_UA, "cf-connecting-ip": "203.0.113.7",
                                                 "x-forwarded-for": "203.0.113.9"})
     assert telegram == [] and _events(test_db)[0].is_owner is True
 
@@ -129,10 +129,10 @@ def test_a_learned_network_is_the_owner(api_client, test_db, fake_pdf, telegram)
 
 
 def test_a_hand_typed_owner_list_is_read(test_db):
-    put_setting(test_db, public_links.OWNER_IPS_KEY, "203.0.113.51, 2001:db8:4491:df00::/64", account_id=None)
+    put_setting(test_db, public_links.OWNER_IPS_KEY, "203.0.113.7, 2001:db8::/64", account_id=None)
     test_db.commit()
-    assert public_links.is_owner_ip(test_db, "203.0.113.51")
-    assert public_links.is_owner_ip(test_db, "2001:db8:4491:df00::9")
+    assert public_links.is_owner_ip(test_db, "203.0.113.7")
+    assert public_links.is_owner_ip(test_db, "2001:db8::9")
 
 
 def test_learned_networks_are_pruned_after_30_days(test_db):
@@ -206,9 +206,9 @@ def test_the_signed_in_owner_is_the_owner(api_client, test_db, fake_pdf, telegra
 
 
 def test_resume_tracer_stats_skip_owner_and_bot_opens(api_client, test_db, fake_pdf, telegram):
-    _owner_ips(test_db, ["203.0.113.51"])
+    _owner_ips(test_db, ["203.0.113.7"])
     link = _link(test_db)
-    _open(api_client, link, ip="203.0.113.51")
+    _open(api_client, link, ip="203.0.113.7")
     _open(api_client, link, ua="GPTBot/1.1", ip="198.51.100.1")
     _open(api_client, link, ip="203.0.113.9")
     stats = api_client.get(f"/api/resumes/{link.resume_id}/tracer-stats").json()
@@ -223,12 +223,12 @@ async def test_owner_requests_teach_the_network(monkeypatch, test_db):
     written = []
     monkeypatch.setattr(public_links, "learn_owner_ip", lambda db, ip, now=None: written.append(ip) or True)
     req = Request({"type": "http", "method": "GET", "path": "/api/jobs", "headers":
-                   [(b"x-forwarded-for", b"203.0.113.51, 10.0.0.1")], "client": ("172.18.0.5", 1234)})
+                   [(b"x-forwarded-for", b"8.8.8.8, 10.0.0.1")], "client": ("172.18.0.5", 1234)})
     await main._learn_owner_network(req)
-    assert written == ["203.0.113.51"]
-    public_links._learned_on["203.0.113.51"] = datetime.now(timezone.utc).date()
+    assert written == ["8.8.8.8"]
+    public_links._learned_on["8.8.8.8"] = datetime.now(timezone.utc).date()
     await main._learn_owner_network(req)
-    assert written == ["203.0.113.51"]                      # already today: no write, no threadpool
+    assert written == ["8.8.8.8"]                      # already today: no write, no threadpool
 
 
 
