@@ -28,3 +28,5 @@ async def test_cover_letter_system_prompt_carries_grounding_rules(monkeypatch):
     assert COVER_LETTER_GROUNDING in captured["system"]
     assert "tenure" in COVER_LETTER_GROUNDING
     assert "Name only tools and systems the resume names" in COVER_LETTER_GROUNDING
+    assert "No work-authorization" in COVER_LETTER_GROUNDING
+    assert "motivation" in COVER_LETTER_GROUNDING

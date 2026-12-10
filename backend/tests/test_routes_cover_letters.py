@@ -299,7 +299,7 @@ def test_generate_inner_resolves_jd_from_url(test_db, monkeypatch):
 
     seen = {}
 
-    async def fake_body(resume_data, preferences, jd, voice_instruction, length, prompt_template):
+    async def fake_body(resume_data, preferences, jd, voice_instruction, length, prompt_template, **kw):
         seen["jd"] = jd
         return {"greeting": "Dear Acme,", "body_paragraphs": ["p"], "closing": "Regards,",
                 "signature": "Jordan"}
@@ -334,7 +334,7 @@ def test_generate_inner_skips_resume_only_template(test_db):
     test_db.commit()
     job = _make_job(test_db)
 
-    async def fake_body(*a):
+    async def fake_body(*a, **kw):
         return {"greeting": "Dear Acme,", "body_paragraphs": ["p"], "closing": "Regards,", "signature": "Jordan"}
 
     @asynccontextmanager
@@ -383,7 +383,7 @@ def _generate_letter(test_db, resume_template):
     test_db.commit()
     job = _make_job(test_db)
 
-    async def fake_body(*a):
+    async def fake_body(*a, **kw):
         return {"greeting": "Dear Acme,", "body_paragraphs": ["p"], "closing": "Regards,", "signature": "Jordan"}
 
     @asynccontextmanager

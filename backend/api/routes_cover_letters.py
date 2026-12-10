@@ -482,6 +482,7 @@ async def _generate_inner(resume_id, job_id, voice, length, template, page_forma
         default_template = _default_template_id(db, base_template)
         voice_id, voice_instruction = resolve_voice_instruction(db, voice)
         preferences = (persona.preferences if persona else {}) or {}
+        bank = (persona.resume_bank if persona else {}) or {}
 
         # Log the pair call_cover_letter_llm will actually dispatch with -- the same
         # resolver, not a second fallback chain.
@@ -500,7 +501,7 @@ async def _generate_inner(resume_id, job_id, voice, length, template, page_forma
     async with track_llm_call("cover_letter", _provider, _model, job_id=job_id) as _tracker:
         body = await generate_cover_letter_body(
             resume_data, preferences, job_description,
-            voice_instruction, length, prompt_template,
+            voice_instruction, length, prompt_template, bank=bank,
         )
         _tracker.record(body.pop("_llm", None))
         body.pop("_usage", None)  # superseded by _llm; keep the dict clean

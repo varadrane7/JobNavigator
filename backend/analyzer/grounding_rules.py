@@ -11,5 +11,10 @@ COVER_LETTER_GROUNDING = (
     "systems (no 'serving infrastructure' unless the resume says serving).\n"
     "- Name only tools and systems the resume names, in the use the resume gives them "
     "(a tool the resume lists for training stays training).\n"
-    "- If the job asks for something the resume lacks, leave it out. Do not imply it."
+    "- If the job asks for something the resume lacks, leave it out. Do not imply it.\n"
+    "- State no motivation, personal reason or tie to the company that the candidate did "
+    "not state. With none given, hook on what the role needs.\n"
+    "- Every number comes from the resume or the proof points, unchanged.\n"
+    "- No work-authorization, visa or sponsorship statement.\n"
+    "- Keep the body under 250 words."
 )

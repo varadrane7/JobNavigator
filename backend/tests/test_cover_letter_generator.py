@@ -168,3 +168,73 @@ async def test_generate_body_words_an_unparseable_reply(monkeypatch):
         )
     assert str(exc.value) == UNPARSEABLE_MESSAGE
     assert "Expecting value" not in str(exc.value)
+
+
+# ── short, grounded letters (gap-analysis P19/P20) ───────────────────────────
+
+BANK = {"points": [
+    {"id": "a", "entry": "Acme", "wordings": [{"id": "a.s", "text": "Shipped the roadmap tool."}]},
+    {"id": "b", "entry": "Acme", "wordings": [{"id": "b.s", "text": "Cut onboarding time 40% for 3 teams."},
+                                              {"id": "b.l", "text": "Longer wording."}]},
+    {"id": "c", "entry": "", "wordings": []},
+]}
+
+
+def test_proof_block_puts_quantified_points_first_one_wording_each():
+    from backend.analyzer.cover_letter_generator import proof_block
+    lines = proof_block(BANK).splitlines()
+    assert lines == ["- Acme: Cut onboarding time 40% for 3 teams.", "- Acme: Shipped the roadmap tool."]
+    assert proof_block({}) == ""
+
+
+def test_build_prompt_carries_the_point_bank_in_the_prefix():
+    from backend.analyzer.cover_letter_generator import build_cover_letter_prompt
+    prefix, suffix = build_cover_letter_prompt(SAMPLE_RESUME, {}, "JD", "v", "standard",
+                                               "{job_description}", bank=BANK)
+    assert "PROOF POINTS" in prefix and "40%" in prefix
+    assert "40%" not in suffix
+    no_bank, _ = build_cover_letter_prompt(SAMPLE_RESUME, {}, "JD", "v", "standard", "{job_description}")
+    assert "PROOF POINTS" not in no_bank
+
+
+def test_length_instructions_stay_under_250_words():
+    import re
+    from backend.analyzer.cover_letter_generator import _LENGTH_INSTRUCTIONS, MAX_BODY_WORDS
+    assert MAX_BODY_WORDS == 250
+    for text in _LENGTH_INSTRUCTIONS.values():
+        assert max(int(n) for n in re.findall(r"\d{3}", text)) <= 250
+
+
+def test_tone_check_flags_ai_words_and_counts_words():
+    from backend.analyzer.cover_letter_generator import tone_check
+    out = tone_check({"body_paragraphs": ["I am excited to leverage my skills.", "Plain line."]})
+    assert out["words"] == 9
+    assert any("leverag" in p for p in out["ai_tone"]) and any("excited" in p for p in out["ai_tone"])
+    assert tone_check({"body_paragraphs": ["I cut costs 20%."]})["ai_tone"] == []
+
+
+@pytest.mark.asyncio
+async def test_generate_body_replaces_em_dashes(monkeypatch):
+    from backend.analyzer import cover_letter_generator as gen
+
+    async def _fake_llm(prompt, system, max_tokens=1500, cached_prefix=None):
+        return {"text": json.dumps({"body_paragraphs": ["I built it \N{EM DASH} fast, in 2019\N{EN DASH}2021."]}),
+                "usage": {}}
+
+    monkeypatch.setattr(gen, "call_cover_letter_llm", _fake_llm)
+    out = await gen.generate_cover_letter_body(SAMPLE_RESUME, {}, "JD", "v", "standard",
+                                               "{job_description}", bank=BANK)
+    assert out["body_paragraphs"] == ["I built it, fast, in 2019-2021."]
+
+
+def test_seeded_prompt_and_presets_follow_the_course_rules():
+    from backend.seed import DEFAULT_SETTINGS
+    prompt = DEFAULT_SETTINGS["cover_letter_prompt"][0]
+    assert "250 words" in prompt and "PROOF POINTS" in prompt
+    assert "No work authorization" in prompt
+    assert "{voice_instruction}" in prompt and "{length_instruction}" in prompt and "{job_description}" in prompt
+    presets = json.loads(DEFAULT_SETTINGS["cover_letter_voice_presets"][0])
+    text = " ".join(p["instruction"] for p in presets).lower()
+    assert "genuine enthusiasm" not in text
+    assert "leadership framing" not in text
+

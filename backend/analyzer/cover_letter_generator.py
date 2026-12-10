@@ -3,6 +3,7 @@ Prompt-caching split: cacheable PREFIX = resume + preferences + schema (stable p
 from backend.analyzer.prompt_fence import fence
 import json
 import logging
+import re
 
 from backend.analyzer.cv_scorer import _flatten_resume
 from backend.analyzer.grounding_rules import COVER_LETTER_GROUNDING
@@ -12,10 +13,12 @@ from backend.accounts.settings import get_setting
 
 logger = logging.getLogger("jobnavigator.cover_letter")
 
+MAX_BODY_WORDS = 250
+
 _LENGTH_INSTRUCTIONS = {
-    "concise": "Keep it tight — 3 short paragraphs, ~200 words total.",
-    "standard": "Standard length — 3 paragraphs, ~300 words total.",
-    "detailed": "Fuller — 3-4 paragraphs, ~400 words, more proof points.",
+    "concise": "3 short paragraphs, about 150 words in the body.",
+    "standard": "3 short paragraphs, about 200 words in the body.",
+    "detailed": "3-4 short paragraphs, up to 250 words in the body.",
 }
 
 
@@ -41,10 +44,49 @@ def resolve_voice_instruction(db, voice_id: str | None) -> tuple[str, str]:
     return "", "Professional, concise, concrete. No corporate filler."
 
 
+def proof_block(bank: dict) -> str:
+    """The persona point bank as proof lines, one approved wording per point, the ones with
+    a number first: the letter's quantified proofs come from here or the resume, nowhere else."""
+    lines = []
+    for p in (bank or {}).get("points") or []:
+        wordings = [w for w in p.get("wordings") or [] if (w.get("text") or "").strip()]
+        if not wordings:
+            continue
+        text = wordings[0]["text"].strip()
+        where = (p.get("entry") or "").strip()
+        lines.append((not re.search(r"\d", text), f"- {where + ': ' if where else ''}{text}"))
+    lines.sort(key=lambda x: x[0])           # stable: bank order within each group
+    return "\n".join(line for _, line in lines)
+
+
+# Letter-only habits on top of the résumé list: stock openers and enthusiasm words.
+_LETTER_TONE_PATTERNS = [
+    r"\bI am writing to\b", r"\bthrilled\b", r"\bexcited\b", r"\beager\b",
+    r"\bI am confident\b", r"\bperfect fit\b", r"\bunique blend\b",
+]
+
+
+def tone_check(body: dict) -> dict:
+    """{"words": body word count, "ai_tone": AI-tone patterns found} for a parsed letter."""
+    from backend.analyzer.pick_tailor import AI_TONE_PATTERNS
+    text = "\n".join(body.get("body_paragraphs") or [])
+    hits = [p for p in AI_TONE_PATTERNS + _LETTER_TONE_PATTERNS if re.search(p, text, re.I)]
+    return {"words": len(text.split()), "ai_tone": hits}
+
+
+def _plain_dashes(body: dict) -> dict:
+    """Em and en dashes read as machine-written: a comma or hyphen instead."""
+    def fix(s: str) -> str:
+        s = re.sub(r"\s*\N{EM DASH}\s*", ", ", s)
+        return re.sub(r"\s*\N{EN DASH}\s*", "-", s)
+    body["body_paragraphs"] = [fix(p) for p in body.get("body_paragraphs") or []]
+    return body
+
+
 def build_cover_letter_prompt(resume_data: dict, preferences: dict, jd_text: str,
                               voice_instruction: str, length: str,
-                              prompt_template: str) -> tuple[str, str]:
-    """Return (cached_prefix, suffix_prompt): the prefix is resume + preferences + schema (stable per resume), the suffix is the editable prompt with JD/voice/length filled in."""
+                              prompt_template: str, bank: dict | None = None) -> tuple[str, str]:
+    """Return (cached_prefix, suffix_prompt): the prefix is resume + proof points + preferences (stable per resume), the suffix is the editable prompt with JD/voice/length filled in."""
     resume_text = _flatten_resume(resume_data or {})
     pref_text = ""
     if preferences:
@@ -58,7 +100,9 @@ def build_cover_letter_prompt(resume_data: dict, preferences: dict, jd_text: str
         "resume and persona preferences — never invent employers, titles, "
         "metrics, or skills.\n\n"
         "=== CANDIDATE RESUME ===\n" + resume_text + "\n\n"
-        "=== PERSONA PREFERENCES (what the candidate values) ===\n" + (pref_text or "(none)")
+        + ("=== PROOF POINTS (approved wordings; quote numbers exactly) ===\n" + proofs + "\n\n"
+           if (proofs := proof_block(bank)) else "")
+        + "=== PERSONA PREFERENCES (what the candidate values) ===\n" + (pref_text or "(none)")
     )
 
     length_instruction = _LENGTH_INSTRUCTIONS.get(length, _LENGTH_INSTRUCTIONS["standard"])
@@ -84,14 +128,14 @@ def parse_cover_letter_response(raw: str) -> dict:
 
 async def generate_cover_letter_body(resume_data: dict, preferences: dict, jd_text: str,
                                      voice_instruction: str, length: str,
-                                     prompt_template: str) -> dict:
+                                     prompt_template: str, bank: dict | None = None) -> dict:
     """Call the LLM and return the parsed body dict. Caching enabled via prefix."""
     cached_prefix, suffix = build_cover_letter_prompt(
-        resume_data, preferences, jd_text, voice_instruction, length, prompt_template
+        resume_data, preferences, jd_text, voice_instruction, length, prompt_template, bank
     )
     system = (
-        "You are an expert cover-letter writer. Write a genuine, specific letter "
-        "grounded strictly in the candidate's resume and the job description. "
+        "You write short, plain cover letters. Write a specific letter grounded strictly "
+        "in the candidate's resume, proof points and the job description. "
         "Never fabricate facts. Output only the requested JSON.\n\n"
         + COVER_LETTER_GROUNDING
     )
@@ -103,6 +147,10 @@ async def generate_cover_letter_body(resume_data: dict, preferences: dict, jd_te
         # reply they never saw tells them nothing.
         logger.error(f"Cover letter JSON parse failed: {e}. Raw: {resp['text'][:500]}")
         raise ModelReplyError(UNPARSEABLE_MESSAGE)
+    parsed = _plain_dashes(parsed)
+    checks = tone_check(parsed)
+    if checks["words"] > MAX_BODY_WORDS or checks["ai_tone"]:
+        logger.warning(f"Cover letter over budget or AI-toned: {checks}")
     parsed["_usage"] = resp.get("usage", {})
     # What actually dispatched, for the caller's llm_call_log row.
     parsed["_llm"] = {
