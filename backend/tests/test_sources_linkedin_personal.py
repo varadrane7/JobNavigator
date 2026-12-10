@@ -797,8 +797,9 @@ async def test_scrape_page_with_clicks_reads_search_results_cards(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_reports_a_missing_collection_as_an_error(monkeypatch):
-    """Jobs from the collections that worked are kept; the missing one is the run's error."""
+async def test_run_reports_a_missing_collection_as_an_error(monkeypatch, test_db):
+    """Jobs from the collections that worked are kept; the missing one is the run's error.
+    `test_db`: run() reads its settings and logs through SessionLocal."""
     from types import SimpleNamespace as NS
     from backend.scraper.sources import linkedin_personal as lp
     import backend.notifier.session_alerts as sa

@@ -58,6 +58,11 @@ def test_is_levels_job(url, ok):
 @pytest.mark.asyncio
 async def test_description_fetch_reads_the_page_data_and_never_the_banner(monkeypatch):
     from backend.scraper.ats import _descriptions
+    from backend.scraper._shared import url_safety
+
+    async def public(url):    # the SSRF gate resolves the host: no DNS in a test
+        return None
+    monkeypatch.setattr(url_safety, "assert_public_http_url_async", public)
 
     async def fetch(url):
         return {"description": DESC, "application_url": "https://jobs.lever.co/divergent/abc"}

@@ -53,7 +53,7 @@ def test_the_unscored_filter_runs_on_postgres():
 
     Read-only: one COUNT. Skips wherever the tests do not have a Postgres URL.
     """
-    url = os.getenv("DATABASE_URL", "")
+    url = os.getenv("JN_LIVE_DATABASE_URL", "")   # conftest moves the real DATABASE_URL here
     if not url.startswith("postgresql"):
         pytest.skip("no Postgres DATABASE_URL")
     engine = create_engine(url)

@@ -4,12 +4,20 @@ import pytest
 import pytest_asyncio
 from unittest.mock import AsyncMock, MagicMock
 
-# Force SQLite for tests before any imports that touch the engine
-os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+# Force SQLite for tests before any imports that touch the engine. Always: inside the backend
+# container DATABASE_URL is the live Postgres, and a test that reads through the shared
+# SessionLocal without the test_db fixture would read (or write) live data. The real URL stays
+# in JN_LIVE_DATABASE_URL for the `live` tests that check SQL against Postgres on purpose.
+if not os.environ.get("JN_LIVE_DATABASE_URL", "").strip():
+    os.environ["JN_LIVE_DATABASE_URL"] = os.environ.get("DATABASE_URL", "")
+os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 # A developer .env must not change what the tests see: no install password unless a test sets one.
 os.environ["INITIAL_API_KEY"] = ""
 # Nor single sign-on or a public address: a test that needs one sets its own.
 for _name in [n for n in os.environ if n.startswith("OIDC_")] + ["GMAIL_PUBLIC_URL"]:
+    os.environ.pop(_name, None)
+# Nor a mail account: SMTP is off unless a test configures it (curator/test_mailer.py).
+for _name in [n for n in os.environ if n.startswith("SMTP_")]:
     os.environ.pop(_name, None)
 # MT-2: a query on an account-owned model without an account context raises in tests
 # instead of falling back to the owner. MT_STRICT=0 turns that off for a local run.
@@ -40,6 +48,77 @@ def pytest_configure(config):
         "markers",
         "h1b_prefetch: keep the scrapers' real H-1B prefetch (stubbed out by default: no network)",
     )
+
+
+# ── No network ───────────────────────────────────────────────────────────────
+# A test must not reach the internet: it made results depend on DNS and on live sites
+# (MyVisaJobs, h1bdata, OpenRouter, ...) and cost ~3 s a call. Name lookups and connects to
+# anything but loopback fail fast, as if offline; code that handles a network error takes that
+# path. Tests marked `live` (they read the running stack or Postgres on purpose) keep the network.
+import ipaddress as _ipaddress
+import socket as _socket
+
+_NET = {"allowed": False}
+_LOCAL_NAMES = {"localhost", "testserver"}
+_real_getaddrinfo = _socket.getaddrinfo
+_real_connect = _socket.socket.connect
+_real_connect_ex = _socket.socket.connect_ex
+
+
+def _is_local(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "ignore")
+    if host is None or host == "":
+        return True
+    try:
+        return _ipaddress.ip_address(str(host).split("%")[0]).is_loopback
+    except ValueError:
+        return str(host).lower() in _LOCAL_NAMES
+
+
+def _numeric(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "ignore")
+    try:
+        _ipaddress.ip_address(str(host).split("%")[0])
+        return True
+    except ValueError:
+        return False
+
+
+def _guarded_getaddrinfo(host, *a, **k):
+    if _NET["allowed"] or _numeric(host) or _is_local(host):
+        return _real_getaddrinfo(host, *a, **k)
+    raise _socket.gaierror(_socket.EAI_NONAME, f"network blocked in tests: {host!r}")
+
+
+def _blocked_addr(addr) -> bool:
+    return (not _NET["allowed"] and isinstance(addr, tuple) and len(addr) >= 2
+            and not _is_local(addr[0]))
+
+
+def _guarded_connect(self, addr):
+    if _blocked_addr(addr):
+        raise OSError(101, f"network blocked in tests: {addr[0]!r}")
+    return _real_connect(self, addr)
+
+
+def _guarded_connect_ex(self, addr):
+    if _blocked_addr(addr):
+        return 101
+    return _real_connect_ex(self, addr)
+
+
+_socket.getaddrinfo = _guarded_getaddrinfo
+_socket.socket.connect = _guarded_connect
+_socket.socket.connect_ex = _guarded_connect_ex
+
+
+@pytest.fixture(autouse=True)
+def _no_network(request):
+    _NET["allowed"] = request.node.get_closest_marker("live") is not None
+    yield
+    _NET["allowed"] = False
 
 
 @pytest.fixture(autouse=True)

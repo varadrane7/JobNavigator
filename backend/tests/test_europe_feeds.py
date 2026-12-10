@@ -50,7 +50,8 @@ def test_arbeitnow_keeps_a_place_that_already_names_its_country():
     assert [j["location"] for j in jobs] == ["London", "Paris"]
 
 
-def test_terms_match_the_title_not_the_description():
+def test_terms_match_the_title_not_the_description(test_db):
+    # test_db: _filter reads curate_countries through SessionLocal (none set: the US lane keeps all)
     items = [{"title": "Account Executive", "description": "Sell our Python cloud platform", "location": "Berlin, Germany"},
              {"title": "Python Developer", "description": "APIs", "location": "Berlin, Germany"}]
     s = SimpleNamespace(search_term="python, cloud", location="")
@@ -65,7 +66,7 @@ def test_relocation_lane_keeps_only_its_countries(monkeypatch):
     assert [j["title"] for j in E._in_lane(items)] == ["a", "c"]
 
 
-def test_filter_by_term_and_place():
+def test_filter_by_term_and_place(test_db):
     items = [{"title": "Backend Engineer", "description": "Python", "location": "Munich, Germany"},
              {"title": "Sales Manager", "description": "B2B", "location": "Berlin, Germany"}]
     s = SimpleNamespace(search_term="backend, platform", location="munich, hamburg")

@@ -23,7 +23,7 @@ def test_every_cv_scores_reference_is_cast_to_jsonb():
 @pytest.mark.live
 def test_the_strong_match_subquery_runs_on_postgres():
     """Read-only: one COUNT against the real column type."""
-    url = os.getenv("DATABASE_URL", "")
+    url = os.getenv("JN_LIVE_DATABASE_URL", "")   # conftest moves the real DATABASE_URL here
     if not url.startswith("postgresql"):
         pytest.skip("no Postgres DATABASE_URL")
     engine = create_engine(url)

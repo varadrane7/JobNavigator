@@ -276,9 +276,9 @@ async def test_postgres_interleaved_ingests_do_not_block(monkeypatch):
     process hung; here both finish, with one cache row. The throwaway engine carries
     the app's lock_timeout, so a regression fails in seconds instead of hanging.
 
-    Skips unless DATABASE_URL is PostgreSQL. It creates and drops its own database;
+    Skips unless the real DATABASE_URL (JN_LIVE_DATABASE_URL) is PostgreSQL. It creates and drops its own database;
     nothing in the app's database is read or written."""
-    url = os.getenv("DATABASE_URL", "")
+    url = os.getenv("JN_LIVE_DATABASE_URL", "")   # conftest moves the real DATABASE_URL here
     if not url.startswith("postgresql"):
         pytest.skip("no Postgres DATABASE_URL")
     from sqlalchemy import create_engine, text, Column, Integer, String, MetaData, Table
