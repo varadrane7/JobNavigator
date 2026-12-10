@@ -96,6 +96,52 @@ PREFIX_RESOURCE = {
     "/api/jobs": "job", "/api/applications": "application", "/api/companies": "company",
     "/api/searches": "search", "/api/resumes": "resume", "/api/cover-letters": "cover_letter",
 }
+# The connector routes take a tool name, not an id: each tool gets its own case, called with
+# arguments built from its JSON schema (B's ids for id-like arguments, a write field for the
+# tools that change a row). The GET route serves read tools only; POST serves every tool.
+TOOL_ROUTES = {("GET", "/api/connector/tools/{name}"): False,
+               ("POST", "/api/connector/tools/{name}"): True}
+# Tool argument name -> the B row whose id it receives (beyond PARAM_MODELS).
+TOOL_ARG_MODELS = {"lead_id": "contact", "ask_id": "action_item", "task_id": "action_item",
+                   "resume": "resume"}
+TOOL_PLURAL_ARGS = {"lead_ids": "contact"}
+# Optional arguments a write tool gets so an unscoped write on B's row actually changes it.
+TOOL_WRITES = {
+    "update_lead": {"message_draft": WRITE_TEXT},
+    "update_application": {"append_note": WRITE_TEXT},
+    "update_hiring_post": {"summary": WRITE_TEXT},
+    "resolve_ask": {"action": "done", "note": WRITE_TEXT},
+    "complete_outreach": {"note": WRITE_TEXT},
+    "upsert_story": {"title": WRITE_TEXT},
+}
+
+
+def _tools_for(key):
+    """The connector tools a TOOL_ROUTES route serves (all for POST, read tools for GET)."""
+    from backend.connector import tools
+    can_write = TOOL_ROUTES[key]
+    return [t.name for t in tools.TOOLS if can_write or not t.write]
+
+
+def _tool_args(tool_name, b):
+    """Arguments for one connector tool: B's ids where an argument names a row, an example
+    value for every other required argument, and the tool's TOOL_WRITES fields."""
+    from backend.connector import tools
+    schema = tools.BY_NAME[tool_name].schema
+    props, required = schema.get("properties", {}), set(schema.get("required") or [])
+    py = {"string": str, "integer": int, "number": float, "boolean": bool, "array": list, "object": dict}
+    args = {}
+    for name, spec in props.items():
+        if name in TOOL_ARG_MODELS:
+            args[name] = _b_value(TOOL_ARG_MODELS[name], b)
+        elif name in TOOL_PLURAL_ARGS:
+            args[name] = [str(b[TOOL_PLURAL_ARGS[name]])]
+        elif name in PARAM_MODELS or name in PLURAL_PARAMS or name in required:
+            args[name] = _example(name, py.get(spec.get("type"), str), "", b)
+    args.update(TOOL_WRITES.get(tool_name, {}))
+    return args
+
+
 # Fields a dict body carries so an unscoped write on B's row actually changes it.
 WRITE_FIELDS = {
     "/api/applications/interviews": {"what": WRITE_TEXT, "prep": WRITE_TEXT, "status": "done"},
@@ -132,7 +178,10 @@ def _route_cases():
         marks = []
         if key in KNOWN_LEAKS:
             marks.append(pytest.mark.xfail(strict=True, reason=KNOWN_LEAKS[key]))
-        cases.append(pytest.param(method, path, id=f"{method} {path}", marks=marks))
+        tool_names = _tools_for(key) if key in TOOL_ROUTES else [None]
+        for tool in tool_names:
+            case_id = f"{method} {path}" + (f" [{tool}]" if tool else "")
+            cases.append(pytest.param(method, path, tool, id=case_id, marks=marks))
     return cases
 
 
@@ -385,8 +434,9 @@ def _id_fields(path, b):
     return body
 
 
-def _build_request(route, b):
-    """(url, query, json_body, unmapped) for calling `route` as A with B's ids."""
+def _build_request(route, b, tool=None):
+    """(url, query, json_body, unmapped) for calling `route` as A with B's ids. `tool`: the
+    connector tool a TOOL_ROUTES route is called for (its `name` path parameter)."""
     hints = {}
     try:
         hints = typing.get_type_hints(route.endpoint, include_extras=True)
@@ -398,10 +448,18 @@ def _build_request(route, b):
     for p in route.dependant.path_params:
         if p.name in PARAM_MODELS:
             path_values[p.name] = _b_value(PARAM_MODELS[p.name], b)
+        elif tool is not None and p.name == "name":
+            path_values[p.name] = tool
         else:
             unmapped.append(p.name)
             path_values[p.name] = "unmapped"
     url = route.path_format.format(**path_values)
+    if tool is not None:
+        # A tool's arguments: the GET route's `arguments` JSON query, the POST route's body.
+        args = _tool_args(tool, b)
+        if "GET" in route.methods:
+            return url, {"arguments": json.dumps(args)}, None, unmapped
+        return url, {}, args, unmapped
 
     query = {}
     for p in route.dependant.query_params:
@@ -523,6 +581,14 @@ def _offline(monkeypatch):
     monkeypatch.setattr(gmail_client, "GMAIL_CLIENT_SECRET", "leak-harness-secret")
     monkeypatch.setattr(gmail_client, "GMAIL_REFRESH_TOKEN", "")
 
+    # Same for SMTP: /actions/{id}/send answers 503 before it looks the ask up when SMTP is
+    # off, so pin a fake configuration (and a refusing SMTP client: nothing may be sent).
+    import smtplib
+    monkeypatch.setenv("SMTP_USER", "leak-harness@example.com")
+    monkeypatch.setenv("SMTP_PASSWORD", "leak-harness-not-a-secret")
+    monkeypatch.setattr(smtplib, "SMTP", _no_network)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", _no_network)
+
 
 # ── The cases ────────────────────────────────────────────────────────────────
 
@@ -556,8 +622,8 @@ def _act_as(client, direction, caller_id):
 
 
 @pytest.mark.parametrize("direction", DIRECTIONS)
-@pytest.mark.parametrize("method,path", _route_cases())
-def test_route_does_not_leak_b(method, path, direction, client, test_db, accounts, launches):
+@pytest.mark.parametrize("method,path,tool", _route_cases())
+def test_route_does_not_leak_b(method, path, tool, direction, client, test_db, accounts, launches):
     """Caller A, victim B (B's rows carry MARKER). owner-via-header: A = owner with the
     X-Account-Token, B = member. member-via-cookie: A = member with the jn_account
     cookie from POST /api/auth/switch, B = owner."""
@@ -572,7 +638,7 @@ def test_route_does_not_leak_b(method, path, direction, client, test_db, account
     a_ids, b = _ids(), _ids()
     _seed(test_db, a_id, a_ids, A_TEXT, A_TOKEN, persona_id=1)
 
-    url, query, body, unmapped = _build_request(route, b)
+    url, query, body, unmapped = _build_request(route, b, tool)
     if unmapped:
         pytest.fail(f"unmapped path parameter(s) {unmapped}: add them to PARAM_MODELS")
     sent = _sent_values(url, query, body)
@@ -645,7 +711,8 @@ def test_every_account_owned_model_is_seeded(test_db, accounts):
 def test_every_path_parameter_is_mapped():
     unmapped = sorted({f"{m} {p}: {{{prm.name}}}" for m, p, r in _api_routes()
                        if (m, p) not in ALLOWLIST
-                       for prm in r.dependant.path_params if prm.name not in PARAM_MODELS})
+                       for prm in r.dependant.path_params if prm.name not in PARAM_MODELS
+                       and not ((m, p) in TOOL_ROUTES and prm.name == "name")})
     assert not unmapped, f"unmapped path parameters (add to PARAM_MODELS): {unmapped}"
 
 

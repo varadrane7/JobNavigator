@@ -82,7 +82,7 @@ def test_single_account_acts_as_owner_without_cookie(browser, test_db, owner):
     r = _me(browser)
     assert r.status_code == 200, r.text
     assert r.json()["account"] == {"id": str(owner.id), "name": owner.name, "color": owner.color,
-                                   "role": "owner", "has_pin": False}
+                                   "role": "owner", "has_pin": False, "disabled_features": []}
     assert r.json()["accounts_count"] == 1
     assert browser.get("/api/jobs").status_code == 200
     assert "jn_account" not in browser.cookies
