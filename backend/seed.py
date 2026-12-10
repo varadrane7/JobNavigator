@@ -325,7 +325,7 @@ DEFAULT_SETTINGS = {
         "hiring team", "regret to inform", "not moving forward", "not selected",
         "application unsuccessful", "moving forward with other candidates",
         "unable to proceed", "position has been filled", "hiring freeze",
-        "position on hold", "withdrawn"
+        "position on hold", "withdrawn", "update", "your interest", "following up"
     ]), "Subject keywords for Gmail search query"),
     "email_gmail_query_senders": (json.dumps([
         "careers@", "jobs@", "recruiting@", "talent@",

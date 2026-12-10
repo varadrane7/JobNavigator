@@ -522,67 +522,203 @@ def _extract_mime(payload: dict, mime_type: str) -> str:
     return ""
 
 
-# Common legal/entity suffixes and filler words dropped when deriving a company's
-# identifying tokens, so "Kpler Technologies Inc." matches on "kpler".
+# Legal/entity suffixes and filler dropped from a company name before matching, so
+# "Kpler Technologies Inc." matches on "kpler".
 _COMPANY_SUFFIXES = {
-    "inc", "llc", "ltd", "limited", "gmbh", "ag", "sa", "plc", "co", "corp",
-    "corporation", "company", "technologies", "technology", "labs", "group",
-    "holdings", "international", "the",
+    "inc", "llc", "ltd", "limited", "gmbh", "ag", "sa", "plc", "co", "corp", "com",
+    "corporation", "company", "technologies", "technology", "group", "holdings",
+    "international", "the", "na", "lp", "llp",
+}
+
+# Domain labels and mailbox names that say nothing about the employer (ATS hosts,
+# mail subdomains, role mailboxes): never matched against a company.
+_GENERIC_LABELS = {
+    "mail", "email", "e", "careers", "career", "jobs", "job", "hire", "hiring", "recruiting",
+    "recruitment", "recruiter", "talent", "apply", "applicant", "notifications", "notification",
+    "notify", "noreply", "donotreply", "reply", "no", "us", "eu", "www", "candidates", "candidate",
+    "ats", "hr", "people", "team", "info", "hello", "updates", "update", "system", "systems",
+    "myworkday", "workday", "workdaymail", "ashbyhq", "greenhouse", "greenhousemail", "lever", "smartrecruiters",
+    "icims", "workablemail", "workable", "pinpoint", "gem", "appreview", "services", "global",
+    "connectedcareers", "oraclerecruitingcloud", "brassring", "trm", "dayforce", "indeed",
+    "com", "io", "co", "ai", "net", "org", "de", "uk", "cloud", "send", "service",
 }
 
 
+def _company_core(company: str) -> list:
+    """The words that name the company: the part before any '|', ',' or '(' (so
+    "Halian | Managed Services, ..." is "halian"), with entity suffixes dropped."""
+    name = re.split(r"[|,(]", (company or "").lower())[0]
+    words = re.findall(r"[a-z0-9]+", name)
+    core = [w for w in words if w not in _COMPANY_SUFFIXES]
+    return core or words
+
+
 def _company_tokens(company: str) -> list:
-    """Identifying tokens for a company name (drop entity suffixes + very short tokens)."""
-    toks = [
-        t for t in re.findall(r"[a-z0-9]+", (company or "").lower())
-        if t not in _COMPANY_SUFFIXES and len(t) >= 3
-    ]
-    if not toks:  # name was all suffixes / short tokens — fall back to whatever we have
-        toks = [t for t in re.findall(r"[a-z0-9]+", (company or "").lower()) if t]
-    return toks
+    """Identifying tokens for a company name (kept for callers; the matcher uses the whole core)."""
+    return [t for t in _company_core(company) if len(t) >= 3] or _company_core(company)
+
+
+def _sender_labels(from_header: str, sender_domain: str) -> set:
+    """Employer-bearing names of the sender: domain labels and the mailbox name
+    ("crowdstrike@myworkday.com", "garmin+autoreply@talent.icims.com"), generic ones dropped."""
+    m = re.search(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+)", from_header or "")
+    local = m.group(1).lower().split("+")[0] if m else ""
+    domain = (sender_domain or (m.group(2) if m else "")).lower()
+    labels = set(domain.split("."))
+    labels.add(local)
+    out = set()
+    for label in labels:
+        slug = re.sub(r"[^a-z0-9]", "", label)
+        if len(slug) >= 3 and slug not in _GENERIC_LABELS and label not in _GENERIC_LABELS:
+            out.add(slug)
+    return out
+
+
+def _display_text(from_header: str, subject: str) -> str:
+    """The From display name (the address itself excluded) plus the subject, as written."""
+    display = re.sub(r"<[^>]*>", " ", from_header or "")
+    if "@" in display:          # a bare address: no display name
+        display = ""
+    return f"{display} \n {subject or ''}"
+
+
+# Capitalised words that may follow a company's name without making it a longer, different
+# name ("Zip Hiring Team", "Veeva Systems"); any other one does ("Flow Traders" is not "Flow").
+_NAME_TAIL_OK = _GENERIC_LABELS | _COMPANY_SUFFIXES | {
+    "acquisition", "application", "applications", "thank", "thanks", "important", "regarding",
+    "your", "you", "labs", "software", "health", "media", "sciences", "financial", "data",
+    "careers", "hr", "staffing", "inc.", "llc.", "corp.", "ltd.", "i", "a", "we",
+}
+
+
+# Trailing industry words a company is often written without ("Virtu" for "Virtu Financial").
+_DROPPABLE_TAIL = {"financial", "ai", "labs", "hq", "software", "systems", "media", "sciences",
+                   "capital", "partners", "solutions", "services", "global", "health"}
+
+
+def _core_variants(company: str) -> list:
+    """The core name, and the core without trailing industry words when 4+ letters remain
+    and the dropped words are not the whole distinctive part ("Tiny Health" stays whole)."""
+    core = _company_core(company)
+    out = [core]
+    short = list(core)
+    while len(short) > 1 and short[-1] in _DROPPABLE_TAIL:
+        short.pop()
+    if short != core and len("".join(short)) >= 5:
+        out.append(short)
+    return out
+
+
+def _names_in_text(core: list, text: str, flags=re.I) -> bool:
+    """The core words as consecutive whole words in `text`, not the start of a longer name."""
+    phrase = r"(?<![A-Za-z0-9])" + r"[\s\-&.']*".join(re.escape(w) for w in core) + r"(?![A-Za-z0-9])"
+    for m in re.finditer(phrase, text, flags):
+        nxt = re.match(r"[ \t]+([A-Za-z][\w.&-]*)", text[m.end():])
+        if not nxt or not nxt.group(1)[0].isupper() or nxt.group(1).lower() in _NAME_TAIL_OK:
+            return True
+    return False
+
+
+def _sender_names_company(company: str, from_header: str, subject: str, sender_domain: str) -> bool:
+    """Strong signal: the company's whole core name, as consecutive words, in the From display
+    name or subject, or as the sender's domain label / mailbox name. A single shared word
+    ("Software", "Health", "Recruiting") is not enough."""
+    if not _company_core(company):
+        return False
+    display = _display_text(from_header, subject)
+    labels = _sender_labels(from_header, sender_domain)
+    core, *shorter = _core_variants(company)
+    if _names_in_text(core, display):
+        return True
+    # A shortened name ("Virtu" for "Virtu Financial") only counts as the sender's domain or
+    # mailbox: in a subject "New York" may be a city, not "New York Technology Partners".
+    return any(_label_names(c, labels) for c in [core, *shorter])
+
+
+def _label_names(core: list, labels: set) -> bool:
+    slug = "".join(core)
+    if len(slug) < 4:
+        return False
+    for label in labels:
+        if label == slug:
+            return True
+        if label.startswith(slug) and len(label) - len(slug) <= 3:        # datadoghq / datadog
+            return True
+        if slug.startswith(label) and len(label) >= 5 and len(label) >= 0.7 * len(slug):
+            return True                                                   # abnormal / Abnormal AI
+    return False
+
+
+def _body_names_company(company: str, body: str) -> bool:
+    """Weak signal: the company name as written (case-sensitive, whole words) in the body.
+    Case keeps "CEI" out of "received" and "eNGINE" out of "Software Engineer"."""
+    name = re.split(r"[|,(]", company or "")[0].strip()
+    name = re.sub(r"\s+(Inc|LLC|Ltd|Corp|Co)\.?$", "", name).strip()
+    if len(name) < 4 or not body:
+        return False
+    return _names_in_text(name.split(), body, flags=0)
 
 
 def _email_matches_company(company: str, from_header: str, subject: str,
                            body: str, sender_domain: str) -> bool:
-    """True iff an email plausibly belongs to `company`, matching on From/domain/subject (authoritative)
-    or the full company name in the body (weak fallback); job title is deliberately never used."""
+    """True iff an email plausibly belongs to `company`: its name in the sender/subject/domain
+    (authoritative) or, as written, in the body (weak fallback); the job title is never used."""
     if not company or not company.strip():
         return False
-    sender_text = f"{from_header or ''} {subject or ''}".lower()
-    domain_slug = re.sub(r"[^a-z0-9]", "", (sender_domain or "").lower())
-    for t in _company_tokens(company):
-        # Word-boundary match in the human-readable sender/subject (so "Box" does not
-        # match inside "inbox"), or a substring match in the collapsed sender domain.
-        if re.search(rf"\b{re.escape(t)}\b", sender_text):
-            return True
-        if len(t) >= 4 and t in domain_slug:
-            return True
-    full = company.lower().strip()
-    return full in (body or "").lower()
+    return (_sender_names_company(company, from_header, subject, sender_domain)
+            or _body_names_company(company, body))
+
+
+def _pick_application(apps: list, subject: str, body: str):
+    """Among applications to one company, the one whose job title the email names, else the
+    most recently applied one."""
+    if len(apps) == 1:
+        return apps[0]
+    text = f"{subject or ''} {body or ''}".lower()
+    titled = [a for a in apps if (a.job.title or "").strip() and (a.job.title or "").lower() in text]
+    pool = titled or apps
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+
+    def applied(a):
+        at = a.applied_at if isinstance(a.applied_at, datetime) else None
+        if at is not None and at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return at or epoch
+    return max(pool, key=applied)
 
 
 def _match_email_to_application(db, from_header: str, subject: str, body: str, sender_domain: str,
                                 active_statuses=("applied", "interview")):
-    """Match an email to an active application anchored on the sender; a body-only company
-    match is used only as a fallback after every app is checked for a stronger sender match."""
+    """Match an email to an active application anchored on the sender. The body is a fallback
+    only when exactly one company is named there; several applications to the matched company
+    are told apart by the job title, then recency."""
     active_statuses = list(active_statuses)
-    apps = db.query(Application).filter(Application.status.in_(active_statuses)).all()
+    apps = [a for a in db.query(Application).filter(Application.status.in_(active_statuses)).all()
+            if a.job and (a.job.company or "").strip()]
 
-    body_lower = (body or "").lower()
-    body_fallback = None
-    for app in apps:
-        job = app.job
-        if not job:
-            continue
-        company = job.company or ""
-        # Strong: the company is named in the sender / subject.
-        if _email_matches_company(company, from_header, subject, "", sender_domain):
-            return app
-        # Weak: the full company name appears only in the body — remember it, but keep
-        # scanning in case a later app is a stronger (sender-based) match.
-        if body_fallback is None and company.strip() and company.lower().strip() in body_lower:
-            body_fallback = app
-    return body_fallback
+    strong = [a for a in apps if _sender_names_company(a.job.company, from_header, subject, sender_domain)]
+    if strong:
+        # The longest name wins when two match ("Amazon Web Services" over "Amazon").
+        best = max(len(_slug(a)) for a in strong)
+        strong = [a for a in strong if len(_slug(a)) == best]
+        if len({_slug(a) for a in strong}) != 1:
+            return None         # two different companies fit equally: not ours to guess
+        # "Amazon" and "Amazon.com" are one company; an amazon.jobs email may also be about an
+        # "Amazon Web Services" application, which it names only by job title.
+        head = _company_core(strong[0].job.company)
+        family = [a for a in apps if _company_core(a.job.company)[:len(head)] == head]
+        text = f"{subject or ''} {body or ''}".lower()
+        titled = [a for a in family if (a.job.title or "").strip() and a.job.title.lower() in text]
+        return _pick_application(titled or strong, subject, body)
+
+    weak = [a for a in apps if _body_names_company(a.job.company, body)]
+    if weak and len({_slug(a) for a in weak}) == 1:
+        return _pick_application(weak, subject, body)
+    return None
+
+
+def _slug(app) -> str:
+    return "".join(_company_core(app.job.company))
 
 
 async def backfill_acknowledgements(lookback_days: int = 90) -> dict:
