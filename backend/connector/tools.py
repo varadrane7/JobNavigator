@@ -897,6 +897,56 @@ def update_hiring_post(db, args):
     return hp.to_dict(post)
 
 
+# ── STAR story bank (curator/stories.py) ─────────────────────────────────────
+
+def _story_persona(db):
+    persona = db.query(Persona).first()
+    if persona is None:
+        raise ToolError("No profile yet: fill in Persona in the dashboard")
+    return persona
+
+
+def list_stories(db, args):
+    from backend.curator import stories as st
+    persona = _story_persona(db)
+    rows = st.stories_of(persona)
+    if args.get("theme"):
+        rows = [s for s in rows if args["theme"] in (s.get("themes") or [])]
+    if args.get("point_id"):
+        rows = [s for s in rows if args["point_id"] in (s.get("point_ids") or [])]
+    rows.sort(key=lambda s: s.get("updated_at") or "", reverse=True)
+    g = st.gaps(persona)
+    return {"total": len(rows), "stories": [st.row(s) for s in rows],
+            "themes_without_story": g["themes_without_story"],
+            "points_without_story": len(g["points_without_story"])}
+
+
+def get_story(db, args):
+    from backend.curator import stories as st
+    sid = str(args.get("story_id") or "").strip()
+    hit = next((s for s in st.stories_of(_story_persona(db)) if s["id"] == sid), None)
+    if hit is None:
+        raise ToolError(f"No story {sid}")
+    return {**hit, "complete": st.complete(hit)}
+
+
+def upsert_story(db, args):
+    from backend.curator import stories as st
+    data = {k: v for k, v in args.items() if k != "story_id"}
+    if args.get("story_id"):
+        data["id"] = args["story_id"]
+    try:
+        story, created = st.upsert(db, data)
+    except st.StoryError as e:
+        raise ToolError(str(e))
+    return {"created": created, "story": {**story, "complete": st.complete(story)}}
+
+
+def story_gaps(db, args):
+    from backend.curator import stories as st
+    return st.gaps(_story_persona(db))
+
+
 # ── Registry ─────────────────────────────────────────────────────────────────
 
 def resume_link(db, args):
@@ -949,6 +999,8 @@ def _post_schema(required=()) -> dict:
 _POST_SCHEMA = _post_schema(("post_url", "text"))
 _POST_UPDATE_SCHEMA = _schema({"post_id": {"type": "string", "description": "An id from list_hiring_posts"},
                                **_post_schema()["properties"]}, ["post_id"])
+
+from backend.curator.stories import THEMES as _STORY_THEMES  # noqa: E402
 
 TOOLS: tuple[Tool, ...] = (
     Tool("overview", "The job search at a glance: feed size, applications by status with reply and interview "
@@ -1157,6 +1209,30 @@ TOOLS: tuple[Tool, ...] = (
     Tool("update_hiring_post", "Change a hiring post: status (new, emailed after the user really wrote to the "
          "poster, skipped), summary, email, likes, or any other field. A blank clears a field.",
          _POST_UPDATE_SCHEMA, update_hiring_post, write=True, title="Update a hiring post"),
+    Tool("list_stories", "Varad's STAR story bank (he writes the stories; never write one for him), newest first, as "
+         "short rows: title, themes, linked point-bank ids, complete (situation, task, action and result all "
+         "filled). Filter by theme or point_id. Also the behavioral themes with no complete story yet and how many "
+         "bank points no story links (story_gaps lists them).",
+         _schema({"theme": {"type": "string", "enum": list(_STORY_THEMES)},
+                  "point_id": {"type": "string", "description": "A resume_bank point id"}}),
+         list_stories, title="List STAR stories"),
+    Tool("get_story", "One STAR story in full: situation, task, action, result, learning, themes and the point-bank "
+         "points it backs.", _schema({"story_id": {"type": "string"}}, ["story_id"]), get_story, title="STAR story"),
+    Tool("upsert_story", "Save a STAR story Varad wrote or dictated, in his words: leave story_id out to add one "
+         "(title required), or give story_id to change only the fields sent (an empty text clears that field; "
+         "themes and point_ids replace the lists). Other stories are never touched and nothing is deleted. Never "
+         "invent or embellish facts: anything not from Varad stays out. themes: "
+         + ", ".join(_STORY_THEMES) + "; point_ids: ids from the point bank (story_gaps lists them).",
+         _schema({"story_id": {"type": "string"}, "title": {"type": "string", "maxLength": 120},
+                  **{k: {"type": "string", "maxLength": 2000} for k in ("situation", "task", "action", "result",
+                                                                         "learning")},
+                  "themes": {"type": "array", "items": {"type": "string", "enum": list(_STORY_THEMES)}},
+                  "point_ids": {"type": "array", "items": {"type": "string"}}}),
+         upsert_story, write=True, title="Save a STAR story"),
+    Tool("story_gaps", "What the STAR story bank still lacks: the common behavioral themes with no complete story "
+         "(and those only a draft covers), and the point-bank points (id, role or project) that no story backs. "
+         "Use it to suggest which story Varad should write next.", _schema({}), story_gaps,
+         title="STAR story gaps"),
 )
 
 BY_NAME = {t.name: t for t in TOOLS}
@@ -1176,7 +1252,8 @@ INSTRUCTIONS = (
 def annotations(t: Tool) -> dict:
     """The MCP tool annotations of a tool: read-only or not, and whether a repeat call adds a row."""
     return {"title": t.title or t.name, "readOnlyHint": not t.write, "destructiveHint": False,
-            "idempotentHint": not t.write or t.name not in ("add_lead", "log_note", "add_hiring_post", "ask_varad"),
+            "idempotentHint": not t.write or t.name not in ("add_lead", "log_note", "add_hiring_post", "ask_varad",
+                                                                     "upsert_story"),
             "openWorldHint": False}
 
 

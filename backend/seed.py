@@ -987,6 +987,8 @@ END $$;""",
         # approved résumé wordings, summary variants and skills inventory that pick-only tailoring
         # selects from (analyzer/pick_tailor.py)
         "ALTER TABLE personas ADD COLUMN IF NOT EXISTS resume_bank JSONB DEFAULT '{}'::jsonb",
+        # the STAR story bank (curator/stories.py)
+        "ALTER TABLE personas ADD COLUMN IF NOT EXISTS stories JSONB DEFAULT '[]'::jsonb",
         # Tracer links can now belong to a cover letter too — add the FK + relax
         # resume_id to nullable. Idempotent for existing DBs.
         "ALTER TABLE tracer_links ADD COLUMN IF NOT EXISTS cover_letter_id UUID REFERENCES cover_letters(id) ON DELETE CASCADE",

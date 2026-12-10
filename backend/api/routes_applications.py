@@ -949,6 +949,18 @@ def prep_bundle(app_id: str, db: Session = Depends(get_db)):
         add("## The posting")
         add(posting.strip() or "[no posting text was captured]")
 
+    # ── 3b. the STAR stories that fit (curator/stories.py), and the themes with none yet ──
+    try:
+        from backend.curator import stories as story_bank
+        from backend.models.db import Persona
+        persona = db.query(Persona).first()
+        if persona is not None:
+            jd = ((job.description or job.cached_page_text) if job else "") or ""
+            used = story_bank.used_point_ids(src.json_data if src else None, persona.resume_bank or {})
+            L.extend(story_bank.prep_lines(persona, jd, used))
+    except Exception as e:  # the prep handover must not fail over the story bank
+        logger.info("prep: story bank skipped: %s", e)
+
     # ── 4. the ask — editable in Settings → AI ───────────────────────────────
     ask = get_setting(db, "prep_ask") or ""
     add("")

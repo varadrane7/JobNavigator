@@ -52,7 +52,7 @@ WRITE_TOOLS = {"update_jobs", "mark_job_applied", "generate_cover_letter",
                "update_settings", "refresh_llm_models", "telegram_link_code", "telegram_test",
                # the connector's write tools
                "update_lead", "add_lead", "log_note", "set_everify", "ask_varad", "resolve_ask",
-               "complete_outreach", "resume_link",
+               "complete_outreach", "resume_link", "upsert_story",
                "add_qa_entry", "clone_search", "clone_company", "test_search", "test_company_scrape",
                "import_yc_companies", "bulk_activate_companies", "run_all_scrapes",
                "backfill_descriptions", "bulk_update_applications", "add_hiring_post",
@@ -65,9 +65,10 @@ NEW_READ_TOOLS = {"get_settings", "get_setting_defaults", "list_llm_models", "li
                   "get_search_test_result", "list_hiring_posts"}
 # The connector's read tools (backend/connector/tools.py).
 CONNECTOR_READ_TOOLS = {"overview", "insights", "patterns", "journal", "get_application", "search_jobs",
-                        "today", "get_profile", "list_leads", "get_lead", "list_asks", "muse_queue"}
+                        "today", "get_profile", "list_leads", "get_lead", "list_asks", "muse_queue",
+                        "list_stories", "get_story", "story_gaps"}
 # Read tools that need an id or reach out to the internet: not called in the loop below.
-_NOT_IN_READ_LOOP = {"get_search_test_result", "list_llm_models", "check_apify"}
+_NOT_IN_READ_LOOP = {"get_search_test_result", "list_llm_models", "check_apify", "get_story"}
 
 
 def _tools(c):

@@ -269,13 +269,13 @@ Interview
 - Résumé sent: {resume}
 - Interviewers / people logged: {interviewers}
 
-1. JobNavigator first: get_application {application_id} (status, notes, interviews, JD snapshot at apply); get_job {job_id} (full posting); get_resume "{resume}" (the exact résumé sent); get_profile (persona, career story, agreed answers); get_interview_prep {application_id} if that tool is there; list_leads query "{company}" and get_lead for people at the company.
+1. JobNavigator first: get_application {application_id} (status, notes, interviews, JD snapshot at apply); get_job {job_id} (full posting); get_resume "{resume}" (the exact résumé sent); get_profile (persona, career story, agreed answers); get_interview_prep {application_id} if that tool is there (it lists my best-matching STAR stories and the themes with none); list_stories and get_story for my STAR story bank; list_leads query "{company}" and get_lead for people at the company.
 2. Web research: the company's product, customers, recent news (6 months), engineering blog, tech stack, values; the team behind this role; each interviewer (LinkedIn, talks, posts, what they built).
 3. Write the interview docs:
  a) One-page cheat sheet: the role in 3 lines, my 3 strongest matches, 3 stories to land, numbers to remember, my questions.
  b) Company + role brief: map every JD requirement to a résumé bullet or story; name weak spots and how to bridge them.
  c) Résumé deep-dive: every bullet on the sent résumé, the questions it invites, crisp answers; honest about gaps exactly as the career story in get_profile states them.
- d) Likely questions for a {round}: behavioral with STAR answers drawn only from real experience in my profile and résumé; technical / system design for the JD's stack; recruiter-screen questions (visa / sponsorship, salary, why leaving, timeline) answered with the agreed answers in my profile.
+ d) Likely questions for a {round}: behavioral with STAR answers drawn from my story bank first, then only from real experience in my profile and résumé (name the themes with no story under "Confirm with Varad"); technical / system design for the JD's stack; recruiter-screen questions (visa / sponsorship, salary, why leaving, timeline) answered with the agreed answers in my profile.
  e) 5-8 smart questions to ask each interviewer, tied to their work and the team's problems.
  f) Logistics + day-of checklist: time in {timezone}, link or place, what to have open, a 30-minute warm-up.
 

@@ -980,6 +980,9 @@ class Persona(AccountScoped, Base):
     # wordings: [{id, text, lanes, keywords}]}], summaries: [{id, lanes, text}], skills_inventory, do_not_claim}.
     # Tailoring only selects ids from here; no model-written text reaches a résumé.
     resume_bank = Column(JSON, default=dict)
+    # The STAR story bank (curator/stories.py): [{id, title, situation, task, action, result, learning,
+    # point_ids (resume_bank point ids), themes, updated_at}]. Varad writes them (upsert_story); never a model.
+    stories = Column(JSON, default=list)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

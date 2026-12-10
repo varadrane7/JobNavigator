@@ -202,6 +202,19 @@ def _counts(db, today: date) -> dict:
 MAX_ASK_BUTTONS = 8
 
 
+def _story_line(db) -> str:
+    """The Sunday nudge for the STAR story bank (one STAR story a week)."""
+    from backend.curator import stories
+    try:
+        missing = stories.missing_theme_count(db)
+    except Exception:
+        return "📖 STAR stories: write this week's story (story_gaps shows what is missing)."
+    if not missing:
+        return "📖 STAR stories: every common behavioral theme has a story; rehearse one this week."
+    return (f"📖 STAR stories: {missing} of {len(stories.THEMES)} behavioral themes have no story yet; "
+            "write one this week (story_gaps shows which).")
+
+
 def morning_plan(db, today: Optional[date] = None, now: Optional[datetime] = None) -> tuple[str, Optional[dict]]:
     """(HTML text, inline keyboard or None)."""
     from backend.curator import actions
@@ -255,6 +268,7 @@ def morning_plan(db, today: Optional[date] = None, now: Optional[datetime] = Non
     if today.weekday() == 6:
         lines.append("\n🗓 <b>Sunday</b>: run the weekly review with Claude (reply and interview rates by lane, "
                      "résumé and source; adjust searches and targets).")
+        lines.append(_story_line(db))
     return "\n".join(lines), ({"inline_keyboard": kb_rows} if kb_rows else None)
 
 
