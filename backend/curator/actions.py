@@ -317,21 +317,93 @@ def jd_snapshot(job: Job) -> dict:
             "description": job.description, "captured_at": utcnow().isoformat()}
 
 
+def _aware(d):
+    return d if d is None or d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def tailored_coverage(session, job_id) -> tuple:
+    """(résumé id, coverage_pct) of the newest tailored copy for the job that has a coverage report
+    (pick_tailor.coverage_report, at json_data['_tailor_report']['coverage']), or (None, None)."""
+    from backend.models.db import Resume
+    rows = (session.query(Resume.id, Resume.json_data)
+            .filter(Resume.job_id == job_id, Resume.is_base.is_(False))
+            .order_by(Resume.updated_at.desc()).all())
+    for rid, data in rows:
+        rep = (data or {}).get("_tailor_report") or {}
+        pct = (rep.get("coverage") or {}).get("coverage_pct") if isinstance(rep.get("coverage"), dict) \
+            else rep.get("coverage_pct")
+        if isinstance(pct, (int, float)):
+            return str(rid), round(pct)
+    return None, None
+
+
+def apply_signals(session, job: Job, applied_at: Optional[datetime] = None) -> dict:
+    """What the job looked like to the apply list when Varad applied (Application.apply_signals): fit
+    (best_cv_score), keyword coverage (ats_coverage), lane, source, posting age in hours, and the coverage of
+    the newest tailored résumé for it when there is one."""
+    from backend.curator.plan import lane
+    when = _aware(applied_at) or datetime.now(timezone.utc)
+    posted = _aware(job.posted_at or job.discovered_at)
+    rid, cov = tailored_coverage(session, job.id)
+    return {"fit": round(job.best_cv_score) if job.best_cv_score is not None else None,
+            "coverage": job.ats_coverage, "lane": lane(job), "source": job.source,
+            "posting_age_hours": round((when - posted).total_seconds() / 3600, 1) if posted else None,
+            "tailored_resume_id": rid, "tailored_coverage": cov,
+            "captured_at": utcnow().isoformat()}
+
+
 def snapshot_jd_for_flush(session) -> None:
-    """before_flush: an application that is new as applied or just moved to applied, with no snapshot yet,
-    gets a frozen copy of its job's posting."""
+    """before_flush: an application that is new as applied or just moved to applied gets a frozen copy of its
+    job's posting (when it has none yet) and the apply-time signals (when it has none yet)."""
     apps = [(o, True) for o in session.new if isinstance(o, Application)]
     apps += [(o, False) for o in session.dirty if isinstance(o, Application)]
     for app, is_new in apps:
         try:
-            if app.jd_snapshot or app.job_id is None or not _became_applied(app, is_new):
+            if (app.jd_snapshot and app.apply_signals) or app.job_id is None or not _became_applied(app, is_new):
                 continue
             with session.no_autoflush:
                 job = app.job if "job" in sa_inspect(app).dict else session.get(Job, app.job_id)
-            if job is not None:
-                app.jd_snapshot = jd_snapshot(job)
+                if job is not None and not app.jd_snapshot:
+                    app.jd_snapshot = jd_snapshot(job)
+                if job is not None and not app.apply_signals:
+                    app.apply_signals = apply_signals(session, job, app.applied_at)
         except Exception as e:      # never block the application write itself
             logger.warning(f"could not snapshot the posting of application {getattr(app, 'id', None)}: {e}")
+
+
+def backfill_apply_signals(db) -> dict:
+    """Apply-time signals for the current account's applications that have none (or only backfilled ones), from
+    what is still stored: the job's fit, lane and source now (they may have moved since; marked `backfilled`),
+    keyword coverage (the job's, else the check run now on the stored posting with the current point bank), the
+    posting age at applied_at, the newest tailored copy's coverage. Commits."""
+    from backend.analyzer.ats_check import account_bank, check
+    bank = account_bank(db)
+    done = skipped = 0
+    for app in db.query(Application).all():
+        if app.apply_signals and not app.apply_signals.get("backfilled"):
+            continue        # taken at apply time: never overwritten
+        job = app.job
+        if job is None:
+            skipped += 1
+            continue
+        sig = apply_signals(db, job, app.applied_at)
+        text = job.description or (app.jd_snapshot or {}).get("description") or ""
+        if sig["coverage"] is None and text.strip() and bank.get("skills_inventory"):
+            # the check was not run on applied jobs before 2026-12-09: run it now (deterministic, current bank)
+            sig["coverage"] = check(text, bank, job.company or "")["coverage_pct"]
+            if sig["coverage"] is not None:
+                sig["coverage_from"] = "backfill, current point bank"
+        snap_posted = (app.jd_snapshot or {}).get("posted_at")
+        if sig["posting_age_hours"] is None and snap_posted and app.applied_at:
+            try:
+                sig["posting_age_hours"] = round(
+                    (_aware(app.applied_at) - _aware(datetime.fromisoformat(snap_posted))).total_seconds() / 3600, 1)
+            except (TypeError, ValueError):
+                pass
+        app.apply_signals = {**sig, "backfilled": True}
+        done += 1
+    db.commit()
+    return {"backfilled": done, "skipped_no_job": skipped}
 
 
 def queue_outreach_for_flush(session) -> None:

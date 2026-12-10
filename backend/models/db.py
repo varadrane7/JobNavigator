@@ -666,6 +666,9 @@ class Application(AccountScoped, Base):
     # The posting as it was when the job became Applied (title, company, url, description, posted_at,
     # source, captured_at), so the JD is still there after the posting is taken down or the job row changes.
     jd_snapshot = Column(JSON, nullable=True)
+    # What the job looked like to the apply list when it became Applied (curator/actions.apply_signals): fit,
+    # keyword coverage, lane, source, posting age in hours, the tailored résumé's coverage. Read by the Sunday review.
+    apply_signals = Column(JSON, nullable=True)
     # When an "application received / thank you for applying" email for it arrived (email_monitor).
     acknowledged_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

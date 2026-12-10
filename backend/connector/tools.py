@@ -335,6 +335,7 @@ def get_application(db, args):
             "acknowledged": _day(a.acknowledged_at),
             "posting_at_apply": ({k: (_short(v, DESCRIPTION_CHARS) if k == "description" else v)
                                   for k, v in a.jd_snapshot.items()} if a.jd_snapshot else None),
+            "signals_at_apply": a.apply_signals,
             "history": [{"to": t.get("to"), "at": (t.get("at") or "")[:10], "by": t.get("source")}
                         for t in (a.status_transitions or [])],
             "interviews": [{"what": i.what, "when": i.when_at.isoformat() if i.when_at else None,

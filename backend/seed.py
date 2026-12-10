@@ -998,6 +998,8 @@ END $$;""",
         # the posting frozen at apply time, and the "application received" email
         "ALTER TABLE applications ADD COLUMN IF NOT EXISTS jd_snapshot JSON",
         "ALTER TABLE applications ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ",
+        # fit, keyword coverage, lane, source, posting age and tailored coverage at apply time (curator/actions.py)
+        "ALTER TABLE applications ADD COLUMN IF NOT EXISTS apply_signals JSON",
         # cover_letters gained voice/length/from_persona (v2 Cover Letters) via manual
         # SQL on that deploy only — never added here, so any other existing DB still
         # lacks them and every insert/select against the ORM model 500s (UndefinedColumn).
