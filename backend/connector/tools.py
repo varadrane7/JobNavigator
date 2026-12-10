@@ -211,19 +211,27 @@ def _age_bucket(days) -> str:
 
 
 def _tally(rows: list, key) -> list:
-    """[{group, applied, rejected, interviews, heard_pct}] for `rows` of (application, job), largest first."""
+    """[{group, applied, rejected, interviews, heard_pct}] for `rows` of (application, job), largest first.
+    Interviews count applications that ever reached interview or offer (status_transitions)."""
+    from backend.curator import patterns as pt
     groups: dict = {}
     for a, j in rows:
         g = groups.setdefault(key(a, j) or "(none)", [0, 0, 0, 0])
         g[0] += 1
         g[1] += a.status == "rejected"
-        g[2] += a.status in ("interview", "offer")
+        g[2] += pt.interviewed(a)
         g[3] += a.status != "applied" or a.last_email_received is not None
     return [{"group": k, "applied": n, "rejected": rej, "interviews": iv, "heard_pct": round(100 * heard / n)}
             for k, (n, rej, iv, heard) in sorted(groups.items(), key=lambda kv: -kv[1][0])]
 
 
+def _ordered(rows: list, order) -> list:
+    rank = {k: i for i, k in enumerate(order)}
+    return sorted(rows, key=lambda r: rank.get(r["group"], len(rank)))
+
+
 def insights(db, args):
+    from backend.curator import patterns as pt
     since = _since(args)
     q = db.query(Application, Job).join(Job, Application.job_id == Job.id)
     if since is not None:
@@ -267,6 +275,9 @@ def insights(db, args):
         "by_resume": _tally(rows, lambda a, j: (a.cv_version_used or "").split(" → ")[0] or "(not recorded)")[:8],
         "by_posting_age": _tally(rows, lambda a, j: _age_bucket(age(a, j))),
         "by_sponsor_record": _tally(rows, lambda a, j: j.h1b_verdict or "unknown"),
+        "by_keyword_coverage": _ordered(_tally(rows, pt.job_coverage), pt.COVERAGE_BANDS),
+        "by_fit": _ordered(_tally(rows, pt.job_fit), pt.FIT_BANDS),
+        "by_tailored_coverage": _ordered(_tally(rows, pt.tailored_coverage), ("not tailored",) + pt.COVERAGE_BANDS),
         "by_apply_link": _tally(rows, lambda a, j: j.link_kind or "unknown"),
         "by_week": sorted(_tally(rows, week), key=lambda r: r["group"])[-10:],
         "flags": {"senior_title": sum(bool(_SENIOR.search(j.title or "")) for _, j in rows),

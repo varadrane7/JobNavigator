@@ -57,6 +57,41 @@ def test_the_dashboard_patch_stores_signals(api_client, test_db):
     assert a.apply_signals["fit"] == 88 and a.apply_signals["coverage"] == 90
 
 
+def _app(db, n, status="applied", transitions=None, **job):
+    j = _job(db, external_id=f"p-{n}", company=f"Co{n}", **job)
+    a = Application(job_id=j.id, status=status,
+                    status_transitions=transitions or [{"from": None, "to": status, "at": "2026-12-01", "source": "ui"}])
+    db.add(a)
+    db.commit()
+    return a
+
+
+def test_patterns_group_by_coverage_and_fit_bands_with_counts(test_db):
+    from backend.curator.patterns import patterns
+    _app(test_db, 1, ats_coverage=40, best_cv_score=55)
+    _app(test_db, 2, ats_coverage=60, best_cv_score=65, status="interview")
+    # rejected after an interview still counts as an interview
+    _app(test_db, 3, ats_coverage=90, best_cv_score=85, status="rejected",
+         transitions=[{"from": None, "to": "applied", "at": "x", "source": "ui"},
+                      {"from": "applied", "to": "interview", "at": "y", "source": "ui"},
+                      {"from": "interview", "to": "rejected", "at": "z", "source": "email"}])
+    out = patterns(test_db, 30)
+    cov = {r["group"]: r for r in out["by_keyword_coverage"]}
+    assert [r["group"] for r in out["by_keyword_coverage"]] == ["<50", "50-69", "85+"]
+    assert cov["85+"]["interviews"] == 1 and cov["85+"]["applied"] == 1 and cov["85+"]["small"] is True
+    assert cov["50-69"]["interview_pct"] == 100 and cov["<50"]["reply_pct"] == 0
+    assert {r["group"] for r in out["by_fit"]} == {"<60", "60-69", "80+"}
+    assert out["by_tailored_coverage"][0]["group"] == "not tailored"
+    assert out["totals"]["interviews"] == 2
+
+
+def test_insights_has_the_coverage_and_fit_bands(test_db):
+    from backend.connector import tools
+    _app(test_db, 1, ats_coverage=72, best_cv_score=71)
+    out = json.loads(tools.call(test_db, "insights", {}, True))
+    assert out["by_keyword_coverage"][0]["group"] == "70-84" and out["by_fit"][0]["group"] == "70-79"
+
+
 def test_backfill_fills_only_applications_without_signals(test_db):
     from backend.curator.actions import backfill_apply_signals
     j1 = _job(test_db, external_id="a", best_cv_score=60, ats_coverage=40)
