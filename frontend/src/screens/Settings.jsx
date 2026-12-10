@@ -775,6 +775,7 @@ export default function Settings() {
         B('Chat ID', 'Your Telegram chat — get it by messaging @userinfobot.', 'telegram_chat_id', { mono: true, w: '135px' }),
         SW('Job alerts', 'A message for every new job scoring at or above the threshold below.', 'Off — no per-job messages.', 'telegram_job_alerts', { dflt: true, hide: () => val('telegram_enabled') === 'false' }),
         B('Score threshold', 'Only jobs scoring at or above this trigger an instant alert.', 'fit_score_threshold', { mono: true, int: true, w: '135px', hide: () => val('telegram_enabled') === 'false' || val('telegram_job_alerts') === 'false' }),
+        B('Keyword coverage minimum', 'The apply list leaves out jobs whose posting your point bank covers less than this (percent).', 'ats_min_coverage', { mono: true, int: true, w: '135px' }),
         SW('Daily digest', 'New jobs, strong matches and replies, once a day (schedule under Scheduler).', 'Off — no digest.', 'telegram_digest', { dflt: true, hide: () => val('telegram_enabled') === 'false' }),
         SW('Reply alerts', 'A message when a company answers by email.', 'Off — replies show in Applications only.', 'telegram_reply_alerts', { dflt: true, hide: () => val('telegram_enabled') === 'false' }),
         SW('Curator summary', 'The morning count of picks and people from the curator.', 'Off — check Today instead.', 'telegram_curator_summary', { dflt: true, hide: () => val('telegram_enabled') === 'false' }),

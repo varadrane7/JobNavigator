@@ -31,6 +31,7 @@ def test_int_keys_match_the_rows_settings_marks_int():
     """Derived from the seeded defaults; must equal what Settings.jsx types as numeric."""
     assert INT_SETTING_KEYS == {
         "fit_score_threshold",
+        "ats_min_coverage",
         "scrape_interval_minutes",
         "email_check_interval_minutes",
         "job_archive_after_days",

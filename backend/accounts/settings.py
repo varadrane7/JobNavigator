@@ -111,7 +111,7 @@ _SECTIONS = [
     # MT-17: telegram_bot_mode / telegram_bot_token pick a member's own bot (the owner always
     # uses the household bot); telegram_own_webhook_secret signs that bot's webhook (never served).
     ("notifications", "Notifications", OWN_ALWAYS, OWN, ["notifications"], [
-        "telegram_enabled", "telegram_chat_id", "fit_score_threshold",
+        "telegram_enabled", "telegram_chat_id", "fit_score_threshold", "ats_min_coverage",
         "telegram_job_alerts", "telegram_digest", "telegram_reply_alerts", "telegram_curator_summary", "telegram_nag",
         "telegram_bot_mode", "telegram_bot_token", "telegram_own_webhook_secret"]),
     # The household bot's webhook secret: one per bot, the bot is the install's (owner's).
