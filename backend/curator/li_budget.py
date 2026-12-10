@@ -1,6 +1,6 @@
 """How much LinkedIn each signed-in session (mock / main) may still be asked today.
 
-Every LinkedIn caller (curator people search, lead scout, employer-link lookup) goes through this:
+Every LinkedIn caller (curator people search, employer-link lookup) goes through this:
 a daily count per session and a cooldown after a 429, checkpoint or login wall, so a throttled
 session is left alone and the next caller goes to the other one or waits. Keyed by the session's
 cookie jar, so the owner, a member on 'inherit' and an install-level pass share one budget, and a
@@ -14,17 +14,18 @@ It fails CLOSED: when the count cannot be read or the load cannot be recorded, t
 and the error is logged, because a load that could not be recorded could be granted again after a
 restart. The cooldown after a 429 stays process-local (a restart means a fresh look at the session).
 
-Per-run share: with curate_runs_per_day >= 2 the curator's scheduled runs split each session's daily
+Per-run share (the daily curator pick run and the lead scout that claimed these shares were removed;
+nothing outside the tests calls begin_run / begin_scout now): with curate_runs_per_day >= 2 the curator's scheduled runs split each session's daily
 cap by `linkedin_run_split` (default "8,5") with `linkedin_run_reserve` (default 2) held back. The
 numbers are weights: the main session (15) gives exactly 8 / 5 / 2, the mock session (60) 32 / 20 / 8.
  * Run N (claimed atomically, 1 = first of the day) may take only its own share. A run beyond the
    planned ones gets NO share of its own: it is refused, so the reserve is never eaten.
  * A manual "Run now" does not claim an ordinal, so it cannot shift the scheduled runs' shares and
    never takes one: it may use only what the plan leaves over (the reserve and rounding), counted in
-   the "reserve" bucket it shares with the lead scout, and still within the daily total.
+   the "reserve" bucket (shared with the SCOUT ordinal), and still within the daily total.
  * A crashed run keeps the ordinal it claimed and what it loaded stays counted; its unspent part is
    not handed to a later run (conservative). A restart of the day's runs counts as the next run.
- * Callers outside a run (lead scout, link lookup) draw on the daily total only; the total is never
+ * Callers outside a run (link lookup) draw on the daily total only; the total is never
    exceeded under any setting combination. With one run a day there is no split.
 """
 import contextvars

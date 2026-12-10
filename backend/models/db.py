@@ -339,7 +339,7 @@ class Contact(AccountScoped, Base):
     # ("contacted", from before the lead pipeline, reads as requested)
     status = Column(String, default="new")
     purpose = Column(String, default="job")              # job | network
-    # The lead scout (curator/scout.py) finds people independent of jobs:
+    # Leads (curator/leads.py; logged by Muse or by hand) can be people independent of jobs:
     lead_kind = Column(String, nullable=True)            # job | network | hiring_post | project_fit | alumni | founder
     degree = Column(Integer, nullable=True)              # 1 / 2 / 3 in the user's own network (main session), None unknown
     score = Column(Integer, nullable=True)               # 0..100, how worth the time this person is
@@ -973,7 +973,7 @@ class Persona(AccountScoped, Base):
     preferences = Column(JSON, default=dict)
     resume_content = Column(JSON, default=dict)
     qa_bank = Column(JSON, default=list)
-    # Who the user is to the people they network with (curator/scout.py): every project with what it
+    # Who the user is to the people they network with (read when drafting outreach): every project with what it
     # shows, pitch, affinities (schools, past employers), asks, visa note. Projects are kept by hand or over MCP.
     networking = Column(JSON, default=dict)
     # Approved résumé wordings for pick-only tailoring (analyzer/pick_tailor.py): {points: [{id, entry,

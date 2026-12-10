@@ -957,7 +957,7 @@ END $$;""",
         # writing_samples retired — voice now comes from the paired resume + persona
         # preferences (see cover-letter feature). Idempotent drop for existing DBs.
         "ALTER TABLE personas DROP COLUMN IF EXISTS writing_samples",
-        # networking profile for the lead scout (curator/scout.py)
+        # networking profile: projects, pitch and affinities used when drafting outreach
         "ALTER TABLE personas ADD COLUMN IF NOT EXISTS networking JSONB DEFAULT '{}'::jsonb",
         # approved résumé wordings, summary variants and skills inventory that pick-only tailoring
         # selects from (analyzer/pick_tailor.py)
@@ -1010,7 +1010,7 @@ END $$;""",
         "CREATE INDEX IF NOT EXISTS ix_jobs_discovered_at ON jobs(discovered_at)",
         "ALTER TABLE contacts ADD COLUMN IF NOT EXISTS location VARCHAR",
         "ALTER TABLE contacts ADD COLUMN IF NOT EXISTS purpose VARCHAR DEFAULT 'job'",
-        # the lead pipeline (curator/scout.py)
+        # the lead pipeline (leads logged through curator/leads.py)
         "ALTER TABLE contacts ADD COLUMN IF NOT EXISTS lead_kind VARCHAR",
         "ALTER TABLE contacts ADD COLUMN IF NOT EXISTS degree INTEGER",
         "ALTER TABLE contacts ADD COLUMN IF NOT EXISTS score INTEGER",
