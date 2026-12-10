@@ -88,7 +88,7 @@ DEFAULT_SETTINGS = {
     "reject_cron": ("0 4 * * *", "Auto-reject cron (min hour day month dow). Empty = disabled"),
     # ── Daily curator (backend/curator) ──
     "curate_embed_model": ("text-embedding-nomic-embed-text-v1.5", "Embedding model on the OpenAI (Local) server used to pre-filter by résumé similarity. Empty = skip"),
-    "outreach_drafts_enabled": ("true", "Draft connection notes, cold emails and talking points for the people the curator and the network scout find. 'false' still finds and stores people but drafts nothing; drafts already written stay. Per profile."),
+    "outreach_drafts_enabled": ("true", "Draft connection notes, cold emails and talking points for the people found. 'false' still finds and stores people but drafts nothing; drafts already written stay. Per profile."),
     "hiring_post_comment_dm": ("true", "Hiring-post leads get the course's comment-then-DM play: Muse comments on the post, and muse_queue shows the DM (2-3 quantified achievements, résumé and portfolio links, a 15-minute ask) 24 hours later. 'false' leaves hiring-post leads on the normal connection-note path. Per profile."),
     "curate_countries": ('["US"]', "Countries this account's Top picks come from (ISO codes, e.g. DE, NL, IE, AE). Without US the curator reads sponsorship from the posting instead of H-1B data"),
     "telegram_job_alerts": ("true", "Telegram: an alert for every new job scoring at or above the threshold"),
@@ -111,8 +111,6 @@ DEFAULT_SETTINGS = {
     "llm_local_api_key": ("", "Token of the local model server (LM Studio: Developer › Server settings › Require API key). Empty = none"),
     "linkedin_mock_daily_cap": ("60", "LinkedIn searches per day on the mock session (people, posts); the main session takes over when it is spent or throttled"),
     "linkedin_main_daily_cap": ("15", "LinkedIn searches per day on the main (personal) session: network checks and mock fallback"),
-    "linkedin_run_split": ("8,5", "With 2 or more curator runs a day: how a LinkedIn session's daily cap is shared across the runs, as weights (default 8,5 of 15 loads). Ignored with one run a day"),
-    "linkedin_run_reserve": ("2", "Weight held back from the curator's runs for the lead scout and other callers (default 2 of 15 loads). Ignored with one run a day"),
     "linkedin_cooldown_hours": ("6", "Hours a LinkedIn session is left alone after a 429, checkpoint or sign-in wall"),
     "linkedin_lookup_max_per_scrape": ("40", "Most LinkedIn jobs the employer-link lookup asks the mock session about after one scrape"),
     "linkedin_lookup_owner_only": ("true", "The employer-link lookup spends mock-session loads only on the owner's LinkedIn jobs; a member's jobs get answers already stored"),

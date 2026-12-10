@@ -55,7 +55,6 @@ def test_int_keys_match_the_rows_settings_marks_int():
         "followup_close_after_days",
         "followup_daily_limit",
         "due_ageing_days",
-        "linkedin_run_reserve",
         "curate_concurrency",
     }
 

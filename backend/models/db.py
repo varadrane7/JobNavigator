@@ -384,8 +384,7 @@ class CompanyEverify(Base):
 class LiUsage(Base):
     """LinkedIn page loads made on one signed-in session on one local day (curator/li_budget.py).
     `jar` is the session's cookie jar path (so accounts sharing a jar share the count), `bucket` is
-    "all" for every load, "run<N>" for the loads of the day's Nth curator run, and "_runs" counts
-    the runs begun that day. Persisted so an app restart does not forget what the day has used."""
+    "all" for every load (plus "off:<kind>" markers). Persisted so an app restart does not forget what the day has used."""
     __tablename__ = "li_usage"
 
     jar = Column(String, primary_key=True)

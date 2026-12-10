@@ -21,7 +21,6 @@ def budget(test_db, monkeypatch):
     settings = {}
     monkeypatch.setattr(li_budget, "_jar", lambda which: f"/jars/{which}.json")
     monkeypatch.setattr(li_budget, "_setting_int", lambda key, default: int(settings.get(key, default)))
-    monkeypatch.setattr(li_budget, "_setting_str", lambda key, default: str(settings.get(key, default)))
     li_budget.reset_all()
     yield settings
     li_budget.reset_all()
@@ -420,50 +419,6 @@ async def test_a_company_whose_facets_were_dropped_is_not_marked_searched(budget
     assert cf.searched_since(["stripe"], local_today()) == {}
 
 
-# ── allocation across two runs ───────────────────────────────────────────────
-
-async def test_two_runs_stay_within_their_shares_and_the_daily_total(budget, ids):
-    """Main session: 15 loads a day, runs 8 and 5, 2 held back. Seven companies, none with people, so every
-    top-3 company costs 3 loads and every other 2."""
-    cos = ["Stripe", "Ramp", "Brex", "Zed", "Yan", "Xi", "Wu"]
-    for n in cos[3:]:
-        entity_ids.remember("company", n, str(900 + len(n) * 7 + ord(n[0])))
-    today = local_today()
-    spent, searched = [], []
-    for ordinal in (1, 2):
-        li_budget.enter_run(ordinal, 2)
-        li = FakeLI()
-        p = cf.plan(_top(*cos), today, day_cap=5)
-        used0 = li_budget.used("main")
-        for rank, c in enumerate(cos, 1):
-            d = p[cf.key_of(c)]
-            if d["action"] == "search":
-                got = await cf.people_for(li, {**JOB, "company": c}, d, want=2, aff=AFF, today=today)
-                assert got == []
-        spent.append(li_budget.used("main") - used0)
-        searched.append(cf.searched_count(today))
-    li_budget.end_run()
-    assert spent[0] <= 8 and spent[1] <= 5 and sum(spent) <= 13 <= li_budget.cap("main") - 2
-    assert searched[1] <= 5                                         # the day's company cap holds across both runs
-    assert li_budget.used("main") == sum(spent)
-    assert spent[0] == 8 and searched[0] == 2                       # run 1: 3 + 3 loads, 2 more cut off by the budget: that company stays eligible
-
-
-def test_the_scout_draws_only_on_the_reserve(budget):
-    li_budget.begin_scout(2)
-    taken = 0
-    while li_budget.take("main"):
-        taken += 1
-    assert taken == 2 and li_budget.remaining("main") == 0           # 15 - 8 - 5
-    li_budget.end_run()
-    li_budget.begin_run(2)
-    assert li_budget.remaining("main") == 8                         # the runs' shares were not touched
-    li_budget.end_run()
-    li_budget.begin_scout(1)                                        # one curator run a day: no split, daily total only
-    assert li_budget.remaining("main") == 15 - 2
-    li_budget.end_run()
-
-
 # ── find_contacts end to end ─────────────────────────────────────────────────
 
 # ── the scout shares the allocator ───────────────────────────────────────────
@@ -545,17 +500,6 @@ def test_cached_people_skip_connections_and_unverified_companies(test_db):
     cf.remember_scouted([{**person("Cur Current", "CTO"), "company": "Zed", "lead_kind": "alumni", "company_verified": True},
                          {**person("Par Parsed", "CTO at Zed"), "company": "Zed", "lead_kind": "alumni", "company_verified": False}], today)
     assert [p["name"] for p in cf.cached_people("zed", today)] == ["Cur Current"]
-
-
-# ── one reserve for the scout and a manual run ───────────────────────────────
-
-def test_scout_and_manual_run_share_one_reserve(budget):
-    li_budget.begin_scout(2)
-    assert li_budget.take("main") and li_budget.take("main") and not li_budget.take("main")
-    li_budget.end_run()
-    li_budget.begin_run(2, manual=True)
-    assert li_budget.remaining("main") == 0 and not li_budget.take("main")        # the scout already used the 2
-    li_budget.end_run()
 
 
 # ── ids: conflicts ───────────────────────────────────────────────────────────
