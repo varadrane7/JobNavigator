@@ -31,6 +31,7 @@ to the day's second run for free. A company where the owner already has a connec
 degree one) is not searched: that contact is surfaced.
 """
 import logging
+import re
 from datetime import date, timedelta
 
 from sqlalchemy import or_
@@ -54,6 +55,30 @@ QTYPES = ("alumni", "posts_company", "role", "ex_colleague")     # kinds of face
 _ROLE_TITLES = ("recruiter", "software engineer")
 POST_EVIDENCE_MAX = 500         # characters of a hiring post kept as evidence
 _TITLE_KIND = {"recruiter": "recruiter", "software engineer": "engineer"}
+
+
+# ── hiring-post cards (moved here from the removed lead scout) ───────────────
+
+def company_from_headline(headline: str) -> str:
+    m = re.search(r"(?:\bat|@)\s+([A-Z0-9][\w&.\- ]{1,40}?)(?:\s*[|,·•(]|$)", headline or "")
+    return m.group(1).strip() if m else ""
+
+
+def parse_post(p: dict) -> dict | None:
+    """A lead from a LinkedIn post card: the actor block reads 'Name\\nHeadline\\n...'."""
+    lines = [l.strip(" •·") for l in (p.get("actor") or "").splitlines() if l.strip(" •·")]
+    lines = [l for l in lines if not re.match(r"^(\d+[smhdw]\b|follow|.*followers|promoted|edited|\d(st|nd|rd)|view my |"
+                                                r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{1,2}$)", l, re.I)]
+    if not lines or not p.get("author_url") or "/in/" not in p["author_url"]:
+        return None
+    name = re.sub(r"\s*(View .*|’s profile|'s profile).*$", "", lines[0]).strip()
+    headline = lines[1] if len(lines) > 1 else ""
+    text = p.get("text") or ""
+    if not re.search(r"\bhiring\b|\bjoin (us|our team)\b|\bwe'?re looking\b|\bopen (role|position)s?\b", text, re.I):
+        return None
+    return {"name": name, "headline": headline, "url": p["author_url"].split("?")[0],
+            "company": company_from_headline(headline), "location": None, "country": None,
+            "evidence": text[:500], "source": p.get("source")}
 
 
 def key_of(company: str) -> str:
@@ -354,7 +379,6 @@ async def facet_search(li: LinkedInPeople, company: str, *, want: int, top3: boo
         role_hits += len(found) - before
     if top3 and not enough() and room("posts_company"):
         from backend.curator import audience as aud
-        from backend.curator.scout import parse_post
         posts = await li.search_posts("hiring", author_company=cid, qtype="posts_company", name=company)
         leads = [lead for lead in (parse_post(p) for p in posts) if lead]
         hits = [{**lead, "from_post": True, "evidence": lead["evidence"][:POST_EVIDENCE_MAX]} for lead in leads]

@@ -79,7 +79,7 @@ def _is_enabled() -> bool:
 
 # One switch per kind of message (Settings › Notifications), under the master `telegram_enabled`.
 # Unset reads as on, so an install keeps what it had until the user turns one off.
-FEATURES = ("telegram_job_alerts", "telegram_digest", "telegram_reply_alerts", "telegram_curator_summary",
+FEATURES = ("telegram_job_alerts", "telegram_digest", "telegram_reply_alerts",
             "telegram_nag", "telegram_scrape_health", "telegram_session_alerts")
 
 

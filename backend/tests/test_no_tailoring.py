@@ -56,8 +56,8 @@ def test_an_old_tailored_resume_still_lists_and_opens(client, test_db):
 def test_removed_tailoring_settings_are_ignored_not_refused(client):
     r = client.patch("/api/settings", json={"tailor_auto_quick_score": "full", "cv_tailor_prompt": "x"})
     assert r.status_code == 200 and r.json()["updated"] == []
-    mixed = client.patch("/api/settings", json={"tailor_auto_quick_score": "full", "curate_count": "7"})
-    assert mixed.status_code == 200 and mixed.json()["updated"] == ["curate_count"]
+    mixed = client.patch("/api/settings", json={"tailor_auto_quick_score": "full", "invites_daily_cap": "7"})
+    assert mixed.status_code == 200 and mixed.json()["updated"] == ["invites_daily_cap"]
     assert client.patch("/api/settings", json={"totally_made_up_key": "1"}).status_code == 400
 
 
@@ -70,12 +70,12 @@ def test_cleanup_removes_the_tailoring_settings_for_every_account(test_db):
     for aid in (None, member.id):
         test_db.add_all([Setting(key="cv_tailor_prompt", value="old", account_id=aid),
                          Setting(key="tailor_auto_quick_score", value="light", account_id=aid),
-                         Setting(key="curate_count", value="9", account_id=aid)])
+                         Setting(key="invites_daily_cap", value="9", account_id=aid)])
     test_db.commit()
     cleanup_removed_settings(test_db)
     keys = [r.key for r in test_db.query(Setting).all()]
     assert "cv_tailor_prompt" not in keys and "tailor_auto_quick_score" not in keys
-    assert keys.count("curate_count") == 2
+    assert keys.count("invites_daily_cap") == 2
 
 
 def test_persona_api_reports_the_drafts_flag_and_never_stores_it(client, test_db):

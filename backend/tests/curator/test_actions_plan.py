@@ -284,13 +284,9 @@ def test_rest_create_and_list_asks(api_client, test_db):
     assert api_client.get("/api/actions", params={"status": "done"}).json()["total"] == 1
 
 
-def test_today_says_whether_the_curator_runs(api_client, test_db):
-    put_setting(test_db, "curate_cron", "")
-    test_db.commit()
+def test_today_says_the_curator_is_off(api_client, test_db):
+    # the daily curator pick run was removed: Today always gets curator_on False
     assert api_client.get("/api/curator/today").json()["curator_on"] is False
-    put_setting(test_db, "curate_cron", "30 4 * * *")
-    test_db.commit()
-    assert api_client.get("/api/curator/today").json()["curator_on"] is True
 
 
 def test_undoing_applied_takes_back_the_untouched_outreach_task(test_db):

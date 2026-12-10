@@ -87,35 +87,6 @@ def test_backfill_is_a_dry_run_unless_applied(test_db):
     assert everify.flag(test_db, "Acme", "Another Acme job, no mention.") == "yes"          # the flag is the company's
 
 
-def test_scores_are_identical_with_and_without_the_flag(test_db, monkeypatch):
-    """Nothing in scoring reads the flag or the phrase: rank() gives the same score, parts and order either way."""
-    from datetime import datetime, timezone
-    from backend.curator import run, scoring
-    import inspect
-    assert "verify" not in inspect.getsource(scoring).lower() and "everify" not in inspect.getsource(run.rank).lower()
-    now = datetime.now(timezone.utc)
-    monkeypatch.setattr(run, "_resume_names", lambda: {})
-    cfg = {"weights": None, "target_min": 100000, "target_max": 150000, "countries": ["US"], "ignore_h1b": False}
-
-    def job(i, company, desc):
-        return {"id": i, "company": company, "title": "Backend Engineer", "url": "", "description": desc, "posted_at": now,
-                "best_cv_score": 70 + i, "best_cv": None, "lca": 40, "approval": 0.8, "jd_flag": False,
-                "salary_min": 120000, "salary_max": 160000, "source": "direct", "loc_country": "US"}
-
-    def ranked():
-        jobs = [job(1, "Acme", "Build APIs. Acme participates in E-Verify."), job(2, "Beta", "Build APIs."),
-                job(3, "Gamma", "Build APIs. We do not use E-Verify.")]
-        return [(j["id"], j["score"], j["parts"]) for j in run.rank(jobs, {}, {}, cfg, now)]
-    plain = ranked()
-    for company, status in (("Acme", "yes"), ("Beta", "no"), ("Gamma", "unknown")):
-        everify.set_status(test_db, company, status, "test")
-    test_db.commit()
-    assert ranked() == plain
-    # and the same jobs without the sentence score the same as with it
-    bare = [job(1, "Acme", "Build APIs."), job(2, "Beta", "Build APIs."), job(3, "Gamma", "Build APIs.")]
-    assert [(j["id"], j["score"]) for j in run.rank(bare, {}, {}, cfg, now)] == [(i, s_) for i, s_, _p in plain]
-
-
 def test_the_flag_is_on_job_and_lead_payloads_and_settable_by_api_and_tool(api_client, test_db):
     from backend.connector import tools
     from backend.models.db import Contact

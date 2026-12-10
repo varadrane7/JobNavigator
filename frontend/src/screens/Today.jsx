@@ -2,18 +2,15 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import api from '../api'
 import { useToasts, ToastStack } from '../Toast'
-import { Button, Card, HeaderRow, Helper, Input, Label, Link, Meter, Mono, PageTitle, Select, Tag, Textarea, Heading, Notice, Spinner, scoreTone } from '../ui'
+import { Button, Card, HeaderRow, Helper, Input, Label, Link, Mono, PageTitle, Select, Tag, Textarea, Heading, Notice, Spinner, scoreTone } from '../ui'
 import { agoShort, tzDateKey, TZ_SHORT } from '../time'
-import { fetchRunOutcome, runFailed, runFailureReason } from '../hooks'
 import TailorPanel from './TailorPanel'
 import '../theme.css'
 
-// Today: the daily curator's ranked Top list (backend/curator), the people to
-// contact about it, and "people to know": decision makers at good companies with
-// no posting for the user today. Rank is the order to apply in; everything is meant to be done today.
-// Applied / skipped jobs and contacted / skipped people sink into a "Done" section at the bottom.
+// Today: the morning plan (backend/curator/plan.py: asks, the fresh apply list, Muse's outreach queue) and
+// the people found today. The daily curator's ranked Top list was removed (the plan picks the jobs, Muse finds
+// people); contacted / skipped people sink into a "Done" section at the bottom.
 
-const PARTS = [['fit', 'Fit'], ['fresh', 'Fresh'], ['visa_comp', 'Visa / pay'], ['reply', 'Reply odds']]
 const KIND = { founder: 'Founder', hiring_manager: 'Hiring manager', recruiter: 'Recruiter', engineer: 'Engineer' }
 // the lead pipeline's first steps; the rest (connected, messaged, replied, referral) live on People
 const CONTACT_STATUS = [['new', 'New'], ['requested', 'Requested'], ['skip', 'Skip']]
@@ -21,59 +18,9 @@ const CONTACT_DONE = new Set(['requested', 'connected', 'messaged', 'replied', '
 // the lead scout's people (curator/scout.py) are worked on the People screen, not here
 const SCOUTED = new Set(['hiring_post', 'project_fit', 'alumni', 'founder'])
 const DIM = 0.55   // dims the card's text, never the card: opacity would trap the status dropdown under later cards
-const SORTS = [['rank', 'Rank'], ['fit', 'Fit'], ['newest', 'Newest'], ['company', 'Company']]
-const SORT_BY = {
-  rank: (a, b) => (a.rank ?? 1e9) - (b.rank ?? 1e9),
-  fit: (a, b) => (b.best_score ?? -1) - (a.best_score ?? -1) || (a.rank ?? 1e9) - (b.rank ?? 1e9),
-  newest: (a, b) => String(b.posted_at || '').localeCompare(String(a.posted_at || '')),
-  company: (a, b) => String(a.company || '').localeCompare(String(b.company || '')) || (a.rank ?? 1e9) - (b.rank ?? 1e9),
-}
-
 const copy = async (text, push, what) => {
   try { await navigator.clipboard.writeText(text); push({ kind: 'success', msg: `${what} copied` }) }
   catch { push({ kind: 'error', msg: 'Clipboard unavailable' }) }
-}
-
-function JobCard({ j, onStatus, onCoverLetter }) {
-  const [open, setOpen] = useState(false)
-  const done = j.status !== 'saved'
-  return (
-    <Card style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: done ? '6px 14px' : '10px 14px', opacity: done ? DIM : 1 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-        <Mono size="lg" style={{ flex: '0 0 28px', textAlign: 'right' }}>{j.rank}</Mono>
-        <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column' }}>
-          <Link href={j.url} target="_blank" rel="noreferrer" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{j.title}</Link>
-          <Helper size="xs" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {j.company}{j.location ? ` · ${j.location}` : ''}{j.posted_at ? ` · ${agoShort(j.posted_at)} ago` : ''}
-          </Helper>
-        </div>
-        {j.best_score != null && <Tag tone={scoreTone(j.best_score)} title={`Résumé fit (${j.best_cv || 'best'})`}>{Math.round(j.best_score)}</Tag>}
-        {j.h1b_lca_count ? <Tag tone="accent" title="H-1B LCAs filed by this company">H-1B {j.h1b_lca_count}</Tag>
-          : j.h1b_verdict && j.h1b_verdict !== 'unknown' ? <Tag tone={j.h1b_verdict === 'likely' ? 'good' : 'neutral'} title="Sponsor record">H-1B {j.h1b_verdict}</Tag> : null}
-        {(j.parts || {}).tracked ? <Tag tone="accent" title="On your Companies list">Your list</Tag> : null}
-        {done
-          ? <Tag tone={j.status === 'applied' ? 'good' : 'neutral'}>{j.status}</Tag>
-          : <>
-              <Button size="xs" variant="primary" onClick={() => onStatus(j, 'applied')}>Applied</Button>
-              <Button size="xs" variant="ghost" onClick={() => onStatus(j, 'skip')}>Skip</Button>
-            </>}
-        <Button size="xs" variant="ghost" onClick={() => onCoverLetter(j)}
-          title={j.best_cv ? `Cover letter for this job, from ${j.best_cv}` : 'Cover letter for this job'}>Cover letter</Button>
-        <Button size="xs" variant="ghost" onClick={() => setOpen((v) => !v)} ariaLabel="Why this job">{open ? '▴' : '▾'}</Button>
-      </div>
-      {!done && <Helper size="xs" style={{ paddingLeft: 38 }}>{j.reason}</Helper>}
-      {open && (
-        <div style={{ paddingLeft: 38, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: '6px 18px' }}>
-          {PARTS.map(([k, name]) => (
-            <div key={k} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-              <Label size="xs">{name} · {(j.parts || {})[k] == null ? 'unknown' : Math.round((j.parts || {})[k] * 100)}</Label>
-              <Meter value={(j.parts || {})[k] || 0} />
-            </div>
-          ))}
-        </div>
-      )}
-    </Card>
-  )
 }
 
 function ContactCard({ c, job, onStatus, push }) {
@@ -247,11 +194,9 @@ function MorningPlan({ plan, onResolve, onSend, onDraftSaved, onApplied, onSkip,
 export default function Today() {
   const navigate = useNavigate()
   const { toasts, push, dismiss } = useToasts()
-  const [sort, setSort] = useState('rank')
-  const [day, setDay] = useState(tzDateKey())
+  const day = tzDateKey()
   const [data, setData] = useState(null)
   const [err, setErr] = useState(null)
-  const [running, setRunning] = useState(false)
   const [due, setDue] = useState(null)
   const [plan, setPlan] = useState(null)
   const [planMore, setPlanMore] = useState(0)
@@ -318,46 +263,6 @@ export default function Today() {
   }, [day])
   useEffect(() => { load() }, [load])
 
-  // a run started here (or by the 4 AM cron) keeps the button spinning until it leaves /monitor/active
-  useEffect(() => {
-    let dead = false
-    let runId = null
-    const tick = async () => {
-      try {
-        const { data: runs } = await api.get('/monitor/active')
-        const live = (runs || []).find((r) => r.job_type === 'curate')
-        if (dead) return
-        if (live) { runId = live.run_id || live.id || runId; setRunning(true) }
-        else if (running) {
-          setRunning(false)
-          const run = runId ? await fetchRunOutcome(runId, 'curate') : null
-          if (run && runFailed(run)) push({ kind: 'error', msg: `Curation failed — ${runFailureReason(run)}` })
-          load()
-        }
-      } catch { /* the next tick retries */ }
-    }
-    tick()
-    const iv = setInterval(tick, running ? 4000 : 30000)
-    return () => { dead = true; clearInterval(iv) }
-  }, [running, load, push])
-
-  const runNow = async () => {
-    try {
-      await api.post('/curator/run')
-      setRunning(true)
-      push({ kind: 'progress', msg: 'Curating — searching, scoring and ranking; this takes a few minutes' })
-    } catch (e) {
-      push({ kind: 'error', msg: e?.response?.status === 409 ? 'Already running' : 'Could not start curation' })
-    }
-  }
-
-  const setJobStatus = async (j, status) => {
-    try {
-      await api.patch(`/jobs/${j.id}`, status === 'skip' ? { status: 'skip', saved: false } : { status })
-      setData((d) => ({ ...d, jobs: d.jobs.map((x) => (x.id === j.id ? { ...x, status } : x)) }))
-      window.dispatchEvent(new CustomEvent('jn:counts-changed'))
-    } catch { push({ kind: 'error', msg: 'Could not update the job' }) }
-  }
   const setContactStatus = async (c, status) => {
     try {
       await api.patch(`/contacts/${c.id}`, { status })
@@ -365,46 +270,24 @@ export default function Today() {
     } catch { push({ kind: 'error', msg: 'Could not update the contact' }) }
   }
 
-  // ?job= picks the job, ?resume= the résumé it scored best against (same deep link as the Feed's `c`)
-  const openCoverLetter = (j) => navigate(`/cover-letters?job=${j.id}${j.best_cv_id ? `&resume=${encodeURIComponent(j.best_cv_id)}` : ''}`)
-
   const allJobs = data?.jobs || []
   const allContacts = useMemo(() => (data?.contacts || []).filter((c) => !SCOUTED.has(c.lead_kind)), [data])
   const jobContacts = useMemo(() => allContacts.filter((c) => c.purpose !== 'network'), [allContacts])
   const network = useMemo(() => allContacts.filter((c) => c.purpose === 'network' && !CONTACT_DONE.has(c.status)), [allContacts])
-  const applied = allJobs.filter((j) => j.status === 'applied').length
+  // a lead found for an older Top pick still names its job (the jobs of past days' lists)
   const jobById = useMemo(() => Object.fromEntries(allJobs.map((j) => [j.id, j])), [allJobs])
-  const sortedJobs = useMemo(() => [...allJobs].sort(SORT_BY[sort]), [allJobs, sort])
-  const todo = useMemo(() => sortedJobs.filter((j) => j.status === 'saved'), [sortedJobs])
-  const doneJobs = useMemo(() => sortedJobs.filter((j) => j.status !== 'saved'), [sortedJobs])
-  // people follow the job list's order
-  const pos = useMemo(() => Object.fromEntries(todo.concat(doneJobs).map((j, i) => [j.id, i])), [todo, doneJobs])
-  const byJob = (a, b) => ((pos[a.job_id] ?? 1e9) - (pos[b.job_id] ?? 1e9))
-  const contacts = useMemo(() => jobContacts.filter((c) => !CONTACT_DONE.has(c.status)).sort(byJob),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [jobContacts, pos])
-  const doneContacts = useMemo(() => allContacts.filter((c) => CONTACT_DONE.has(c.status)).sort(byJob),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allContacts, pos])
-  const curatorOn = data?.curator_on !== false     // older backends send nothing: keep the list
-  const dayOpts = useMemo(() => {
-    const ds = new Set([tzDateKey(), ...(data?.days || [])])
-    return [...ds].sort().reverse().map((d) => [d, d === tzDateKey() ? `Today · ${d}` : d])
-  }, [data])
+  const contacts = useMemo(() => jobContacts.filter((c) => !CONTACT_DONE.has(c.status)), [jobContacts])
+  const doneContacts = useMemo(() => allContacts.filter((c) => CONTACT_DONE.has(c.status)), [allContacts])
 
   return (
     <div style={{ position: 'relative', flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <HeaderRow as="header" variant="screen" align="flex-end" style={{ gap: 18 }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
           <PageTitle>Today</PageTitle>
-          <Helper>{curatorOn
-            ? (allJobs.length ? `${allJobs.length} picks · ${applied} applied · ${allContacts.length} people · ranked in ${TZ_SHORT}` : 'The curator runs every morning and saves the best jobs here')
-            : `Fresh jobs to apply to, asks for you and Muse's outreach · ${TZ_SHORT}`}</Helper>
+          <Helper>{`Fresh jobs to apply to, asks for you and Muse's outreach · ${TZ_SHORT}`}</Helper>
         </div>
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10 }}>
           {due ? <Button variant="ghost" onClick={() => navigate('/people')} title="People whose next step is due">{due} network action{due === 1 ? '' : 's'} due</Button> : null}
-          {curatorOn && <Select value={day} options={dayOpts} onPick={setDay} width="170px" ariaLabel="Day" />}
-          {curatorOn && <Button variant="ai" busy={running} onClick={runNow} disabled={running}>{running ? 'Curating…' : 'Run now'}</Button>}
         </div>
       </HeaderRow>
 
@@ -414,28 +297,7 @@ export default function Today() {
         {!data && !err && <Spinner />}
         {data && (
           <>
-            {/* the curator's ranked list: hidden while the curator is off (curate_cron empty) */}
-            {curatorOn && <section style={{ flex: '2 1 560px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Heading strong={600} size={16}>{sort === 'rank' ? 'Apply in this order' : 'Jobs'}</Heading>
-                {allJobs.length > 0 && (
-                  <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <Label size="xs">Sort</Label>
-                    <Select value={sort} options={SORTS} onPick={setSort} width="120px" ariaLabel="Sort jobs" />
-                  </div>
-                )}
-              </div>
-              {allJobs.length === 0 && <Helper>No curated jobs for {day}. Run now, or wait for the morning run.</Helper>}
-              {allJobs.length > 0 && todo.length === 0 && <Helper>All done for {day}.</Helper>}
-              {todo.map((j) => <JobCard key={j.id} j={j} onStatus={setJobStatus} onCoverLetter={openCoverLetter} />)}
-              {doneJobs.length > 0 && (
-                <>
-                  <Heading strong={600} size={16} style={{ marginTop: 14 }}>Applied / skipped · {doneJobs.length}</Heading>
-                  {doneJobs.map((j) => <JobCard key={j.id} j={j} onStatus={setJobStatus} onCoverLetter={openCoverLetter} />)}
-                </>
-              )}
-            </section>}
-            {(curatorOn || allContacts.length > 0) && <section style={{ flex: '1 1 340px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {allContacts.length > 0 && <section style={{ flex: '1 1 340px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
               <Heading strong={600} size={16}>People to contact</Heading>
               {jobContacts.length === 0 && <Helper>Nobody found for {day} yet.</Helper>}
               {contacts.map((c) => <ContactCard key={c.id} c={c} job={jobById[c.job_id]} onStatus={setContactStatus} push={push} />)}

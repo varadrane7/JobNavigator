@@ -4,12 +4,10 @@ import api from '../api'
 import { useToasts, ToastStack } from '../Toast'
 import { Button, Card, HeaderRow, Helper, Link, Mono, PageTitle, Select, Tag, Heading, Notice, Spinner, scoreTone } from '../ui'
 import { agoShort } from '../time'
-import { fetchRunOutcome, runFailed, runFailureReason } from '../hooks'
 import '../theme.css'
 
-// People: the lead pipeline. The lead scout (backend/curator/scout.py) finds people worth knowing
-// from the persona (hiring posts, project fit, schools and past employers), independent of jobs;
-// the curator adds people about its picks. Each lead moves new → requested → connected →
+// People: the lead pipeline. Muse finds people (muse_queue, add_lead over the connector); older leads came
+// from the removed lead scout and curator. Each lead moves new → requested → connected →
 // messaged → replied → referral, and comes back as "Due" when a step has waited too long.
 
 const KIND = {
@@ -137,7 +135,6 @@ export default function People() {
   const [err, setErr] = useState(null)
   const [usage, setUsage] = useState(null)
   const [invites, setInvites] = useState(null)
-  const [running, setRunning] = useState(false)
 
   const load = useCallback(() => {
     const params = { limit: 500 }
@@ -152,40 +149,6 @@ export default function People() {
     api.get('/contacts/invites').then(({ data }) => setInvites(data)).catch(() => setInvites(null))
   }, [tab, kind])
   useEffect(() => { load() }, [load])
-
-  // a scout run started here (or by the morning cron) keeps the button spinning until it ends
-  useEffect(() => {
-    let dead = false
-    let runId = null
-    const tick = async () => {
-      try {
-        const { data: runs } = await api.get('/monitor/active')
-        const live = (runs || []).find((r) => r.job_type === 'network_scout')
-        if (dead) return
-        if (live) { runId = live.run_id || live.id || runId; setRunning(true) }
-        else if (running) {
-          setRunning(false)
-          const run = runId ? await fetchRunOutcome(runId, 'network_scout') : null
-          if (run && runFailed(run)) push({ kind: 'error', msg: `Scout failed — ${runFailureReason(run)}` })
-          else if (run?.result_summary) push({ kind: 'success', msg: run.result_summary })
-          load()
-        }
-      } catch { /* the next tick retries */ }
-    }
-    tick()
-    const iv = setInterval(tick, running ? 4000 : 30000)
-    return () => { dead = true; clearInterval(iv) }
-  }, [running, load, push])
-
-  const scoutNow = async () => {
-    try {
-      await api.post('/scout/run')
-      setRunning(true)
-      push({ kind: 'progress', msg: 'Scouting — searching posts and profiles, then scoring; a few minutes' })
-    } catch (e) {
-      push({ kind: 'error', msg: e?.response?.status === 409 ? 'Already running' : 'Could not start the scout' })
-    }
-  }
 
   const setStatus = async (c, status) => {
     try {
@@ -236,7 +199,6 @@ export default function People() {
           <InviteChip inv={invites} />
           <SessionChip which="mock" s={usage?.mock} onRefresh={() => navigate('/settings#linkedin')} />
           <SessionChip which="main" s={usage?.main} onRefresh={() => navigate('/settings#linkedin')} />
-          <Button variant="ai" busy={running} onClick={scoutNow} disabled={running}>{running ? 'Scouting…' : 'Scout now'}</Button>
         </div>
       </HeaderRow>
       <div style={{ display: 'flex', gap: 12, alignItems: 'center', padding: '10px 30px 0', flexWrap: 'wrap' }}>
@@ -248,7 +210,7 @@ export default function People() {
         {err && <Notice tone="bad">{err}</Notice>}
         {!rows && !err && <Spinner />}
         {rows && rows.length === 0 && (
-          <Helper>{tab === 'due' ? 'Nothing due. Scout now, or wait for the morning run.' : 'Nobody here yet.'}</Helper>
+          <Helper>{tab === 'due' ? 'Nothing due today.' : 'Nobody here yet.'}</Helper>
         )}
         {tab === 'due' && rows?.length > 0 && <Heading strong={600} size={16}>Do these today · {rows.length}</Heading>}
         {sorted.map((c) => <LeadCard key={c.id} c={c} onStatus={setStatus} onFollowUp={followUpSent} onDraft={draftMessage} canDraft={invites?.drafts_enabled !== false} push={push} showDue={tab === 'due'} />)}

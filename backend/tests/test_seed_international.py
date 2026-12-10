@@ -18,7 +18,7 @@ def test_seeds_a_linked_relocation_profile_once(test_db):
 
     with unscoped():
         assert json.loads(resolve_for(test_db, prof.id, "curate_countries")[0]) == ["DE", "NL", "IE", "AE"]
-        assert resolve_for(test_db, prof.id, "curate_count")[0] == "20"
+        assert resolve_for(test_db, prof.id, "outreach_drafts_enabled")[0] == "false"
         assert section_mode(test_db, prof.id, "linkedin") == "inherit"
         searches = {s.name: s for s in test_db.query(Search).filter(Search.account_id == prof.id).all()}
         assert searches["UAE · backend (LinkedIn, Indeed, Bayt)"].sources == ["linkedin", "indeed", "bayt"]

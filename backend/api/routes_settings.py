@@ -304,7 +304,7 @@ def update_settings(updates: dict, db: Session = Depends(get_db)):
 
     timing_keys = {
         "scrape_interval_minutes", "email_check_interval_minutes", "telemetry_level",
-        "backup_cron", "digest_cron", "h1b_cron", "cleanup_cron", "reject_cron", "curate_cron", "network_scout_cron", "nag_cron",
+        "backup_cron", "digest_cron", "h1b_cron", "cleanup_cron", "reject_cron", "nag_cron",
         "open_check_cron",
     }
     if timing_keys & set(install_updated):

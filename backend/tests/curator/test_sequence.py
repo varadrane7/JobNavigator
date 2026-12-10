@@ -195,18 +195,3 @@ def test_muse_queue_tasks_carry_the_people_plan_and_the_priority_text(test_db):
     assert [p["audience"] for p in task["people_plan"]][:2] == ["alum", "ex_colleague"]
     assert "people who worked at Kotak Securities" == task["people_plan"][1]["who"]
 
-
-def test_scout_searches_every_affinity_and_the_past_employer_facet(test_db):
-    from backend.curator import audience as aud
-    from backend.curator import entity_ids, scout
-    net = {"target_roles": ["backend engineer"],
-           "affinities": ["New Jersey Institute of Technology", "University of Mumbai", "Kotak Securities"]}
-    li_people = scout.plan_queries(net, {"city": "New York"})["li_people"]
-    assert any(kw.startswith("Kotak Securities") for k, kw in li_people if k == "alumni")
-    aff = aud.Affiliations(["New Jersey Institute of Technology", "University of Mumbai"], ["Kotak Securities"])
-    assert [kw for _k, kw, f in scout.li_queries(li_people, aff) if not f and "Kotak" in kw]    # no ids yet: keyword
-    entity_ids.seed(aff)
-    qs = scout.li_queries(li_people, aff)
-    facets = [f for _k, _kw, f in qs if f]
-    assert facets[0]["schools"] == ["165198", "15093732"] and facets[1]["past_company"] == ["110647982"]
-    assert not [kw for _k, kw, f in qs if not f and ("Kotak" in kw or "University" in kw or "Jersey" in kw)]

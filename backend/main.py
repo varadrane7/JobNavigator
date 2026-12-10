@@ -1656,8 +1656,6 @@ SCHEDULE_NAMES = {
     "job_cleanup": "Clean up stale skipped jobs",
     "auto_reject": "Auto-reject stale applications",
     "telemetry_daily": "Send telemetry (what Settings › Telemetry allows)",
-    "curate": "Curate today's Top jobs + contacts",
-    "network_scout": "Scout people to network with (persona, not jobs)",
     "model_sync": "Refresh the subscription CLIs' model lists",
     "nag": "Telegram nag: today's applications and requests vs targets",
     "open_check": "Re-check the apply list's next jobs are still open",
@@ -1684,8 +1682,6 @@ def get_scheduler_jobs(overrides: bool = True):
         "db_backup": ("/db/backup", "db_backup"),
         "job_cleanup": ("/db/cleanup", "job_cleanup"),
         "auto_reject": ("/auto-reject/run", "auto_reject"),
-        "curate": ("/curator/run", "curate"),
-        "network_scout": ("/scout/run", "network_scout"),
         "model_sync": ("/llm/models/refresh", "model_sync"),
     }
 
