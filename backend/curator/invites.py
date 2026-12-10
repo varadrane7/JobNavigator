@@ -11,7 +11,7 @@ paths use: PATCH /contacts/{id}, the MCP `update_lead` tool, and `log_lead`.
 from datetime import date, timedelta
 from typing import Optional
 
-from sqlalchemy import case
+from sqlalchemy import case, or_
 
 from backend.curator import audience
 from backend.models.db import Contact
@@ -84,10 +84,12 @@ def due_order(db=None, today: Optional[date] = None) -> tuple:
 
 
 def due_new_leads(db, today: Optional[date] = None) -> list:
-    """New leads waiting for a first request, in the order they should be sent (due_order)."""
+    """New leads waiting for a first request, in the order they should be sent (due_order). A lead commented on
+    for the hiring-post play (curator/sequence.py) waits for its DM instead."""
     today = today or local_today()
     return (db.query(Contact)
-            .filter(Contact.status == "new", Contact.next_action_at.isnot(None), Contact.next_action_at <= today)
+            .filter(Contact.status == "new", Contact.next_action_at.isnot(None), Contact.next_action_at <= today,
+                    or_(Contact.message_stage.is_(None), Contact.message_stage != "commented"))
             .order_by(*due_order(db, today)).all())
 
 

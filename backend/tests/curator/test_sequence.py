@@ -105,3 +105,55 @@ def test_referral_asked_needs_a_reply_and_old_replies_are_not_offered(test_db):
                         last_action_at=utcnow() - timedelta(days=sequence.REFERRAL_WINDOW_DAYS + 1)))
     test_db.commit()
     assert _call(test_db, "muse_queue")["referral_asks_due"]["total"] == 0
+
+
+# ── comment-then-DM on hiring posts ──────────────────────────────────────────
+
+def test_comment_then_dm_waits_24_hours_and_leaves_the_invite_plan(test_db):
+    from backend.curator import invites
+    from backend.tz import local_today
+    test_db.add(_persona())
+    c = Contact(name="Pat Poster", company="Acme", status="new", lead_kind="hiring_post", found_on=local_today(),
+                next_action_at=local_today(), evidence="We're hiring a backend engineer. DM me.")
+    test_db.add(c)
+    test_db.commit()
+    play = _call(test_db, "muse_queue")["hiring_post_play"]
+    assert [r["id"] for r in play["to_comment"]["leads"]] == [str(c.id)]
+    assert c.id in invites.plan(test_db)["send"]
+    _call(test_db, "update_lead", {"lead_id": str(c.id), "commented": True, "comment_text": "Interested: I built X."})
+    test_db.refresh(c)
+    assert c.message_stage == sequence.COMMENTED and c.last_sent_text == "Interested: I built X."
+    assert c.id not in invites.plan(test_db)["send"] + invites.plan(test_db)["carried"]
+    q = _call(test_db, "muse_queue")
+    play = q["hiring_post_play"]
+    assert play["dm_due"]["total"] == 0 and play["dm_waiting"] == 1 and play["to_comment"]["total"] == 0
+    assert all(r["id"] != str(c.id) for r in q["follow_ups_due"].get("leads", []))
+    # 24 hours later the DM is due, with a draft from the point bank
+    c.last_action_at = utcnow() - timedelta(hours=24, minutes=1)
+    test_db.commit()
+    row = _call(test_db, "muse_queue")["hiring_post_play"]["dm_due"]["leads"][0]
+    assert row["id"] == str(c.id) and row["step"] == "commented; DM due now"
+    assert "Hi Pat," in row["dm_draft"] and row["proof_points"][0] in row["dm_draft"]
+    assert "15 minutes" in row["dm_draft"] and "https://sam.example" in row["dm_draft"]
+    # the DM went out: the normal follow-ups take over, remembering the DM as the text sent
+    _call(test_db, "update_lead", {"lead_id": str(c.id), "status": "messaged", "message_draft": "Hi Pat, the DM"})
+    test_db.refresh(c)
+    assert c.last_sent_text == "Hi Pat, the DM" and c.message_stage != sequence.COMMENTED
+
+
+def test_comment_play_switch_and_only_before_contact(test_db):
+    import pytest
+    from backend.accounts.settings import put_setting
+    from backend.connector.tools import ToolError, call
+    c = Contact(name="Pat", company="Acme", status="requested", lead_kind="hiring_post")
+    test_db.add(c)
+    test_db.commit()
+    with pytest.raises(ToolError):
+        call(test_db, "update_lead", {"lead_id": str(c.id), "commented": True}, True)
+    put_setting(test_db, "hiring_post_comment_dm", "false")
+    test_db.commit()
+    assert "hiring_post_play" not in _call(test_db, "muse_queue")
+    c.status = "new"
+    test_db.commit()
+    with pytest.raises(ToolError, match="turned off"):
+        call(test_db, "update_lead", {"lead_id": str(c.id), "commented": True}, True)

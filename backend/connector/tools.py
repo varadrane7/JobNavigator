@@ -640,6 +640,13 @@ def update_lead(db, args):
             raise ToolError(str(exc))
     if "next_action_at" in args:
         c.next_action_at = _date(args["next_action_at"], "next_action_at")
+    if args.get("commented"):           # hiring-post play: the comment is up, the DM comes due in 24 hours
+        if not sequence.comment_play_on(db):
+            raise ToolError("the comment-then-DM play is turned off (setting hiring_post_comment_dm)")
+        try:
+            sequence.mark_commented(c, args.get("comment_text"))
+        except ValueError as exc:
+            raise ToolError(str(exc))
     if args.get("referral_asked"):      # stage 3 went out: the referral ask, waiting for their answer
         if c.status != "replied":
             raise ToolError("referral_asked is for a lead who answered (status replied)")
@@ -776,7 +783,7 @@ def muse_queue(db, args):
     plan = invites.plan(db)
     carried = set(plan["carried"])
     tasks = actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))
-    due = [c for c in followups.due_leads(db) if c.id not in carried]
+    due = [c for c in followups.due_leads(db) if c.id not in carried and c.message_stage != sequence.COMMENTED]
     limit = _limit(args, 20)
     since = utcnow() - timedelta(days=sequence.REFERRAL_WINDOW_DAYS)
     asks = [c for c in db.query(Contact).filter(Contact.status == "replied", Contact.job_id.isnot(None),
@@ -787,8 +794,40 @@ def muse_queue(db, args):
                                "tasks": [actions.row(db, t, full=True) for t in tasks[:limit]]},
             "follow_ups_due": {"total": len(due), "leads": [_lead_row(c) for c in due[:limit]]},
             "referral_asks_due": {"total": len(asks), "leads": [_lead_row(c) for c in asks[:limit]]},
+            **({"hiring_post_play": _comment_play(db, limit)} if sequence.comment_play_on(db) else {}),
             "open_asks_for_varad": len(actions.open_items(db, actions.VARAD)),
             "invites": _invites(db)}
+
+
+COMMENT_FRESH_DAYS = 7      # hiring-post leads found in the last week are offered for a comment
+
+
+def _comment_play(db, limit: int) -> dict:
+    """The comment-then-DM lane (curator/sequence.py): hiring-post leads to comment on, and those whose DM is due."""
+    persona = db.query(Persona).first()
+    post_lead = or_(Contact.lead_kind == "hiring_post", Contact.from_post.is_(True))
+    fresh = (db.query(Contact).filter(Contact.status == "new", post_lead,
+                                      or_(Contact.message_stage.is_(None), Contact.message_stage != sequence.COMMENTED),
+                                      Contact.found_on >= local_today() - timedelta(days=COMMENT_FRESH_DAYS))
+             .order_by(Contact.score.desc().nullslast(), Contact.found_on.desc()).all())
+    commented = (db.query(Contact).filter(Contact.status == "new", Contact.message_stage == sequence.COMMENTED)
+                 .order_by(Contact.last_action_at.asc()).all())
+    now = datetime.now(timezone.utc)
+    due = [c for c in commented if (sequence.dm_due_at(c) or now) <= now]
+
+    def dm_row(c):
+        job = db.query(Job).filter(Job.id == c.job_id).first() if c.job_id else None
+        pts = sequence.proof_points(persona, job)
+        return {**_lead_row(c), "linkedin": c.linkedin_url, "post": _short(c.evidence, 300),
+                "commented": c.last_sent_text, "dm_due_at": sequence.dm_due_at(c).isoformat(timespec="minutes"),
+                "proof_points": pts, "dm_draft": c.message_draft or sequence.dm_draft(c, persona, job, pts),
+                **({"job": {"id": str(job.id), "url": job.apply_url or job.url}} if job else {})}
+    return {"instructions": sequence.COMMENT_PLAY_TEXT,
+            "to_comment": {"total": len(fresh), "leads": [{**_lead_row(c), "linkedin": c.linkedin_url,
+                                                            "post": _short(c.evidence, 300)} for c in fresh[:5]],
+                           "proof_points": sequence.proof_points(persona)},
+            "dm_due": {"total": len(due), "leads": [dm_row(c) for c in due[:limit]]},
+            "dm_waiting": len(commented) - len(due)}
 
 
 def complete_outreach(db, args):
@@ -990,8 +1029,10 @@ TOOLS: tuple[Tool, ...] = (
          f"({_LEAD_STATUS}), save a drafted LinkedIn note (stage 1: aim for 200 characters, never over 300), email, or "
          "message_draft (the stage 2 or 3 message; save the text sent before moving the status to messaged), set "
          "talking points, or set the date of the next step. follow_up_sent=true records that a follow-up really went "
-         "out; referral_asked=true that the stage-3 referral ask went to a lead who answered.",
+         "out; referral_asked=true that the stage-3 referral ask went to a lead who answered; commented=true (with "
+         "comment_text) that you commented on the lead's hiring post: the DM comes due 24 hours later in muse_queue.",
          _schema({"lead_id": {"type": "string"}, "status": {"type": "string"}, "follow_up_sent": {"type": "boolean"},
+                  "commented": {"type": "boolean"}, "comment_text": {"type": "string"},
                   "referral_asked": {"type": "boolean"}, "message_draft": {"type": "string"},
                   "linkedin_note": {"type": "string", "maxLength": 300}, "email_draft": {"type": "string"},
                   "email": {"type": "string"}, "talking_points": {"type": "array", "items": {"type": "string"}},
@@ -1078,7 +1119,9 @@ TOOLS: tuple[Tool, ...] = (
          "ask; 2 proof, after acceptance; 3 referral, after they answer), outreach tasks (one per application Varad "
          "marked applied: job, company, title, link, team and keywords from the posting), the leads due today with "
          "their step (stage messages and follow-ups: weekly x 3; an accepted connection that never answered gets 2), "
-         "referral_asks_due (leads who answered in the last 3 weeks, about a job, not yet asked), the number of asks "
+         "referral_asks_due (leads who answered in the last 3 weeks, about a job, not yet asked), hiring_post_play "
+         "(comment-then-DM: fresh hiring-post leads to comment on, and DMs due 24 hours after a comment, with a "
+         "draft), the number of asks "
          "open for Varad, and today's invite budget.",
          _schema({"limit": _LIMIT}), muse_queue, title="Muse's queue"),
     Tool("complete_outreach", "Close an outreach task from muse_queue once its people are logged (add_lead with "
