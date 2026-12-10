@@ -523,8 +523,9 @@ def _lead_row(c: Contact) -> dict:
     from backend.curator import everify, followups
     sess = object_session(c)
     fu = followups.info(c, sched=followups.schedule(sess) if sess is not None else None)
+    step = sequence.stage_of(c)
     return {"id": str(c.id), "name": c.name, "title": _short(c.title, 80), "company": c.company,
-            "audience": c.audience, "stage": c.message_stage,
+            "audience": c.audience, "stage": c.message_stage, **({"step": step["label"]} if step else {}),
             **({"follow_up": fu["label"]} if fu else {}),
             "everify": everify.flag(sess, c.company) if sess is not None else "unknown",
             "kind": c.lead_kind or c.purpose or "job", "status": c.status, "score": c.score, "degree": c.degree,
@@ -534,6 +535,7 @@ def _lead_row(c: Contact) -> dict:
 
 from backend.curator import audience as audience_mod  # noqa: E402
 from backend.curator import invites  # noqa: E402
+from backend.curator import sequence  # noqa: E402
 
 
 def _invites(db) -> dict:
@@ -598,6 +600,11 @@ def _lead_full(db, c: Contact) -> dict:
                 "last_step": _day(c.last_action_at), "found": _day(c.found_on),
                 "job": {"id": str(job.id), "title": job.title, "company": job.company,
                         "url": job.apply_url or job.url} if job else None})
+    step = sequence.stage_of(c)
+    if step:
+        out["next_step"] = sequence.STAGES.get(step["stage"]) if step["due"] else step["label"]
+        if step["stage"] != "hook":     # stages 2-3 (and the DM after a comment) cite the point bank
+            out["proof_points"] = sequence.proof_points(db.query(Persona).first(), job)
     return out
 
 
@@ -611,6 +618,8 @@ def update_lead(db, args):
     from backend.curator import followups, invites
     from backend.curator.routes import CONTACT_STATUSES, _SNOOZE_DAYS
     c = _lead(db, args.get("lead_id"))
+    if "message_draft" in args:         # before the status: moving to messaged remembers it as the text sent
+        c.message_draft = args["message_draft"] or None
     status = args.get("status")
     if status is not None:
         status = "requested" if status == "contacted" else status
@@ -631,6 +640,11 @@ def update_lead(db, args):
             raise ToolError(str(exc))
     if "next_action_at" in args:
         c.next_action_at = _date(args["next_action_at"], "next_action_at")
+    if args.get("referral_asked"):      # stage 3 went out: the referral ask, waiting for their answer
+        if c.status != "replied":
+            raise ToolError("referral_asked is for a lead who answered (status replied)")
+        c.message_stage = sequence.REFERRAL_ASKED
+        c.last_action_at = utcnow()
     for arg, column in (("linkedin_note", "note"), ("email_draft", "email_draft"), ("email", "email")):
         if arg in args:
             setattr(c, column, args[arg] or None)
@@ -764,9 +778,15 @@ def muse_queue(db, args):
     tasks = actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))
     due = [c for c in followups.due_leads(db) if c.id not in carried]
     limit = _limit(args, 20)
-    return {"outreach_tasks": {"total": len(tasks), "instructions": actions.OUTREACH_TEXT,
+    since = utcnow() - timedelta(days=sequence.REFERRAL_WINDOW_DAYS)
+    asks = [c for c in db.query(Contact).filter(Contact.status == "replied", Contact.job_id.isnot(None),
+                                                 Contact.last_action_at >= since)
+            .order_by(Contact.last_action_at.desc()).all() if c.message_stage != sequence.REFERRAL_ASKED]
+    return {"sequence": sequence.STAGES,
+            "outreach_tasks": {"total": len(tasks), "instructions": actions.OUTREACH_TEXT,
                                "tasks": [actions.row(db, t, full=True) for t in tasks[:limit]]},
             "follow_ups_due": {"total": len(due), "leads": [_lead_row(c) for c in due[:limit]]},
+            "referral_asks_due": {"total": len(asks), "leads": [_lead_row(c) for c in asks[:limit]]},
             "open_asks_for_varad": len(actions.open_items(db, actions.VARAD)),
             "invites": _invites(db)}
 
@@ -962,12 +982,17 @@ TOOLS: tuple[Tool, ...] = (
                   "audience": {"type": "string", "description": "alum, ex_colleague, engineer, recruiter, hiring_manager, post (comma-separated)"},
                   "limit": _LIMIT}), list_leads, title="List leads"),
     Tool("get_lead", "One lead in full: why this person, talking points, the evidence that surfaced them, the "
-         "project to show, drafted LinkedIn note and email, and the job they relate to.",
+         "project to show, drafted LinkedIn note and email, the job they relate to, next_step (what to send at the "
+         "lead's stage of the outreach sequence: 1 hook, 2 proof, 3 referral) and, from stage 2 on, proof_points "
+         "(quantified achievements from the point bank, best for the job first).",
          _schema({"lead_id": {"type": "string"}}, ["lead_id"]), get_lead, title="Lead details"),
     Tool("update_lead", "Record what happened with a lead: move its status after a step was really taken "
-         f"({_LEAD_STATUS}), save a drafted LinkedIn note (under 300 characters) or email, set talking points, or "
-         "set the date of the next step. follow_up_sent=true records that a follow-up really went out.",
+         f"({_LEAD_STATUS}), save a drafted LinkedIn note (stage 1: aim for 200 characters, never over 300), email, or "
+         "message_draft (the stage 2 or 3 message; save the text sent before moving the status to messaged), set "
+         "talking points, or set the date of the next step. follow_up_sent=true records that a follow-up really went "
+         "out; referral_asked=true that the stage-3 referral ask went to a lead who answered.",
          _schema({"lead_id": {"type": "string"}, "status": {"type": "string"}, "follow_up_sent": {"type": "boolean"},
+                  "referral_asked": {"type": "boolean"}, "message_draft": {"type": "string"},
                   "linkedin_note": {"type": "string", "maxLength": 300}, "email_draft": {"type": "string"},
                   "email": {"type": "string"}, "talking_points": {"type": "array", "items": {"type": "string"}},
                   "next_action_at": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"}},
@@ -976,7 +1001,8 @@ TOOLS: tuple[Tool, ...] = (
          "already contacted. Safe to call again for the same person (matched by LinkedIn URL, email, or name and "
          "company): it returns the lead they already are, fills in what was missing and moves the status forward, "
          f"never back. status ({_LEAD_STATUS}) defaults to new; send requested or messaged with contacted_on once "
-         "the message really went out, with the text sent as linkedin_note or email_draft. Give why in one line, "
+         "the message really went out, with the text sent as linkedin_note (stage 1 of the sequence: a hook on them "
+         "and one small ask, aim for 200 characters) or email_draft. Give why in one line, "
          "job_id when it is about a specific job, and agent (your name) so the user can see who added it.",
          _schema({"name": {"type": "string"}, "company": {"type": "string"}, "title": {"type": "string"},
                   "linkedin_url": {"type": "string"}, "email": {"type": "string"}, "location": {"type": "string"},
@@ -1048,10 +1074,12 @@ TOOLS: tuple[Tool, ...] = (
          _schema({"ask_id": {"type": "string"}, "action": {"type": "string", "enum": ["done", "snooze"]},
                   "days": {"type": "integer", "minimum": 1, "maximum": 30}, "note": {"type": "string"}},
                  ["ask_id", "action"]), resolve_ask, write=True, title="Resolve an ask"),
-    Tool("muse_queue", "Muse's work queue: outreach tasks (one per application Varad marked applied: job, company, "
-         "title, link, team and keywords from the posting; find the hiring manager, the recruiter on the role and "
-         "1-2 peers or NJIT alumni, 2-4 people), the leads whose follow-up is due today (weekly x 3; an accepted "
-         "connection that never answered gets 2), the number of asks open for Varad, and today's invite budget.",
+    Tool("muse_queue", "Muse's work queue: sequence (what to send at each stage: 1 hook, a short note with one small "
+         "ask; 2 proof, after acceptance; 3 referral, after they answer), outreach tasks (one per application Varad "
+         "marked applied: job, company, title, link, team and keywords from the posting), the leads due today with "
+         "their step (stage messages and follow-ups: weekly x 3; an accepted connection that never answered gets 2), "
+         "referral_asks_due (leads who answered in the last 3 weeks, about a job, not yet asked), the number of asks "
+         "open for Varad, and today's invite budget.",
          _schema({"limit": _LIMIT}), muse_queue, title="Muse's queue"),
     Tool("complete_outreach", "Close an outreach task from muse_queue once its people are logged (add_lead with "
          "job_id): lead_ids are the leads you created or used; note says what you did. skip=true when nobody "

@@ -39,19 +39,22 @@ from typing import Awaitable, Callable, Iterable, Optional
 logger = logging.getLogger("jobnavigator.curator.note_check")
 
 NOTE_MAX = 300          # LinkedIn Premium's limit for a connection note
-NOTE_TARGET = "250 to 280"
+NOTE_TARGET = "150 to 200"     # stage 1 of the sequence (curator/sequence.py): short; 300 stays the hard limit
 EM_DASH = "\u2014"
 MESSAGE_MAX = 600       # the LinkedIn message after a request is accepted has no hard limit; this is the tool's
 FOLLOW_UP_MAX = 400
+REFERRAL_MAX = 600
 EMAIL_WORDS_MAX = 150
 EMAIL_SUBJECT_WORDS_MAX = 8
-KINDS = ("note", "message", "follow_up", "email")
+KINDS = ("note", "message", "follow_up", "email", "referral")
 # the character limit of each kind (an email is limited by words instead)
-LIMITS = {"note": NOTE_MAX, "message": MESSAGE_MAX, "follow_up": FOLLOW_UP_MAX}
-KIND_NAME = {"note": "connection note", "message": "message", "follow_up": "follow-up", "email": "email"}
+LIMITS = {"note": NOTE_MAX, "message": MESSAGE_MAX, "follow_up": FOLLOW_UP_MAX, "referral": REFERRAL_MAX}
+KIND_NAME = {"note": "connection note", "message": "message", "follow_up": "follow-up", "email": "email",
+             "referral": "referral message"}
 KIND_TARGET = {"note": NOTE_TARGET + " characters (never more than 300)",
                "message": "300 to 450 characters (never more than 600)",
                "follow_up": "150 to 300 characters (never more than 400)",
+               "referral": "300 to 500 characters (never more than 600)",
                "email": "80 to 120 words, with a subject of at most 8 words"}
 
 _GREETINGS = {"hi", "hello", "hey", "hiya", "dear", "greetings", "thanks", "thank", "cheers", "regards", "best",

@@ -66,32 +66,46 @@ AUDIENCE_BLOCKS = {
                   "one is given, otherwise the kind of work in the sender's facts), and an offer to send their résumé. "
                   "Nothing else: no flattery and no questions about their process."),
     "hiring_manager": ("a hiring manager or founder who wrote a post about a role, which is the post text in the request. "
-                       "Refer to the post and the role in a few words of your own, say who the sender is with the one "
-                       "project or piece of work from their facts that fits that role best, and offer to send their "
-                       "résumé. Do not say the sender applied."),
-    "post": ("someone who wrote a hiring post, which is the post text in the request. Refer to the post briefly, add one "
-             "line on why the sender's background fits, from their facts, and either offer their résumé or ask whether "
-             "the role is still open. Do not say the sender applied."),
+                       "Refer to the post and the role in a few words of your own, say who the sender is in a short "
+                       "clause, and ask one small thing: whether they would be open to a 15-minute chat about the role. "
+                       "The sender's proof and résumé come in a later message, not this one. Do not say the sender applied."),
+    "post": ("someone who wrote a hiring post, which is the post text in the request. Refer to the post briefly, say who "
+             "the sender is in a short clause, and ask one small thing: whether the role is still open, or for a "
+             "15-minute chat about it. The sender's proof and résumé come in a later message. Do not say the sender applied."),
     "generic": ("a person at a company the sender is interested in, and nothing in the request says how they relate to "
                 "the sender. Write a short, plain note: who the sender is in a clause, why this company or their work, "
                 "and a request to connect. Do not pretend there is a connection."),
 }
-# The text being written, per kind.
+# The text being written, per kind. The outreach is a staged sequence (curator/sequence.py): stage 1 the note (or a
+# first email), a hook and one small ask; stage 2 the message after acceptance, the proof; stage 3 the referral ask.
 KIND_BLOCKS = {
-    "note": ("Write the LinkedIn connection note. Length: {target}, counting spaces; LinkedIn cuts anything over "
-             "300 characters, so stay under it. Start with a greeting by first name."),
-    "message": ("They accepted the sender's connection request, and this is the sender's first message to them. Thank "
-                "them in a word or two, without gushing, then ask one short question about their path, their team or "
-                "their company, based on their card text (or the shared school or employer). Do not ask for a referral "
-                "or a job in this message; that belongs to a later one. Length: {target}."),
+    "note": ("Write the LinkedIn connection note, stage 1 of 3: a hook on the person and one small ask, nothing more. "
+             "Length: {target}, counting spaces. Start with a greeting by first name. Open with the hook (the shared "
+             "school or employer, a line from their headline, or their post), say who the sender is in a short clause, "
+             "and ask one small thing: a little advice, or a 15-minute chat about their path or team. No referral, no "
+             "job request, no résumé and no list of achievements: those come in later messages."),
+    "message": ("They accepted the sender's connection request, and this is the sender's first message to them, stage 2 "
+                "of 3: the proof. Thank them in a few words, without gushing. Then give two or three of the "
+                "achievements listed under \"Achievements the sender may cite\", each in one short line, with the "
+                "wording and numbers exactly as written there, choosing the ones closest to the person's team or the "
+                "role; if none are listed, the one project from the sender's facts that fits best. Then repeat one "
+                "small ask: a 15-minute chat about their team or path. Do not ask for a referral or a job in this "
+                "message; that belongs to the next one. Length: {target}."),
+    "referral": ("The person has answered the sender, and this is stage 3 of 3: the referral ask. Name the opening (the "
+                 "role and the company) and give the link to it exactly as written in the request. Give one line on "
+                 "why the sender fits, from the achievements listed or the sender's facts. Then ask one question: "
+                 "whether they would be comfortable referring the sender or pointing them to the hiring manager. Offer "
+                 "to send a résumé, and make it easy to say no. Length: {target}."),
     "follow_up": ("The sender sent them the earlier text below and has had no reply. Write a short nudge: refer to the "
                   "earlier text in a clause, add one new true thing only when the facts in the request contain one "
                   "(otherwise a light reminder of the same single ask), and make it easy to say no. Do not apologise for "
                   "writing again and do not guilt them. Length: {target}."),
-    "email": ("Write a short cold email, in this form: a line \"Subject: \" with a subject of at most 8 words, a blank "
-              "line, then the body in plain text. Length: {target}. The body names the one project or piece of work "
-              "from the sender's facts that fits best, with its link if the facts give one, then asks for a short chat "
-              "or, if there is a role, to be considered. End with the sender's first name."),
+    "email": ("Write a short cold email, stage 1 of 3, in this form: a line \"Subject: \" with a subject of at most 8 "
+              "words, a blank line, then the body in plain text. Length: {target}. The body opens with a hook on the "
+              "person (as a connection note would), says who the sender is in a clause with the one project or piece "
+              "of work from the sender's facts that fits best (its link if the facts give one), and makes one small "
+              "ask: a 15-minute chat about their team or the role. No referral ask and no request to be considered: "
+              "those come later. End with the sender's first name."),
 }
 
 
@@ -226,10 +240,12 @@ class Brief:
     audience: Optional[str] = None
     applied: bool = False
     from_post: bool = False         # the lead came from a hiring post (post search), so `evidence` is that post
+    proof: list = field(default_factory=list)   # stage 2-3: quantified achievements from the point bank (sequence.proof_points)
+    job_url: str = ""               # stage 3: the link to the opening
 
     def inputs(self) -> list:
         return [x for x in (self.sender.facts, self.name, self.card, self.evidence, self.company, self.job_title,
-                            self.previous) if x]
+                            self.previous, *self.proof, self.job_url) if x]
 
     def block(self) -> str:
         a = self.audience
@@ -250,6 +266,11 @@ class Brief:
         if self.job_title:
             parts.append(f"Role the sender is interested in: {self.job_title}. "
                          + ("The sender has applied to it." if self.applied else "The sender has not applied to it."))
+        if self.proof and kind in ("message", "referral"):
+            parts.append("Achievements the sender may cite (use the wording and numbers exactly as written):\n"
+                         + "\n".join(f"- {p}" for p in self.proof))
+        if self.job_url and kind == "referral":
+            parts.append(f"Link to the opening: {self.job_url}")
         if kind == "follow_up" and self.previous:
             parts.append("The earlier text the sender sent:\n" + self.previous)
         parts.append("The person is " + self.block())

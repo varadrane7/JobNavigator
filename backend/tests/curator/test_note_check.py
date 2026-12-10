@@ -153,7 +153,7 @@ async def test_settle_flags_a_missing_note_and_a_failing_retry():
 
 def test_the_retry_text_states_the_length_and_the_offenders():
     text = nc.retry_instruction("x" * 301, nc.check_note("x" * 301, INPUTS, NAMES))
-    assert "301 characters" in text and "250 to 280" in text and "300" in text
+    assert "301 characters" in text and "150 to 200" in text and "300" in text
 
 
 # ── wired into the drafting paths ───────────────────────────────────────────

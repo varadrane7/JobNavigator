@@ -477,28 +477,38 @@ def linkedin_usage():
 
 
 class DraftIn(BaseModel):
-    stage: str = "after_acceptance"       # after_acceptance | follow_up
+    stage: str = "after_acceptance"       # after_acceptance (stage 2, the proof) | follow_up | referral (stage 3)
 
 
-@router.post("/contacts/{contact_id}/draft", summary="Draft the after-acceptance message or the next follow-up for a lead")
+@router.post("/contacts/{contact_id}/draft", summary="Draft the after-acceptance message, the referral ask or the next follow-up for a lead")
 async def draft_message(contact_id: str, body: DraftIn, db: Session = Depends(get_db)):
     """Writes the text with the shared drafting prompt for the lead's audience, validates it (at most about 600
-    characters after acceptance, 400 for a follow-up) and stores it in message_draft. Nothing is sent. 409 when the
+    characters after acceptance or for the referral ask, 400 for a follow-up) and stores it in message_draft. The
+    message after acceptance is stage 2 of the sequence (curator/sequence.py): 2-3 quantified achievements from the
+    point bank and a 15-minute ask; the referral ask is stage 3 and carries the job link. Nothing is sent. 409 when the
     profile has outreach drafts off, when the lead is not at the right step (after_acceptance needs status
-    connected; follow_up needs a follow-up still to send), when there is no earlier sent text for a follow-up to
-    refer to, or when the text could not be made to pass the checks (the reason is in the answer; the old draft is cleared)."""
+    connected; referral needs status replied and a job; follow_up needs a follow-up still to send), when there is
+    no earlier sent text for a follow-up to refer to, or when the text could not be made to pass the checks (the
+    reason is in the answer; the old draft is cleared)."""
     from backend.accounts.owned import get_owned_or_404
-    from backend.curator import drafting, people
+    from backend.accounts.owned import get_persona
+    from backend.curator import drafting, people, sequence
     c = get_owned_or_404(db, Contact, contact_id, "Contact not found")
-    if body.stage not in ("after_acceptance", "follow_up"):
-        raise HTTPException(422, "stage must be after_acceptance or follow_up")
+    if body.stage not in ("after_acceptance", "follow_up", "referral"):
+        raise HTTPException(422, "stage must be after_acceptance, referral or follow_up")
     if not people.drafts_enabled():
         raise HTTPException(409, "Outreach drafts are turned off for this profile")
-    kind = "message" if body.stage == "after_acceptance" else "follow_up"
-    previous, stage = "", "after_acceptance"
+    kind = {"after_acceptance": "message", "referral": "referral"}.get(body.stage, "follow_up")
+    previous, stage = "", body.stage
+    job = db.query(Job).filter(Job.id == c.job_id).first() if c.job_id else None
     if kind == "message":
         if c.status != "connected":
             raise HTTPException(409, f"The message after acceptance is for a connected lead; this one is {c.status}")
+    elif kind == "referral":
+        if c.status != "replied":
+            raise HTTPException(409, f"The referral ask is for a lead who answered; this one is {c.status}")
+        if job is None or not (job.apply_url or job.url):
+            raise HTTPException(409, "The referral ask needs the job it is about; this lead has none")
     else:
         fu = followups.info(c, sched=followups.schedule(db))
         if fu is None or fu.get("closed") or fu.get("waiting"):
@@ -511,7 +521,10 @@ async def draft_message(contact_id: str, body: DraftIn, db: Session = Depends(ge
     brief = drafting.Brief(sender=sender, name=c.name,
                            card=drafting.card_text({"headline": c.title, "location": c.location}),
                            evidence=(c.evidence or "")[:600], company=c.company or "", previous=previous,
-                           audience=c.audience, from_post=bool(c.from_post) or c.lead_kind == "hiring_post")
+                           audience=c.audience, from_post=bool(c.from_post) or c.lead_kind == "hiring_post",
+                           job_title=job.title if job is not None and kind == "referral" else "",
+                           proof=sequence.proof_points(get_persona(db, create=False), job) if kind != "follow_up" else [],
+                           job_url=(job.apply_url or job.url) if job is not None and kind == "referral" else "")
     res = await drafting.draft_text(kind, brief, f"outreach_{kind}")
     c.message_stage = stage
     if res.note is None:
