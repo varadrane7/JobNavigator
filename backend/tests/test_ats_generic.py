@@ -43,6 +43,10 @@ async def test_generic_scrape_launches_browser_when_none(monkeypatch):
 
     monkeypatch.setattr("backend.scraper.ats.generic._get_browser", fake_get_browser)
 
+    async def no_wait(page, wait_for_selector=None):    # the real one sleeps 3 s for JS to render
+        return None
+    monkeypatch.setattr("backend.scraper.ats.generic._wait_for_content", no_wait)
+
     async def fake_new_page(browser, viewport=None):
         return mock_page
 

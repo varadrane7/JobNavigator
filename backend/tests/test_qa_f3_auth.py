@@ -293,6 +293,8 @@ def test_counters_are_memory_bounded(test_db, owner, clock, monkeypatch):
     monkeypatch.setattr(A, "PIN_GLOBAL_MAX_FAILURES", 10 ** 6)
     _set_pin(test_db, owner, "9999")
     acc = A._find(A.load_accounts(test_db), owner.id)
+    # The bound is about the counters, not the hash: skip ~1500 scrypt checks (~50 s).
+    monkeypatch.setattr(A, "verify_pin", lambda pin, pin_hash: pin == "9999")
     for i in range(A.PIN_MAX_BUCKETS + 500):
         with pytest.raises(A.SwitchDenied):
             A.check_pin(acc, "0000", client=f"c{i}")
