@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import random
 import re
 import time
 from datetime import datetime, timezone
@@ -247,7 +248,7 @@ def scrape_boards(kwargs: dict, pause: float = ZIP_RETRY_PAUSE):
     if "linkedin" in sites:
         _set_linkedin_page_delay()
     if "zip_recruiter" not in sites:
-        return scrape_jobs(**kwargs)
+        return _scrape_with_proxy_retry(kwargs)
     _patch_zip_bigints()
     others = [s for s in sites if s != "zip_recruiter"]
 
@@ -260,7 +261,7 @@ def scrape_boards(kwargs: dict, pause: float = ZIP_RETRY_PAUSE):
             df = scrape_jobs(**zkw)
         return df
 
-    calls = [scrape_jobs(**{**kwargs, "site_name": others})] if others else []
+    calls = [_scrape_with_proxy_retry({**kwargs, "site_name": others})] if others else []
     calls += [zip_call(term) for term in zip_terms(kwargs.get("search_term") or "")]
 
     errors, warnings = {}, {}
@@ -307,10 +308,45 @@ def jobspy_kwargs(search, proxy_url: str = None) -> dict:
     return kwargs
 
 
+LINKEDIN_PROXY_RETRIES = 2
+
+
+def _linkedin_blocked_empty(df) -> bool:
+    """LinkedIn gave no row in this scrape_jobs() result because of the proxy path: a 429, or a proxy
+    connection or SOCKS authentication failure (VPN SOCKS servers refuse some connections)."""
+    errs = (getattr(df, "attrs", None) or {}).get("errors") or {}
+    msg = next((str(v) for k, v in errs.items() if str(k).lower() == "linkedin"), "")
+    if not any(s in msg for s in ("429", "SOCKS", "ProxyError", "Max retries exceeded")):
+        return False
+    if df is None or df.empty or "site" not in df.columns:
+        return True
+    return not (df["site"].astype(str).str.lower() == "linkedin").any()
+
+
+def _scrape_with_proxy_retry(kwargs: dict):
+    """scrape_jobs(**kwargs); when LinkedIn comes back 429 and empty and several proxies are set, try again
+    (up to LINKEDIN_PROXY_RETRIES times) with the proxy list reshuffled. A VPN host name hands out a
+    different exit IP per connection and LinkedIn blocks only some of them, so another try usually lands
+    on one it answers."""
+    from jobspy import scrape_jobs
+    df = scrape_jobs(**kwargs)
+    proxies = list(kwargs.get("proxies") or [])
+    tries = 0
+    while (tries < LINKEDIN_PROXY_RETRIES and len(proxies) > 1
+           and "linkedin" in (kwargs.get("site_name") or []) and _linkedin_blocked_empty(df)):
+        tries += 1
+        random.shuffle(proxies)
+        logger.info(f"LinkedIn blocked or proxy refused; retry {tries}/{LINKEDIN_PROXY_RETRIES} on another proxy")
+        df = scrape_jobs(**{**kwargs, "proxies": list(proxies)})
+    return df
+
+
 def proxy_list(proxy_url: str) -> list:
     """The proxy_url setting as JobSpy's list: one URL, or several separated by commas, spaces or
     new lines, which JobSpy rotates through request by request."""
-    return [p for p in re.split(r"[\s,]+", proxy_url or "") if p]
+    out = [p for p in re.split(r"[\s,]+", proxy_url or "") if p]
+    random.shuffle(out)   # JobSpy cycles from the first entry: start each call somewhere else
+    return out
 
 
 def _merge_source_errors(breakdown: dict, errors: dict) -> dict:
