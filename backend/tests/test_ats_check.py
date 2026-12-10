@@ -108,7 +108,7 @@ def test_apply_list_blends_fit_and_coverage_and_drops_low_coverage(test_db):
     _job(test_db, external_id="c", company="NoKw", best_cv_score=80, posted_at=now)
     _job(test_db, external_id="d", company="Firmware", best_cv_score=99, ats_coverage=16, posted_at=now,
          ats_report={"blockers": ["Firmware"]})
-    assert [j.company for j in plan.apply_list(test_db, now=now)] == ["Balanced", "NoKw", "HighFitLowKw"]
+    assert [j.company for j in plan.apply_list(test_db, now=now)] == ["Balanced", "HighFitLowKw", "NoKw"]   # NoKw ranks at the 60% prior
     j = test_db.query(Job).filter(Job.external_id == "a").one()
     j.ats_report = {"blockers": ["Rust", "Kafka", "Scala", "Erlang"]}
     test_db.commit()

@@ -98,9 +98,11 @@ def _company_counts(db) -> dict:
 
 
 def pick_score():
-    """SQL: the apply list's rank, half fit and half keyword coverage (analyzer/ats_check.py); fit alone when the
-    job has no coverage (no description, or not checked yet)."""
-    return case((Job.ats_coverage.is_(None), Job.best_cv_score),
+    """SQL: the apply list's rank, half fit and half keyword coverage (analyzer/ats_check.py). A job with no
+    coverage (no description, or not checked yet) gets the check's prior (ats_check.PRIOR_P, 60%) in its place, so
+    it neither jumps ahead of checked jobs on fit alone nor is dropped."""
+    from backend.analyzer.ats_check import PRIOR_P
+    return case((Job.ats_coverage.is_(None), 0.5 * Job.best_cv_score + 0.5 * (100 * PRIOR_P)),
                 else_=0.5 * Job.best_cv_score + 0.5 * Job.ats_coverage)
 
 
