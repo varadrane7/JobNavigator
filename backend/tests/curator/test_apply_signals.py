@@ -92,6 +92,21 @@ def test_insights_has_the_coverage_and_fit_bands(test_db):
     assert out["by_keyword_coverage"][0]["group"] == "70-84" and out["by_fit"][0]["group"] == "70-79"
 
 
+def test_tailored_coverage_report_splits_at_the_step4_time(test_db):
+    from backend.curator.patterns import STEP4_SINCE, tailored_coverage_report
+    for i, (pct, hours) in enumerate(((40, -5), (50, -1), (70, 1), (80, 2), (None, 3))):
+        test_db.add(Resume(name=f"T{i}", is_base=False, created_at=STEP4_SINCE + timedelta(hours=hours),
+                           json_data={"_tailor_report": {"coverage": {"coverage_pct": pct}}} if pct else {}))
+    test_db.add(Resume(name="Base", is_base=True, json_data={}))
+    test_db.commit()
+    out = tailored_coverage_report(test_db)
+    assert out["before"]["copies"] == 2 and out["before"]["avg_pct"] == 45
+    assert out["after"] == {"copies": 2, "avg_pct": 75, "median_pct": 75, "at_or_above_70": 2}
+    assert out["change_vs_baseline"] == 28 and "fewer than 10" in out["note"]
+    empty = tailored_coverage_report(test_db, since=STEP4_SINCE + timedelta(days=1))
+    assert empty["after"]["copies"] == 0 and empty["change_vs_baseline"] is None and "No tailored" in empty["note"]
+
+
 def test_backfill_fills_only_applications_without_signals(test_db):
     from backend.curator.actions import backfill_apply_signals
     j1 = _job(test_db, external_id="a", best_cv_score=60, ats_coverage=40)

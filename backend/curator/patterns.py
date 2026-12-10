@@ -6,7 +6,8 @@ job's keyword coverage band, its fit band and the tailored résumé's coverage b
 coverage come from what was stored when the job became Applied (Application.apply_signals), else from the job.
 Each group reports applied, acknowledged (an "application received" email), replies (any email back or a
 move past applied), interviews (reached interview or offer, per status_transitions), rejections, and those as a
-share of applied.
+share of applied. `tailored_resume_coverage` compares tailored résumés made after the 2026-12-09 point-bank
+expansion with the 47% baseline (read-only).
 """
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -146,6 +147,45 @@ def _group(rows: list, key, order=None) -> list:
     return out
 
 
+# Step 4 (point-bank expansion, 2026-12-09): tailored copies made after this are measured against the 47% average
+# coverage of the 55 copies made before it.
+STEP4_SINCE = datetime(2026, 12, 10, 4, 0, tzinfo=timezone.utc)      # 2026-12-09 23:00 ET
+STEP4_BASELINE_PCT = 47
+
+
+def tailored_coverage_report(db, since: datetime = STEP4_SINCE, baseline: int = STEP4_BASELINE_PCT) -> dict:
+    """Read-only: keyword coverage of tailored résumés (json_data['_tailor_report']['coverage'], pick_tailor) made
+    since `since`, against `baseline` and against the copies made before. Runs no tailoring."""
+    from backend.models.db import Resume
+    before, after = [], []
+    rows = (db.query(Resume.name, Resume.created_at, Resume.json_data)
+            .filter(Resume.is_base.is_(False)).order_by(Resume.created_at).all())
+    for name, created, data in rows:
+        rep = (data or {}).get("_tailor_report") or {}
+        cov = rep.get("coverage") if isinstance(rep.get("coverage"), dict) else rep
+        pct = cov.get("coverage_pct") if isinstance(cov, dict) else None
+        if not isinstance(pct, (int, float)) or created is None:
+            continue
+        (after if _aware(created) >= since else before).append((name, _aware(created), round(pct)))
+
+    def stats(xs):
+        vals = sorted(p for _, _, p in xs)
+        if not vals:
+            return {"copies": 0, "avg_pct": None, "median_pct": None}
+        mid = len(vals) // 2
+        med = vals[mid] if len(vals) % 2 else round((vals[mid - 1] + vals[mid]) / 2)
+        return {"copies": len(vals), "avg_pct": round(sum(vals) / len(vals)), "median_pct": med,
+                "at_or_above_70": sum(v >= 70 for v in vals)}
+    a = stats(after)
+    return {"since": since.isoformat(), "baseline_pct": baseline, "after": a, "before": stats(before),
+            "change_vs_baseline": (a["avg_pct"] - baseline) if a["avg_pct"] is not None else None,
+            "recent": [{"resume": n, "made": c.isoformat(timespec="minutes"), "coverage_pct": p}
+                       for n, c, p in after[-10:]],
+            "note": ("No tailored copy since the point-bank expansion yet: nothing to compare." if not after else
+                     f"{len(after)} copies since the expansion" + (" (fewer than 10: read loosely)." if len(after) < 10
+                                                                    else "."))}
+
+
 def patterns(db, days: int = 60, now: Optional[datetime] = None) -> dict:
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
@@ -168,6 +208,7 @@ def patterns(db, days: int = 60, now: Optional[datetime] = None) -> dict:
     sizeable.sort(key=lambda r: (r["reply_pct"] or 0, r["interview_pct"] or 0), reverse=True)
     return {"window_days": days, "since": since.date().isoformat(), "totals": total[0] if total else
             {"applied": 0}, **groups,
+            "tailored_resume_coverage": tailored_coverage_report(db),
             "best": [{k: r[k] for k in ("by", "group", "applied", "reply_pct", "interview_pct")} for r in sizeable[:3]],
             "worst": [{k: r[k] for k in ("by", "group", "applied", "reply_pct", "interview_pct")}
                       for r in sizeable[-3:][::-1]] if len(sizeable) > 3 else [],
