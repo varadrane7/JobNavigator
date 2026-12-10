@@ -111,6 +111,7 @@ def apply_list_rows(db, limit: Optional[int] = None, now: Optional[datetime] = N
     above `ats_min_coverage` (a job with no coverage passes); best pick_score (fit and coverage), then freshest.
     Jobs posted in the last FRESH_HOURS come first; when fewer than `limit` remain, the rest is filled with jobs
     posted up to OLDER_DAYS ago (same filters and order, `older` True), after the fresh ones.
+    A posting found closed (open_state, checked before the plan by curator/open_check.py) is left out.
     Postings a visa holder cannot take (no sponsorship, citizenship or clearance required) are left out (course
     rule: skip "no sponsorship" postings). Companies with no sponsor record (H-1B unlikely) come after every other
     job of their group, in the same fit order among themselves (course rule: target sponsors). At most
@@ -132,7 +133,8 @@ def apply_list_rows(db, limit: Optional[int] = None, now: Optional[datetime] = N
             break
         q = db.query(Job).filter(Job.status == "new", Job.loc_country == "US", posted >= lo,
                                  Job.best_cv_score >= threshold,
-                                 or_(Job.ats_coverage.is_(None), Job.ats_coverage >= min_cov))
+                                 or_(Job.ats_coverage.is_(None), Job.ats_coverage >= min_cov),
+                                 or_(Job.open_state.is_(None), Job.open_state != "closed"))
         if hi is not None:
             q = q.filter(posted < hi)
         rows = (q.order_by(case((Job.h1b_verdict == "unlikely", 1), else_=0), pick_score().desc(), posted.desc())

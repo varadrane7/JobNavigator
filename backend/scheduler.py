@@ -75,6 +75,7 @@ def configure_scheduler():
         curate_cron = str(get_setting(db, "curate_cron", "") or "").strip()
         scout_cron = str(get_setting(db, "network_scout_cron", "") or "").strip()
         nag_cron = str(get_setting(db, "nag_cron", "") or "").strip()
+        open_check_cron = str(get_setting(db, "open_check_cron", "") or "").strip()
     finally:
         db.close()
 
@@ -85,7 +86,8 @@ def configure_scheduler():
     # context itself, see `scheduled_job`.)
     run_in_clean_context(
         _register_jobs, scrape_interval, email_interval,
-        backup_cron, digest_cron, h1b_cron, cleanup_cron, reject_cron, curate_cron, scout_cron, nag_cron)
+        backup_cron, digest_cron, h1b_cron, cleanup_cron, reject_cron, curate_cron, scout_cron, nag_cron,
+        open_check_cron)
 
 
 OVERDUE_DELAY = timedelta(minutes=2)
@@ -177,7 +179,7 @@ async def run_telemetry_daily():
 
 
 def _register_jobs(scrape_interval, email_interval, backup_cron, digest_cron, h1b_cron,
-                   cleanup_cron, reject_cron, curate_cron="", scout_cron="", nag_cron=""):
+                   cleanup_cron, reject_cron, curate_cron="", scout_cron="", nag_cron="", open_check_cron=""):
     def _add_cron_job(func, job_id, cron_expr):
         """Parse a 5-field cron expression and add to scheduler. Empty = skip.
         Install-level jobs carry `as_owner` themselves; per-account jobs set their own
@@ -257,6 +259,7 @@ def _register_jobs(scrape_interval, email_interval, backup_cron, digest_cron, h1
     _add_cron_job(run_curation, "curate", curate_cron)                       # per account
     _add_cron_job(run_network_scout, "network_scout", scout_cron)            # per account
     _add_cron_job(run_nag, "nag", nag_cron)                                  # per account
+    _add_cron_job(run_open_check, "open_check", open_check_cron)             # per account
 
     logger.info(
         f"Scheduler configured: scrape every {scrape_interval}m, "
@@ -673,6 +676,26 @@ async def _nag_for_account():
         await send_nag()
     except Exception as e:
         logger.warning(f"nag failed: {e}")
+
+
+@scheduled_job
+async def run_open_check():
+    """Before the morning plan: the apply list's next jobs not checked in a day are checked for a closed posting
+    (curator/open_check.py), so a closed one drops off the plan; once per account."""
+    await for_each_account("open_check", _open_check_for_account)
+
+
+async def _open_check_for_account():
+    from backend.job_monitor import tracked_run, JobAlreadyRunningError
+    from backend.curator.open_check import run_open_check as _run, summary_text
+    db = SessionLocal()
+    try:
+        async with tracked_run("open_check", "scheduler") as run:
+            run.summary = summary_text(await _run(db))
+    except JobAlreadyRunningError:
+        logger.info("Open check already running, skipping")
+    finally:
+        db.close()
 
 
 async def _scout_for_account():
