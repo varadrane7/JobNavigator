@@ -199,7 +199,7 @@ QA-PLAN.md
 qa-shots/
 
 # ── private / local-only ─────────────────────────────────────────────────────
-# Personal notes, course material and local planning files live in private notes Never commit it.
+# Personal notes, course material and local planning files live in .course/. Never commit it.
 .course/
 graphify-out/
 backend/autoapply_data/
