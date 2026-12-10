@@ -37,9 +37,14 @@ MAX_TEXT = 2000
 # checked are left alone, so turning this on does not raise an ask for every old application at once.
 FOLLOW_UP_WINDOWS = ((1, 5, 7), (2, 14, 16))
 
-OUTREACH_TEXT = ("Find 2-4 people for this application: the hiring manager, the recruiter working this role, "
-                 "and 1-2 peers on the team or alumni (NJIT). Log each with add_lead (job_id set, agent muse), "
-                 "then complete_outreach with their lead ids.")
+# Who to look for, in the owner's priority order (curator/sequence.people_plan
+# gives each its LinkedIn search URL): alumni first, hiring managers only when they posted (cold messages to them rarely get replies).
+OUTREACH_TEXT = ("Find at most 3 people for this application, in the order of people_plan, and stop once you have "
+                 "them: 1) alumni of Varad's schools at the company (up to 2), 2) people who worked at his past "
+                 "employers, 3) a software engineer on the team, 4) the recruiter for the role (skip agency recruiters "
+                 "with no named role), 5) the hiring manager only if they posted about this role. Each people_plan "
+                 "entry has a ready LinkedIn search URL. Log each person with add_lead (job_id, audience, agent muse) "
+                 "and send the stage-1 note (sequence.hook), then complete_outreach with their lead ids.")
 
 
 class ActionError(ValueError):

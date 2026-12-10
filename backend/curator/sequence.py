@@ -1,4 +1,4 @@
-"""The outreach sequence Muse works through, one stage at a time.
+"""The outreach sequence Muse works through, one stage at a time, and the per-company people plan.
 
 Evidence: hiring managers and founders almost never replied to a first message that led with the sender's work and
 asked for a lot; recruiters did better. The shape that works: hook on the recipient, ask for little, proof and the
@@ -18,6 +18,10 @@ short pitch, then DM exactly 24 hours later (about 150 words: 2-3 quantified ach
 résumé and portfolio links, a 15-minute ask). A commented lead keeps status new with message_stage "commented"
 and last_action_at the time of the comment; it leaves the invite plan and comes back in muse_queue as dm_due once
 24 hours have passed. Setting `hiring_post_comment_dm` (default on) turns the play off.
+
+Who to look for per company: alumni of the owner's schools, people who worked
+at the owner's past employers, an engineer on the team, the recruiter, and a hiring manager only when they posted
+about the role. The schools and employers come from the stored profile (curator/audience.affiliations).
 """
 import re
 from datetime import datetime, timedelta, timezone
@@ -183,3 +187,52 @@ def dm_draft(c: Contact, persona, job=None, points: Optional[list] = None) -> st
     if sender_first:
         lines.append(sender_first)
     return "\n".join(lines).strip()
+
+
+# ── who to look for at a company ─────────────────────────────────────────────
+
+def _li_id(kind: str, name: str, db) -> Optional[str]:
+    from backend.curator import entity_ids as ei
+    found = ei.lookup(kind, name, db)
+    if found:
+        return found
+    key = ei._key(name)
+    if kind == ei.SCHOOL:
+        return ei.VERIFIED[ei.SCHOOL].get(key)
+    return ei.VERIFIED[ei.COMPANY].get(key) or ei.VERIFIED_PAST_EMPLOYERS.get(key)
+
+
+def people_plan(db, company: str, job_title: str = "", team: Optional[str] = None, aff=None) -> list:
+    """The searches for one company, in priority order, each with a ready LinkedIn URL: alumni of the owner's
+    schools, people from the owner's past employers, an engineer on the team, the recruiter, and the hiring manager
+    only when they posted about the role. Facet URLs use LinkedIn's numeric ids when known (li_entity_ids or the
+    hand-verified ones); without the company's id the company name goes in as keywords. Loads nothing."""
+    from backend.curator import audience as aud
+    from backend.curator import entity_ids as ei
+    from backend.curator.linkedin_people import people_url, posts_url
+    aff = aff if aff is not None else aud.load_affiliations(db)
+    cid = _li_id(ei.COMPANY, company, db) if company else None
+    kw = "" if cid else (company or "")
+    out = []
+    schools = [(s, _li_id(ei.SCHOOL, s, db)) for s in aff.schools]
+    school_ids = [i for _s, i in schools if i]
+    if aff.schools:
+        out.append({"audience": "alum", "max": 2, "who": "alumni of " + " or ".join(aff.schools),
+                    "url": people_url(kw if school_ids else f"{company} {aff.schools[0]}".strip(),
+                                      current_company=cid, schools=school_ids, network=["F", "S"])})
+    past = [(e, _li_id(ei.COMPANY, e, db)) for e in aff.employers]
+    # employers LinkedIn has an id for (Kotak Securities, hand-verified); by keyword only when none has one
+    for emp, pid in [x for x in past if x[1]] or past[:1]:
+        out.append({"audience": "ex_colleague", "max": 1, "who": f"people who worked at {emp}",
+                    "url": people_url(kw if pid else f"{company} {emp}".strip(), current_company=cid,
+                                      past_company=[pid] if pid else None)})
+    eng_kw = " ".join(x for x in (kw, team or "") if x)
+    out.append({"audience": "engineer", "max": 1,
+                "who": "a software engineer on the team" + (f" ({team})" if team else ""),
+                "url": people_url(eng_kw, current_company=cid, title="software engineer")})
+    out.append({"audience": "recruiter", "max": 1, "who": "the recruiter for the role (skip agency recruiters)",
+                "url": people_url(kw, current_company=cid, title="recruiter")})
+    out.append({"audience": "hiring_manager", "max": 1, "who": "the hiring manager, only if they posted about the role",
+                "url": posts_url(" ".join(x for x in ("hiring", "" if cid else company, job_title) if x),
+                                 author_company=cid)})
+    return out

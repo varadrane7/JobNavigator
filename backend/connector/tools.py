@@ -789,9 +789,17 @@ def muse_queue(db, args):
     asks = [c for c in db.query(Contact).filter(Contact.status == "replied", Contact.job_id.isnot(None),
                                                  Contact.last_action_at >= since)
             .order_by(Contact.last_action_at.desc()).all() if c.message_stage != sequence.REFERRAL_ASKED]
+    aff = audience_mod.load_affiliations(db)
+
+    def task_row(t):
+        r = actions.row(db, t, full=True)
+        r["text"] = actions.OUTREACH_TEXT       # tasks queued before the people plan carry the old text
+        if r.get("company"):
+            r["people_plan"] = sequence.people_plan(db, r["company"], r.get("title") or "", r.get("team"), aff)
+        return r
     return {"sequence": sequence.STAGES,
             "outreach_tasks": {"total": len(tasks), "instructions": actions.OUTREACH_TEXT,
-                               "tasks": [actions.row(db, t, full=True) for t in tasks[:limit]]},
+                               "tasks": [task_row(t) for t in tasks[:limit]]},
             "follow_ups_due": {"total": len(due), "leads": [_lead_row(c) for c in due[:limit]]},
             "referral_asks_due": {"total": len(asks), "leads": [_lead_row(c) for c in asks[:limit]]},
             **({"hiring_post_play": _comment_play(db, limit)} if sequence.comment_play_on(db) else {}),
@@ -1117,7 +1125,9 @@ TOOLS: tuple[Tool, ...] = (
                  ["ask_id", "action"]), resolve_ask, write=True, title="Resolve an ask"),
     Tool("muse_queue", "Muse's work queue: sequence (what to send at each stage: 1 hook, a short note with one small "
          "ask; 2 proof, after acceptance; 3 referral, after they answer), outreach tasks (one per application Varad "
-         "marked applied: job, company, title, link, team and keywords from the posting), the leads due today with "
+         "marked applied: job, company, title, link, team and keywords from the posting, and people_plan: who to look "
+         "for in priority order, alumni, ex-colleagues, a team engineer, the recruiter, the hiring manager only if "
+         "they posted, each with a ready LinkedIn search URL), the leads due today with "
          "their step (stage messages and follow-ups: weekly x 3; an accepted connection that never answered gets 2), "
          "referral_asks_due (leads who answered in the last 3 weeks, about a job, not yet asked), hiring_post_play "
          "(comment-then-DM: fresh hiring-post leads to comment on, and DMs due 24 hours after a comment, with a "

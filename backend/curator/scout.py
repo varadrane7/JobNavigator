@@ -118,7 +118,7 @@ def plan_queries(net: dict, contact: dict) -> dict:
     # LinkedIn's own people search (mock session) takes plain keywords, one title at a time
     words = [_DOMAIN_WORDS.get(d, d.replace("-", " ")) for d in domains[:3]]
     li_people = [("project_fit", f"{t} {w}") for w in words for t in ("engineering manager", "founder")][:4]
-    li_people += [("alumni", f"{a} engineering manager") for a in (net.get("affinities") or [])[:2] if a]
+    li_people += [("alumni", f"{a} engineering manager") for a in (net.get("affinities") or []) if a]
     return {"posts": posts, "li_people": li_people}
 
 
@@ -291,15 +291,24 @@ def _daily_target() -> int:
 def li_queries(li_people: list, aff) -> list:
     """[(kind, keywords, facet kwargs)] for the scout's LinkedIn people searches: the alumni query first, as one
     faceted search over the user's schools (their ids from li_entity_ids; 1st and 2nd degree, US) when any is
-    known, else the keyword queries of plan_queries; then the project-fit keyword queries."""
+    known, then one over the user's past employers (pastCompany) when their ids are known; the keyword queries of
+    plan_queries for every affinity a facet does not cover; then the project-fit keyword queries."""
     from backend.curator import entity_ids
     schools = entity_ids.ids_for(entity_ids.SCHOOL, getattr(aff, "schools", []))
+    employers = entity_ids.ids_for(entity_ids.COMPANY, getattr(aff, "employers", []))
     out, keyword_alumni = [], [x for x in li_people if x[0] == "alumni"]
     if schools:
         out.append(("alumni", "engineering manager", {"schools": [i for _, i in schools], "network": ["F", "S"],
                                                       "qtype": "alumni_scout", "names": {"schoolFilter": schools[0][0]}}))
-    else:
-        out.extend((k, kw, {}) for k, kw in keyword_alumni)
+    if employers:
+        out.append(("alumni", "engineering manager", {"past_company": [i for _, i in employers], "network": ["F", "S"],
+                                                      "qtype": "ex_colleague_scout",
+                                                      "names": {"pastCompany": employers[0][0]}}))
+    covered = {n for n, _ in employers}
+
+    def faceted(kw):
+        return bool((schools and aff.school_in(kw)) or (covered and aff.employer_in(kw) in covered))
+    out.extend((k, kw, {}) for k, kw in keyword_alumni if not faceted(kw))
     out.extend((k, kw, {}) for k, kw in li_people if k != "alumni")
     return out
 

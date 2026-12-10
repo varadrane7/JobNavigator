@@ -157,3 +157,56 @@ def test_comment_play_switch_and_only_before_contact(test_db):
     test_db.commit()
     with pytest.raises(ToolError, match="turned off"):
         call(test_db, "update_lead", {"lead_id": str(c.id), "commented": True}, True)
+
+
+# ── who to look for at a company ─────────────────────────────────────────────
+
+def test_people_plan_puts_alumni_and_ex_colleagues_first_with_facet_urls(test_db):
+    from urllib.parse import parse_qs, urlparse
+    from backend.curator import audience as aud
+    aff = aud.Affiliations(["New Jersey Institute of Technology", "University of Mumbai"], ["Kotak Securities"])
+    plan = sequence.people_plan(test_db, "Stripe", "Backend Engineer", "Payments", aff)
+    assert [p["audience"] for p in plan] == ["alum", "ex_colleague", "engineer", "recruiter", "hiring_manager"]
+    q = lambda u: {k: v[0] for k, v in parse_qs(urlparse(u).query).items()}
+    alum, ex, eng, rec, hm = (q(p["url"]) for p in plan)
+    assert alum["currentCompany"] == '["2135371"]' and alum["schoolFilter"] == '["165198","15093732"]'
+    assert ex["pastCompany"] == '["110647982"]' and "keywords" not in ex
+    assert eng["title"] == '"software engineer"' and eng["keywords"] == "Payments" and rec["title"] == '"recruiter"'
+    assert "/search/results/content/" in plan[-1]["url"] and hm["authorCompany"] == '["2135371"]'
+    assert "only if they posted" in plan[-1]["who"]
+    # a company with no known id is named in the keywords; the facets that are known still apply
+    unknown = [q(p["url"]) for p in sequence.people_plan(test_db, "Tiny AI", "", None, aff)]
+    assert unknown[0]["keywords"] == "Tiny AI" and unknown[0]["schoolFilter"] == '["165198","15093732"]'
+    assert "currentCompany" not in unknown[0] and unknown[1]["pastCompany"] == '["110647982"]'
+
+
+def test_muse_queue_tasks_carry_the_people_plan_and_the_priority_text(test_db):
+    from backend.curator import actions
+    from backend.models.db import Application
+    test_db.add(Persona(id=1, resume_content={"education": [{"school": "New Jersey Institute of Technology"}],
+                                              "experience": [{"title": "SE", "company": "Kotak Securities", "date": "2022 - 2024"}]}))
+    j = Job(external_id="j3", company="Stripe", title="SWE", url="https://stripe.example/1", status="new")
+    test_db.add(j)
+    test_db.commit()
+    test_db.add(Application(job_id=j.id, status="applied"))
+    test_db.commit()
+    task = _call(test_db, "muse_queue")["outreach_tasks"]["tasks"][0]
+    assert task["text"] == actions.OUTREACH_TEXT and "alumni" in task["text"] and "only if they posted" in task["text"]
+    assert [p["audience"] for p in task["people_plan"]][:2] == ["alum", "ex_colleague"]
+    assert "people who worked at Kotak Securities" == task["people_plan"][1]["who"]
+
+
+def test_scout_searches_every_affinity_and_the_past_employer_facet(test_db):
+    from backend.curator import audience as aud
+    from backend.curator import entity_ids, scout
+    net = {"target_roles": ["backend engineer"],
+           "affinities": ["New Jersey Institute of Technology", "University of Mumbai", "Kotak Securities"]}
+    li_people = scout.plan_queries(net, {"city": "New York"})["li_people"]
+    assert any(kw.startswith("Kotak Securities") for k, kw in li_people if k == "alumni")
+    aff = aud.Affiliations(["New Jersey Institute of Technology", "University of Mumbai"], ["Kotak Securities"])
+    assert [kw for _k, kw, f in scout.li_queries(li_people, aff) if not f and "Kotak" in kw]    # no ids yet: keyword
+    entity_ids.seed(aff)
+    qs = scout.li_queries(li_people, aff)
+    facets = [f for _k, _kw, f in qs if f]
+    assert facets[0]["schools"] == ["165198", "15093732"] and facets[1]["past_company"] == ["110647982"]
+    assert not [kw for _k, kw, f in qs if not f and ("Kotak" in kw or "University" in kw or "Jersey" in kw)]
