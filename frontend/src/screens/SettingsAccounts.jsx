@@ -493,7 +493,7 @@ export function AccountsTable({ data, me, onAdd, onChanged, push, policyFor = ''
                   {!owner && (
                     <Switch size="sm" on={(a.disabled_features || []).length > 0} label="Scraper only"
                       ariaLabel={`Make ${a.name} scraper-only: no Today, People, Emails, Telegram or Gmail`}
-                      title="Hides Today, People and Emails and stops the curator, lead scout, Telegram and Gmail jobs for this account"
+                      title="Hides Today, People and Emails and stops the Telegram and Gmail jobs for this account"
                       onChange={async (on) => {
                         try { await api.patch(`/accounts/${a.id}`, { disabled_features: on ? SCRAPER_ONLY : [] }); onChanged() } catch (err) { push({ kind: 'error', msg: errorText(err) }) }
                       }} />

@@ -4,9 +4,8 @@ Germany, the Netherlands, Ireland and the UAE.
 What it does (each step skips what is already there, so a second run only fills gaps):
 - creates the profile as a linked profile of the owner (an OIDC login of the owner can switch to
   it), copying the owner's persona, Q&A bank, base résumés, settings, voices and excludes;
-- sets its curator to the relocation lane: curate_countries DE/NL/IE/AE, 20 picks a day and fewer
-  people, so the two profiles do not exhaust the shared LinkedIn budget (the LinkedIn section
-  inherits the owner's sessions);
+- sets its market to the relocation lane: curate_countries DE/NL/IE/AE, with outreach drafts off
+  (the LinkedIn section inherits the owner's sessions);
 - writes a visa line into the persona's preferences (read by cover letters) when it has none;
 - adds searches: JobSpy LinkedIn + Indeed per country (Bayt as well for the UAE), Arbeitnow and
   Berlin Startup Jobs;
@@ -36,10 +35,7 @@ COUNTRIES = ["DE", "NL", "IE", "AE"]
 COPY_ITEMS = ["persona", "qa", "resumes", "settings", "voices", "excludes"]
 SETTINGS = {
     "curate_countries": json.dumps(COUNTRIES),
-    "curate_count": "20",
-    "outreach_count": "8",
     "outreach_drafts_enabled": "false",   # another agent writes this profile's notes; people are still found and stored
-    "outreach_network_count": "4",
 }
 VISA_ROUTE = ("MS in Computer Science (NJIT, May 2026). Eligible for an EU Blue Card at the reduced "
               "threshold (recent graduate, IT shortage occupation); no German needed for the visa. "

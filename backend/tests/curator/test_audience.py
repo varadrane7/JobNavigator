@@ -59,14 +59,6 @@ def test_a_post_lead_is_a_post_unless_it_is_a_decision_maker_or_shares_a_school(
     assert aud.detect("Engineering Manager at Acme", "NJIT", AFF, from_post=True) == "alum"
 
 
-def test_scout_never_reads_a_posts_text_for_schools():
-    from backend.curator.scout import with_audience
-    c = {"headline": "Head of Talent at Acme", "lead_kind": "hiring_post", "evidence": "We hire NJIT grads at Kotak Securities"}
-    assert with_audience(c, AFF)["audience"] == "post"
-    c = {"headline": "Head of Talent at Acme", "lead_kind": "alumni", "evidence": "Experience: Kotak Securities"}
-    assert with_audience(c, AFF)["audience"] == "ex_colleague"
-
-
 def _lead(db, name, audience=None, score=None, due=None, found=None):
     c = Contact(name=name, company="Acme", linkedin_url=name, status="new", audience=audience, score=score,
                 next_action_at=due or local_today(), found_on=found or local_today())

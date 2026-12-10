@@ -53,7 +53,7 @@ async def test_background_jobs_skip_a_switched_off_account(client, test_db):
     owner = _owner_id(test_db)
     features.set_disabled(test_db, member.id, ["today", "telegram"])
     test_db.commit()
-    for label, expect in (("curate", [owner]), ("daily_digest", [owner]), ("network_scout", [owner, member.id]),
+    for label, expect in (("daily_digest", [owner]),
                           ("auto_reject", [owner, member.id])):
         seen = []
 

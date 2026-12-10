@@ -112,7 +112,7 @@ _SECTIONS = [
     # uses the household bot); telegram_own_webhook_secret signs that bot's webhook (never served).
     ("notifications", "Notifications", OWN_ALWAYS, OWN, ["notifications"], [
         "telegram_enabled", "telegram_chat_id", "fit_score_threshold", "ats_min_coverage",
-        "telegram_job_alerts", "telegram_digest", "telegram_reply_alerts", "telegram_curator_summary", "telegram_nag",
+        "telegram_job_alerts", "telegram_digest", "telegram_reply_alerts", "telegram_nag",
         "telegram_bot_mode", "telegram_bot_token", "telegram_own_webhook_secret"]),
     # The household bot's webhook secret: one per bot, the bot is the install's (owner's).
     ("telegram_bot", "Telegram bot", OWNER_ONLY, INHERIT, ["notifications"], ["telegram_webhook_secret",
@@ -132,18 +132,14 @@ _SECTIONS = [
     # 'inherit' (the owner's curator model) or 'own' (the member's own provider and key);
     # when it runs, the search service and the embedding model are the install's.
     ("curator", "Daily curator", POLICY, OWN, ["curator"], [
-        "curate_count", "curate_window_hours", "curate_llm_pool", "curate_auto_ignore",
-        "curate_title_exclude", "curate_company_exclude", "curate_weights", "target_base_min", "target_base_max",
-        "curate_max_years", "curate_drop_unlikely_sponsors", "curate_ignore_h1b", "curate_release_hours", "curate_countries", "curate_source_penalty", "curate_max_age_days",
-        "outreach_count", "outreach_network_count", "outreach_drafts_enabled", "hiring_post_comment_dm", "curate_runs_per_day",
-        "linkedin_mock_daily_cap", "linkedin_main_daily_cap", "linkedin_run_split", "linkedin_run_reserve", "linkedin_cooldown_hours",
-        "scout_daily_leads", "scout_min_score", "nag_apply_target", "nag_request_target", "invites_daily_cap", "people_company_cap", "followup_max", "followup_days", "followup_close_after_days", "followup_daily_limit", "due_ageing_days", "nag_calendar"]),
+        "curate_countries", "outreach_drafts_enabled", "hiring_post_comment_dm", "linkedin_mock_daily_cap", "linkedin_main_daily_cap", "linkedin_run_split", "linkedin_run_reserve", "linkedin_cooldown_hours",
+        "nag_apply_target", "nag_request_target", "invites_daily_cap", "people_company_cap", "followup_max", "followup_days", "followup_close_after_days", "followup_daily_limit", "due_ageing_days", "nag_calendar"]),
     ("curator_llm", "Curator model", POLICY, INHERIT, ["curator"], [
         "curator_llm_provider", "curator_llm_model", "curator_llm_api_key", "curator_llm_effort",
         "curator_fallback_llm_provider", "curator_fallback_llm_model", "curator_fallback_llm_api_key",
         "curator_fallback_llm_effort"]),
     ("curator_infra", "Curator infrastructure", OWNER_ONLY, INHERIT, ["curator"], [
-        "curate_cron", "network_scout_cron", "nag_cron", "open_check_cron", "curate_concurrency", "curate_embed_model", "llm_local_base_url", "llm_local_api_key",
+        "nag_cron", "open_check_cron", "curate_concurrency", "curate_embed_model", "llm_local_base_url", "llm_local_api_key",
         "linkedin_lookup_max_per_scrape", "linkedin_lookup_owner_only"]),
     ("advanced", "Advanced", OWNER_ONLY, INHERIT, ["advanced"], ["proxy_url", "dashboard_api_key"]),
     # OIDC single sign-on (MT-20): the provider the install trusts; env OIDC_* are the defaults.

@@ -12,8 +12,8 @@ KEY = "account_disabled_features"
 
 # feature -> what it covers (nav screens in frontend/src/Shell.jsx carry the same names)
 FEATURES = {
-    "today": "Today screen and the daily curation (top picks, outreach drafts)",
-    "people": "People screen and the lead scout (networking leads, follow-ups)",
+    "today": "Today screen (morning plan, asks, outreach queue)",
+    "people": "People screen (networking leads, follow-ups)",
     "emails": "Emails screen (LinkedIn hiring posts)",
     "telegram": "Telegram messages: job alerts, digest, nag, interview asks",
     "gmail": "Gmail reply tracking and email classification",
@@ -21,8 +21,6 @@ FEATURES = {
 
 # scheduler job label (accounts/background.for_each_account) -> the feature it belongs to
 JOB_FEATURES = {
-    "curate": "today",
-    "network_scout": "people",
     "daily_digest": "telegram",
     "nag": "telegram",
     "interview_asks": "telegram",

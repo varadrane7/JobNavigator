@@ -466,64 +466,7 @@ def test_the_scout_draws_only_on_the_reserve(budget):
 
 # ── find_contacts end to end ─────────────────────────────────────────────────
 
-async def test_find_contacts_uses_the_company_search_for_us_jobs_and_keywords_abroad(budget, ids, test_db, monkeypatch):
-    import backend.curator.linkedin_people as lpm
-    import backend.curator.people as people
-    import backend.curator.run as run
-    test_db.add(Setting(key="outreach_drafts_enabled", value="false"))
-    test_db.add(Persona(id=1, resume_content={"education": [{"school": NJIT}, {"school": MUMBAI}],
-                                              "experience": [{"title": "SWE", "company": KOTAK, "date": "2022 - 2024"}]}))
-    test_db.commit()
-    li = FakeLI({"alumni": [person("Ann Alum", "Engineer at Stripe")]})
-    monkeypatch.setattr(lpm, "LinkedInPeople", lambda: li)
-    kw = []
-
-    async def fake_find(company, title, li_, want, country, region, city):
-        kw.append((company, country))
-        return [{**person("Sam Sap", "Engineering Manager at SAP", None), "kind": "hiring_manager"}]
-    monkeypatch.setattr(people, "find_people", fake_find)
-    top = [{"id": None, "company": "Stripe", "title": "SWE", "loc_country": "US"},
-           {"id": None, "company": "SAP", "title": "SWE", "loc_country": "DE"}]
-    saved = await run.find_contacts(top, {}, 4)
-    by = {c["name"]: c for c in saved}
-    assert by["Ann Alum"]["audience"] == "alum" and by["Ann Alum"]["degree"] == 2           # the facet is the evidence
-    assert by["Sam Sap"]["audience"] == "hiring_manager" and by["Sam Sap"]["degree"] is None
-    assert kw == [("SAP", "DE")] and [c["qtype"] for c in li.calls] == ["alumni", "role", "posts_company"]      # one alumnus is not enough for 2
-    assert test_db.query(Contact).count() == 2
-
-
-async def test_a_connected_contact_is_surfaced_instead_of_searching(budget, ids, test_db, monkeypatch):
-    import backend.curator.linkedin_people as lpm
-    import backend.curator.run as run
-    test_db.add(Setting(key="outreach_drafts_enabled", value="false"))
-    c = Contact(company="Stripe", name="Cal Connected", linkedin_url="https://www.linkedin.com/in/cal", status="connected")
-    test_db.add(c)
-    test_db.commit()
-    li = FakeLI()
-    monkeypatch.setattr(lpm, "LinkedInPeople", lambda: li)
-    run._SURFACED.clear()
-    assert await run.find_contacts([{"id": None, "company": "Stripe", "title": "SWE", "loc_country": "US"}], {}, 2) == []
-    assert li.calls == []
-    test_db.expire_all()
-    assert test_db.get(Contact, c.id).next_action_at == local_today() and run._SURFACED
-
-
 # ── the scout shares the allocator ───────────────────────────────────────────
-
-def test_scout_queries_put_the_alumni_facet_first_and_need_no_degree_lookup(test_db):
-    from backend.curator import scout
-    li_people = [("project_fit", "engineering manager LLM"), ("alumni", "NJIT engineering manager")]
-    assert scout.li_queries(li_people, aud.Affiliations(["Unknown School"], []))[0] == ("alumni", "NJIT engineering manager", {})
-    entity_ids.seed(AFF)
-    first = scout.li_queries(li_people, AFF)[0]
-    assert first[0] == "alumni" and first[2]["schools"] == ["165198", "15093732"] and first[2]["network"] == ["F", "S"]
-    assert not hasattr(scout, "DEGREE_CHECKS")
-    # what the scout finds is filed per company for the curator to reuse
-    n = cf.remember_scouted([{**person("Sue Scout", "CTO at Tiny AI"), "company": "Tiny AI", "lead_kind": "alumni", "company_verified": True},
-                             {**person("Pat Post", "CTO"), "company": "Tiny AI", "lead_kind": "hiring_post"}])
-    assert n == 1 and [p["name"] for p in cf.cached_people("tiny ai", local_today())] == ["Sue Scout"]
-    assert cf.searched_since(["tiny ai"], local_today()) == {}
-
 
 # ── a company is "searched" only when every planned step ran on a usable page ─
 
@@ -589,23 +532,6 @@ def test_surfacing_is_capped_at_three_per_run(test_db):
     assert cf.surface_contacts([c.id for c in cs]) == 3
     test_db.expire_all()
     assert sum(c.next_action_at is not None for c in test_db.query(Contact).all()) == 3
-
-
-async def test_find_contacts_writes_surfaced_dates_only_after_the_search(budget, ids, test_db, monkeypatch):
-    import backend.curator.linkedin_people as lpm
-    import backend.curator.run as run
-    test_db.add(Setting(key="outreach_drafts_enabled", value="false"))
-    test_db.add(Contact(company="Stripe", name="Cal", linkedin_url="c", status="connected"))
-    test_db.commit()
-    seen = []
-    li = FakeLI()
-    monkeypatch.setattr(lpm, "LinkedInPeople", lambda: li)
-    real = cf.plan
-    monkeypatch.setattr(cf, "plan", lambda *a, **k: (seen.append([c.next_action_at for c in test_db.query(Contact)]), real(*a, **k))[1])
-    await run.find_contacts([{"id": None, "company": "Stripe", "title": "SWE", "loc_country": "US"}], {}, 2)
-    assert seen == [[None]]
-    test_db.expire_all()
-    assert test_db.query(Contact).one().next_action_at == local_today()
 
 
 # ── cached people from the scout ─────────────────────────────────────────────

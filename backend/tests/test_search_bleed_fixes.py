@@ -4,56 +4,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from backend.curator import run, scoring
+from backend.curator import scoring
 from backend.email_monitor import gmail_client
 from backend.scraper.sources import jobspy as jobspy_source
-
-
-def _job(**kw):
-    return {"id": 1, "company": "Tiny Startup", "title": "Backend Engineer", "description": "Build APIs in Python.",
-            "jd_flag": False, "h1b_verdict": "unlikely", **kw}
 
 
 def test_composite_leaves_out_an_unknown_part():
     parts = {"fit": 0.8, "fresh": 0.8, "visa_comp": None, "reply": 0.8, "tracked": 0.8}
     assert scoring.composite(parts) == pytest.approx(0.8, abs=1e-4)
-
-
-def test_small_filing_count_is_no_longer_dropped_when_filings_are_ignored():
-    assert run.hard_drop(_job(), [], [], 6, drop_unlikely=False) is None
-    assert run.hard_drop(_job(), [], [], 6, drop_unlikely=True) == "unlikely H-1B sponsor"
-
-
-def test_a_posting_that_rules_out_visa_holders_is_still_dropped():
-    assert run.hard_drop(_job(description="Must be a US citizen."), [], [], 6, drop_unlikely=False)
-
-
-def test_rank_with_filings_ignored_treats_filer_and_non_filer_alike(monkeypatch):
-    monkeypatch.setattr(run, "_resume_names", lambda: {})
-    now = datetime.now(timezone.utc)
-    base = {"title": "Backend Engineer", "url": "https://x.test/1", "best_cv": None, "best_cv_score": 80,
-            "posted_at": now, "description": "", "jd_flag": False, "salary_min": None, "salary_max": None,
-            "tracked": False, "embed_pct": 0.5, "loc_country": "US"}
-    jobs = [{**base, "id": 1, "company": "Big Filer", "lca": 900, "approval": 99},
-            {**base, "id": 2, "company": "New Startup", "lca": None, "approval": None}]
-    cfg = {"target_min": 115000, "target_max": 150000, "weights": scoring.DEFAULT_WEIGHTS, "countries": ["US"],
-           "ignore_h1b": True}
-    ranked = run.rank(jobs, {}, {"big filer": 200000}, cfg, now)
-    assert ranked[0]["score"] == ranked[1]["score"]
-    assert all(j["parts"]["visa_comp"] is None and "LCA" not in j["reason"] for j in ranked)
-
-
-def test_rank_still_uses_filings_by_default(monkeypatch):
-    monkeypatch.setattr(run, "_resume_names", lambda: {})
-    now = datetime.now(timezone.utc)
-    base = {"title": "Backend Engineer", "url": "https://x.test/1", "best_cv": None, "best_cv_score": 80,
-            "posted_at": now, "description": "", "jd_flag": False, "salary_min": None, "salary_max": None,
-            "tracked": False, "embed_pct": 0.5, "loc_country": "US"}
-    jobs = [{**base, "id": 1, "company": "Big Filer", "lca": 900, "approval": 99},
-            {**base, "id": 2, "company": "New Startup", "lca": None, "approval": None}]
-    cfg = {"target_min": 115000, "target_max": 150000, "weights": scoring.DEFAULT_WEIGHTS, "countries": ["US"]}
-    ranked = run.rank(jobs, {}, {}, cfg, now)
-    assert ranked[0]["company"] == "Big Filer" and ranked[0]["score"] > ranked[1]["score"]
 
 
 def test_zip_bigint_timestamps_become_numbers():

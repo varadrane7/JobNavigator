@@ -248,29 +248,6 @@ async def test_no_drafting_at_all_when_the_account_switch_is_off(ask, test_db):
     assert ask["calls"] == []
 
 
-async def test_scout_settles_the_note_of_a_saved_lead(ask):
-    from backend.curator import scout
-    ask["replies"] = ["Hi Maya, ex-Stripe here, 40% faster.", SCOUT_CLEAN]
-    lead = {"name": "Maya Singh", "headline": HEADLINE, "company": COMPANY, "location": "NYC", "evidence": "",
-            "lead_kind": "alumni"}
-    out = await scout.settle_scout_note(lead, _sender())
-    assert out["note"] == SCOUT_CLEAN and out["note_manual"] is False and len(ask["calls"]) == 2
-    ask["replies"] = ["z" * 400, "z" * 400]
-    out = await scout.settle_scout_note(lead, _sender())
-    assert out["note"] is None and out["note_manual"] is True
-
-
-async def test_scout_score_lead_does_not_write_a_note(monkeypatch):
-    from backend.curator import scout
-
-    async def fake(prompt, system, purpose, max_tokens=1500, job_id=None):
-        assert '"note"' not in prompt
-        return {"score": 80, "kind": "engineer", "why": "w", "note": "n" * 350}
-    monkeypatch.setattr("backend.curator.llm.ask_json", fake)
-    out = await scout.score_lead({"name": "A", "lead_kind": "alumni"}, "brief")
-    assert "note" not in out and out["score"] == 80
-
-
 def test_the_flag_is_in_the_api_and_cleared_by_a_note(api_client, test_db):
     from backend.models.db import Contact
     c = Contact(name="Maya", company="Acme", linkedin_url="u1", status="new", note_manual=True, note_issue="too long")

@@ -154,10 +154,9 @@ function ColumnHead({ title, help }) {
 
 
 // ── Networking profile ─────────────────────────────────────────────────────
-// personas.networking: what the lead scout (backend/curator/scout.py) searches from and writes
-// outreach with. Projects are kept here by hand (or over MCP, update_persona).
+// personas.networking: who Muse and the outreach drafts look for and write with. Filled by hand (or over MCP,
+// update_persona); nothing syncs it (the blog-RSS refresh went with the lead scout).
 const NET_TEXT = [
-  ['blog_rss', 'Blog RSS', 'Latest posts become talking points'],
   ['visa_note', 'Work authorization', 'Your current status and whether you will need sponsorship'],
 ]
 const NET_LISTS = [
@@ -177,7 +176,7 @@ function NetworkingCard({ net, open, onToggle, save }) {
     <Card style={{ padding: 0, display: 'flex', flexDirection: 'column' }}>
       <SectionHead card open={open} onToggle={onToggle} hover="v2-clhead" style={{ padding: '11px 14px' }}>
         <span style={{ flex: '0 0 auto', fontSize: 13, fontWeight: 600 }}>Networking</span>
-        <Helper style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>who the lead scout looks for, and what you show them</Helper>
+        <Helper style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>who you look for, and what you show them</Helper>
         <Helper size="xs" style={{ flex: '0 0 auto' }}>{shown} project{shown === 1 ? '' : 's'}</Helper>
       </SectionHead>
       {open && (

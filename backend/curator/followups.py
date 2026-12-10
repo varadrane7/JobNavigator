@@ -279,7 +279,7 @@ def close(c: Contact) -> None:
 
 
 def mark_due(db, today: Optional[date] = None, commit: bool = True) -> int:
-    """The scheduled pass (the lead scout's run) and the only place that writes: closes leads that have had every
+    """The scheduled pass (plan.daily_upkeep, before the morning plan) and the only place that writes: closes leads that have had every
     follow-up and the close wait, and puts a lead whose follow-up has come due (or that accepted and has not been
     messaged) on today's list. Returns how many are due."""
     today = today or local_today()

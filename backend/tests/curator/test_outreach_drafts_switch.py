@@ -61,30 +61,6 @@ async def test_the_switch_is_per_profile(test_db, asks):
     assert asks == []
 
 
-async def test_scout_scoring_asks_for_no_draft_text_when_off(test_db, monkeypatch):
-    import backend.curator.llm as llm
-    import backend.curator.scout as scout
-    seen = []
-
-    async def fake_ask(prompt, system, purpose, max_tokens=1500, job_id=None):
-        seen.append(prompt)
-        return {"score": 80, "kind": "engineer", "why": "w", "talking_points": ["x"], "note": "n", "project": "P"}
-    monkeypatch.setattr(llm, "ask_json", fake_ask)
-    cand = {"name": "A", "headline": "h", "lead_kind": "alumni", "url": "u"}
-    on = await scout.score_lead(cand, "brief")
-    off = await scout.score_lead(cand, "brief", drafts=False)
-    assert on["talking_points"] == ["x"] and "talking_points" in seen[0]
-    assert off["score"] == 80 and off["why"] == "w" and off["project_ref"] == "P"
-    assert off["talking_points"] == []
-    assert '"note"' not in seen[0] and '"note"' not in seen[1] and "talking_points" not in seen[1]
-
-
-def test_the_scout_prompt_takes_work_authorization_from_the_profile():
-    import backend.curator.scout as scout
-    assert "STEM OPT" not in scout._PROMPT and "F-1" not in scout._PROMPT
-    assert "Work authorization" in scout._PROMPT
-
-
 def test_the_switch_is_a_curator_setting_that_defaults_on():
     from backend.accounts.settings import SETTING_SECTIONS
     from backend.seed import DEFAULT_SETTINGS

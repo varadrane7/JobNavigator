@@ -1,45 +1,21 @@
-"""API for the daily curator: run it, read a day's Top list and contacts, update a contact, test search."""
+"""API for the curator package: a day's Top list and contacts, the morning plan, asks, Muse's queue, contacts."""
 import logging
 from datetime import date
 from typing import Annotated, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.accounts.auth import require_owner
 from backend.curator import audience as audience_mod
 from backend.curator import followups, invites
-from backend.job_monitor import JobAlreadyRunningError, launch_background
 from backend.models.db import Contact, Job, Resume, get_db
 from backend.tz import APP_TZ_NAME, local_today
 
 logger = logging.getLogger("jobnavigator.curator.api")
 
 router = APIRouter(tags=["curator"])
-
-
-def _summary_text(s: dict) -> str:
-    return (f"{s['saved']} saved from {s['candidates']} candidates ({s['dropped']} dropped, "
-            f"{s['llm_pool']} ranked), {s['ignored']} ignored, {s['contacts']} contacts, "
-            f"{s.get('network', 0)} people to know"
-            + (f"; {s['released']} old picks back in the queue" if s.get("released") else "")
-            + (f", {s['retired']} put away" if s.get("retired") else "")
-            + (f"; {s['resurfaced']} people not yet contacted back on the list" if s.get("resurfaced") else "")
-            + (f"; people search errors: {' | '.join(s['outreach_errors'])}"[:600] if s.get("outreach_errors") else ""))
-
-
-@router.post("/curator/run", status_code=202, summary="Run the daily curation now")
-async def run_now(outreach: bool = True, send: bool = True, db: Session = Depends(get_db)):
-    from backend.curator.run import run_daily_curation
-
-    async def _do():
-        return _summary_text(await run_daily_curation(outreach=outreach, send=send, manual=True))
-    try:
-        return {"run_id": launch_background("curate", _do, trigger="manual"), "status": "running"}
-    except JobAlreadyRunningError as e:
-        return JSONResponse(status_code=409, content={"detail": f"{e.job_type} is already running"})
 
 
 def _job_out(j: Job, resume_ids: dict | None = None, resumes: dict | None = None, general_id: str | None = None,
@@ -122,9 +98,8 @@ def today(day: Optional[date] = None, db: Session = Depends(get_db)):
             tailored[str(job_id)] = str(rid)   # newest copy last, so it wins
     days = [r[0].isoformat() for r in db.query(Job.curated_on).filter(Job.curated_on.isnot(None))
             .distinct().order_by(Job.curated_on.desc()).limit(30).all()]
-    from backend.accounts.settings import get_setting
-    curator_on = bool(str(get_setting(db, "curate_cron") or "").strip())
-    return {"date": d.isoformat(), "timezone": APP_TZ_NAME, "days": days, "curator_on": curator_on,
+    # the daily curator run was removed: no new Top lists are made (older days still read back)
+    return {"date": d.isoformat(), "timezone": APP_TZ_NAME, "days": days, "curator_on": False,
             "jobs": [_job_out(j, resume_ids, resumes, general_id, tailored) for j in jobs], "contacts": [_contact_out(c, **ctx) for c in contacts]}
 
 
@@ -449,18 +424,6 @@ def contact_invites(db: Session = Depends(get_db)):
     return {k: plan[k] for k in ("sent_today", "cap", "remaining", "over_cap_by")} | {
         "send_today": len(plan["send"]), "carried": len(plan["carried"]),
         "drafts_enabled": __import__("backend.curator.people", fromlist=["drafts_enabled"]).drafts_enabled()}
-
-
-@router.post("/scout/run", status_code=202, summary="Run the lead scout now")
-async def scout_run():
-    from backend.curator.scout import run_network_scout, summary_text
-
-    async def _do():
-        return summary_text(await run_network_scout())
-    try:
-        return {"run_id": launch_background("network_scout", _do, trigger="manual"), "status": "running"}
-    except JobAlreadyRunningError as e:
-        return JSONResponse(status_code=409, content={"detail": f"{e.job_type} is already running"})
 
 
 @router.post("/nag/send", summary="Send the Telegram nag now (what the nag cron sends)")
