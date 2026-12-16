@@ -67,3 +67,18 @@ def test_enrichment_is_queued_for_a_new_row(test_db):
     create_manual_job({"title": "Dev", "company": "Acme", "url": "https://acme.test/j/2"},
                       bg, db=test_db)
     assert [t.func.__name__ for t in bg.tasks] == ["_cache_job_page", "_fetch_and_store_description"]
+
+
+def test_a_board_source_is_kept_and_counts_as_an_unseen_find(test_db):
+    """An agent collecting from a board (the Hiring Cafe run) tags the job with that board."""
+    _add(test_db, source="hiring_cafe")
+    job = test_db.query(Job).one()
+    assert (job.source, job.seen) == ("hiring_cafe", False)
+
+
+@pytest.mark.parametrize("source", ["linkedin_personal", "direct", "banana"])
+def test_other_sources_are_refused(test_db, source):
+    with pytest.raises(HTTPException) as e:
+        _add(test_db, source=source)
+    assert e.value.status_code == 400
+    assert test_db.query(Job).count() == 0

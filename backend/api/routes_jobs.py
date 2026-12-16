@@ -988,6 +988,10 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
 # Statuses a hand-added feed job may start at. `applied` is not one of them:
 # POST /applications owns that path and writes the Application row with it.
 MANUAL_JOB_STATUSES = {"new", "saved"}
+# Where a job added through /jobs/manual came from. "manual" is the user typing it in;
+# the others are boards an agent reads in a browser and passes on (for example the
+# scheduled Hiring Cafe run), so their jobs count under that board's source.
+MANUAL_JOB_SOURCES = {"manual", "hiring_cafe", "wellfound", "ycombinator"}
 
 
 @router.post("/manual")
@@ -997,11 +1001,15 @@ def create_manual_job(body: dict, background_tasks: BackgroundTasks, db: Session
     company = str_field(body, "company")
     url = str_field(body, "url")
     status = str_field(body, "status") or "new"
+    source = str_field(body, "source") or "manual"
     if not title or not company or not url:
         raise HTTPException(status_code=400, detail="title, company, and url are required")
     if status not in MANUAL_JOB_STATUSES:
         raise HTTPException(status_code=400,
                             detail=f"status must be one of {sorted(MANUAL_JOB_STATUSES)}")
+    if source not in MANUAL_JOB_SOURCES:
+        raise HTTPException(status_code=400,
+                            detail=f"source must be one of {sorted(MANUAL_JOB_SOURCES)}")
 
     # Same two-layer dedup as save-from-extension: external_id (URL), then
     # content_hash (company+title) for the same posting reached by another URL.
@@ -1019,12 +1027,13 @@ def create_manual_job(body: dict, background_tasks: BackgroundTasks, db: Session
         company=company,
         title=title,
         url=url,
-        source="manual",   # same marker the hand-logged application path uses
+        source=source,     # "manual" is the marker the hand-logged application path uses
         status=status,
         location=str_field(body, "location") or None,
         # `saved` and status='saved' move together everywhere else in the feed.
         saved=(status == "saved"),
-        seen=True,         # the user typed this row in; it is not an unseen find
+        # A row the user typed in is not an unseen find; one an agent found on a board is.
+        seen=(source == "manual"),
     )
     # A hand-added job has to answer the feed's Location and Work filters like any
     # other. There is no description yet, so only the title and a typed-in

@@ -748,15 +748,19 @@ async def get_interview_prep(ctx: Context, application_id: str) -> str:
 @_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 async def add_job(ctx: Context, title: str, company: str, url: str,
                   location: Optional[str] = None,
-                  status: Literal["new", "saved"] = "saved") -> str:
+                  status: Literal["new", "saved"] = "saved",
+                  source: Literal["manual", "hiring_cafe", "wellfound", "ycombinator"] = "manual") -> str:
     """Add one job by hand, for example a posting that the user found outside the
     searches. The server then reads the posting page for the description.
+
+    `source` names the board the posting was found on when an agent collects it
+    there (for example `hiring_cafe`); keep `manual` for a job the user found.
 
     A posting that the account has already is not added again: the reply has its `id`,
     `created` false and its current status.
     """
     return await _post(ctx, "/api/jobs/manual", title=title, company=company, url=url,
-                       location=location, status=status)
+                       location=location, status=status, source=source)
 
 
 @_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
