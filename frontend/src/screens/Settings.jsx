@@ -682,6 +682,7 @@ export default function Settings() {
         B('LinkedIn search gap', 'Seconds between LinkedIn keyword searches in one run (plus up to 20 s), so LinkedIn does not answer 429.', 'linkedin_search_cooldown_seconds', { mono: true, int: true, w: '135px' }),
         B('LinkedIn page delay', 'Seconds (min,max) a LinkedIn keyword search waits between result pages.', 'linkedin_page_delay_seconds', { mono: true, w: '135px' }),
         B('Cleanup after', 'Days before ignored and skipped job postings are removed.', 'job_archive_after_days', { mono: true, int: true, w: '135px' }),
+        B('Stale new jobs', 'Days after posting before a job still New is set to Ignored by the cleanup job (0 = off).', 'stale_new_days', { mono: true, int: true, w: '135px' }),
         B('Auto-reject threshold', 'Days of silence before an application is auto-moved to Rejected.', 'auto_reject_after_days', { mono: true, int: true, w: '135px',
           info: 'Counted from the last activity on the application (stage change, email, note). Auto-rejected applications keep their history and stay in Stats.' }),
         B('Auto-reject · cron', 'Applies the auto-reject threshold.', 'reject_cron', { mono: true, cron: true, w: '135px' }),

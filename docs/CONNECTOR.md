@@ -47,6 +47,7 @@ install password and account token of [MCP.md](MCP.md#authentication). A token i
 | `list_hiring_posts` | Fresh LinkedIn hiring posts on the Emails screen (see [HIRING_POSTS.md](HIRING_POSTS.md)) |
 | `add_hiring_post`, `update_hiring_post` | Only with **update** access: add a hiring post an agent found, or mark one emailed or skipped |
 | `update_lead`, `add_lead`, `update_application`, `log_note` | Only with **update** access: a journal note, lead status, notes and drafts, new or already-contacted people, application status and notes |
+| `email_candidates` | Likely work emails for one person: the company's email domain (given, else learned from emails stored on leads and hiring posts, else the stored company format, else the company's own career links, never an ATS or job-board host), its address patterns learned from those stored emails (`first.last`, `flast`, ...) with example counts, whether the domain has MX records, ranked candidates (learned patterns first, then common defaults) and free ways to confirm one. A candidate whose basis is a common default is a guess: raise the `send_email` ask with it labelled so |
 | `list_asks`, `muse_queue` | Asks waiting for the user; an outreach agent's queue: outreach tasks from applied jobs, lead follow-ups due, the invite budget |
 | `ask_varad`, `resolve_ask`, `complete_outreach` | Only with **update** access: raise an ask (pushed to Telegram with Done / Snooze), close or snooze one, close an outreach task with the leads it produced |
 

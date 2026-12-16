@@ -720,7 +720,8 @@ async def _auto_reject_for_account():
 
 @scheduled_job
 async def run_job_cleanup_auto():
-    """Auto-delete old skipped jobs if job_archive_after_days > 0, per account."""
+    """Per account: delete old skipped jobs (job_archive_after_days > 0) and set jobs still 'new' long after they
+    were posted to 'ignored' (stale_new_days > 0)."""
     await for_each_account("job_cleanup", _job_cleanup_for_account)
 
 
@@ -730,8 +731,11 @@ async def _job_cleanup_for_account():
         async with tracked_run("job_cleanup", "scheduler") as run:
             db = SessionLocal()
             try:
+                stale = _ignore_stale_new_jobs(db)
                 days = int(get_setting(db, "job_archive_after_days") or 0)
                 if days <= 0:
+                    if stale is not None:
+                        run.summary = stale
                     return
 
                 from backend.models.db import Job
@@ -745,11 +749,34 @@ async def _job_cleanup_for_account():
                 if count:
                     db.commit()
                     logger.info(f"Job cleanup: deleted {count} skipped jobs (>{days} days)")
-                run.summary = f"{count} skipped job{'' if count == 1 else 's'} deleted (>{days}d old)"
+                run.summary = f"{count} skipped job{'' if count == 1 else 's'} deleted (>{days}d old)" + (
+                    f"; {stale}" if stale else "")
             finally:
                 db.close()
     except JobAlreadyRunningError as e:
         logger.warning(f"Scheduler skipped: {e}")
+
+
+def _ignore_stale_new_jobs(db) -> "str | None":
+    """Set status 'ignored' on jobs still 'new' whose posted date (else found date) is more than `stale_new_days`
+    ago and that have no application, so the feed and its counts stop carrying postings nobody will apply to.
+    Returns the summary line, or None when the setting is 0 (off)."""
+    from sqlalchemy import func
+    from backend.models.db import Job
+    try:
+        days = int(str(get_setting(db, "stale_new_days") or 0).strip())
+    except ValueError:
+        days = 0
+    if days <= 0:
+        return None
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    count = (db.query(Job)
+             .filter(Job.status == "new", func.coalesce(Job.posted_at, Job.discovered_at) < cutoff,
+                     ~Job.applications.any())
+             .update({Job.status: "ignored"}, synchronize_session=False))
+    db.commit()
+    logger.info(f"Job cleanup: set {count} stale new jobs to ignored (>{days} days since posted)")
+    return f"{count} stale new job{'' if count == 1 else 's'} ignored (>{days}d since posted)"
 
 
 async def check_scrape_health(since=None):

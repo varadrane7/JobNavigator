@@ -51,6 +51,7 @@ DEFAULT_SETTINGS = {
     "h1b_cron": ("0 2 * * sun", "H-1B refresh cron (min hour day month dow). Empty = disabled"),
     "cleanup_cron": ("0 4 * * *", "Job cleanup cron (min hour day month dow). Empty = disabled"),
     "job_archive_after_days": ("90", "Delete skipped jobs older than N days (used by cleanup job)"),
+    "stale_new_days": ("14", "Jobs still 'new' this many days after they were posted are set to 'ignored' by the cleanup job (0 = off)"),
     "auto_reject_after_days": ("0", "Reject applications older than N days, 0 = disabled (used by reject job)"),
     "proxy_url": ("", "Optional rotating proxy for scraping"),
     "linkedin_page_delay_seconds": ("8,15", "Seconds (min,max) LinkedIn keyword searches wait between result pages, so LinkedIn does not answer 429"),

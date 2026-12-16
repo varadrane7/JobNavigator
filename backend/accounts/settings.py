@@ -97,7 +97,7 @@ _SECTIONS = [
         "email_llm_enabled", "email_llm_confidence_threshold", "email_llm_prompt",
         "email_gmail_query_subjects", "email_gmail_query_senders", "email_gmail_query_exclusions"]),
     ("scheduler", "Scheduler", POLICY, INHERIT, ["scheduler"], [
-        "scrape_interval_minutes", "email_check_interval_minutes", "job_archive_after_days",
+        "scrape_interval_minutes", "email_check_interval_minutes", "job_archive_after_days", "stale_new_days",
         "auto_reject_after_days", "reject_cron", "digest_cron", "cleanup_cron",
         "linkedin_search_cooldown_seconds", "linkedin_page_delay_seconds"]),
     ("backups", "Backups", OWNER_ONLY, INHERIT, ["scheduler", "advanced"], ["backup_cron"]),

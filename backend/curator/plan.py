@@ -3,8 +3,10 @@
 nag.send_nag).
 
 Morning plan (09:00): today's apply list (status new, posted in the last 48 hours, then up to 7 days when too
-few, in the US, fit at or above `fit_score_threshold`, keyword coverage at or above `ats_min_coverage`, best
-fit and coverage blend then freshest, at most 3 per company,
+few, in the US, fit at or above `fit_score_threshold`, keyword coverage at or above `ats_min_coverage`; within
+each freshness band, companies with an H-1B record (likely/possible) first, then unknown, then unlikely; inside
+that, LinkedIn Easy Apply links after the other link kinds; then the best fit and coverage blend, then freshest;
+at most 3 per company; staffing agencies (AGENCY_RE) and companies in `company_exclude_global` are left out;
 `nag_apply_target` of them), each with its sponsor
 record and the base résumé of its lane; follow-ups due (Muse's leads, Varad's application emails); open
 asks; outreach tasks waiting for Muse. On Sundays, a line asking for the weekly review with Claude.
@@ -25,6 +27,10 @@ from backend.tz import day_start, local_today
 FRESH_HOURS = 48
 OLDER_DAYS = 7          # the fill when too few fresh jobs are left
 MAX_PER_COMPANY = 3    # skip a company with this many applications, or this many jobs already listed today
+# Staffing agencies and resellers of other companies' postings: their LinkedIn Easy Apply posts score high on fit
+# and crowded out direct employers with a sponsor record, so the apply list leaves them out.
+AGENCY_RE = re.compile(r"\b(staffing|recruit(ing|ment|ers)?|talent (acquisition|solutions|partners|group)|"
+                       r"search (group|partners)|jobgether|dice)\b", re.I)
 LANES = ("Full-stack/AI", "Fintech/Banks", "Backend")
 _FINTECH = re.compile(r"\b(bank\w*|fintech|financ\w*|payments?|trading|capital|securities|brokerage|wealth|"
                       r"asset management|invest\w*|lending|credit|insurance|jpmorgan|goldman|citi\w*|morgan stanley|"
@@ -97,6 +103,18 @@ def _company_counts(db) -> dict:
     return out
 
 
+def _excluded_company_keys(db) -> set:
+    """company_key of every name in the account's `company_exclude_global` setting (a JSON list)."""
+    import json
+    from backend.accounts.settings import get_setting
+    from backend.curator.names import company_key
+    try:
+        names = json.loads(get_setting(db, "company_exclude_global") or "[]")
+    except (ValueError, TypeError):
+        return set()
+    return {company_key(n) for n in names if isinstance(n, str) and company_key(n)} if isinstance(names, list) else set()
+
+
 def pick_score():
     """SQL: the apply list's rank, half fit and half keyword coverage (analyzer/ats_check.py). A job with no
     coverage (no description, or not checked yet) gets the check's prior (ats_check.PRIOR_P, 60%) in its place, so
@@ -113,8 +131,11 @@ def apply_list_rows(db, limit: Optional[int] = None, now: Optional[datetime] = N
     posted up to OLDER_DAYS ago (same filters and order, `older` True), after the fresh ones.
     A posting found closed (open_state, checked before the plan by curator/open_check.py) is left out.
     Postings a visa holder cannot take (no sponsorship, citizenship or clearance required) are left out (course
-    rule: skip "no sponsorship" postings). Companies with no sponsor record (H-1B unlikely) come after every other
-    job of their group, in the same fit order among themselves (course rule: target sponsors). At most
+    rule: skip "no sponsorship" postings). Inside each freshness band the order is: companies with a sponsor record
+    (h1b_verdict likely or possible) first, then unknown (or not looked up), then unlikely (course rule: target
+    sponsors); inside each of those, LinkedIn Easy Apply links (link_kind 'easy_apply') after every other link
+    kind; then best pick_score, then freshest. Staffing agencies (company name matches AGENCY_RE) and companies in
+    the account's `company_exclude_global` list (compared by names.company_key) are left out. At most
     MAX_PER_COMPANY roles per company: a company with that many applications already is skipped, and so is a
     company's next job once that many of its jobs are on today's list."""
     from backend.curator.names import company_key
@@ -125,6 +146,7 @@ def apply_list_rows(db, limit: Optional[int] = None, now: Optional[datetime] = N
     limit = limit or _int_setting(db, "nag_apply_target", 15)
     posted = func.coalesce(Job.posted_at, Job.discovered_at)
     applied = _company_counts(db)
+    excluded = _excluded_company_keys(db)
     listed: dict = {}
     out: list = []
     fresh_since = now - timedelta(hours=FRESH_HOURS)
@@ -137,7 +159,10 @@ def apply_list_rows(db, limit: Optional[int] = None, now: Optional[datetime] = N
                                  or_(Job.open_state.is_(None), Job.open_state != "closed"))
         if hi is not None:
             q = q.filter(posted < hi)
-        rows = (q.order_by(case((Job.h1b_verdict == "unlikely", 1), else_=0), pick_score().desc(), posted.desc())
+        sponsor_rank = case((Job.h1b_verdict.in_(("likely", "possible")), 0), (Job.h1b_verdict == "unlikely", 2),
+                            else_=1)
+        easy_last = case((Job.link_kind == "easy_apply", 1), else_=0)
+        rows = (q.order_by(sponsor_rank, easy_last, pick_score().desc(), posted.desc())
                 .limit(limit * 6).all())
         for j in rows:
             if len(out) >= limit:
@@ -145,7 +170,7 @@ def apply_list_rows(db, limit: Optional[int] = None, now: Optional[datetime] = N
             k = company_key(j.company)
             if k and (applied.get(k, 0) >= MAX_PER_COMPANY or listed.get(k, 0) >= MAX_PER_COMPANY):
                 continue
-            if jd_blocker(j.description or ""):
+            if jd_blocker(j.description or "") or (k and k in excluded) or AGENCY_RE.search(j.company or ""):
                 continue
             listed[k] = listed.get(k, 0) + 1
             out.append((j, older))

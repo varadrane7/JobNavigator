@@ -66,9 +66,9 @@ NEW_READ_TOOLS = {"get_settings", "get_setting_defaults", "list_llm_models", "li
 # The connector's read tools (backend/connector/tools.py).
 CONNECTOR_READ_TOOLS = {"overview", "insights", "patterns", "journal", "get_application", "search_jobs",
                         "today", "get_profile", "list_leads", "get_lead", "list_asks", "muse_queue",
-                        "list_stories", "get_story", "story_gaps"}
+                        "list_stories", "get_story", "story_gaps", "email_candidates"}
 # Read tools that need an id or reach out to the internet: not called in the loop below.
-_NOT_IN_READ_LOOP = {"get_search_test_result", "list_llm_models", "check_apify", "get_story"}
+_NOT_IN_READ_LOOP = {"get_search_test_result", "list_llm_models", "check_apify", "get_story", "email_candidates"}
 
 
 def _tools(c):

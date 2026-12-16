@@ -101,6 +101,7 @@ Then ask Claude Code, for example: "Which searches failed in their last runs?"
 | `get_profile` | Who the user is, for writing in their voice |
 | `list_leads`, `get_lead` | People to reach out to |
 | `list_asks`, `muse_queue` | Asks waiting for the user; an outreach agent's queue |
+| `email_candidates` | Likely work emails for one person (`name`; `company`, `domain`, `linkedin_url` optional), from the account's own data: the company's email domain and where it came from, the address patterns learned from stored emails with example counts, MX records, ranked candidates and free ways to confirm one. No paid finder and no SMTP check |
 
 Write tools. D = destructive: the tool replaces or deletes data.
 

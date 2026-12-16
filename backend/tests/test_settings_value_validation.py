@@ -35,6 +35,7 @@ def test_int_keys_match_the_rows_settings_marks_int():
         "scrape_interval_minutes",
         "email_check_interval_minutes",
         "job_archive_after_days",
+        "stale_new_days",
         "auto_reject_after_days",
         "scoring_max_concurrent",
         "tailoring_max_concurrent",

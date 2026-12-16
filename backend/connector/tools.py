@@ -315,6 +315,15 @@ def log_note(db, args):
     return {"saved": True, "at": _day(row.created_at), "topic": row.company}
 
 
+def email_candidates(db, args):
+    from backend.curator import email_finder
+    name = str(args.get("name") or "").strip()
+    if not email_finder.name_parts(name)[0]:
+        raise ToolError("name must hold the person's name")
+    return email_finder.find(db, name, str(args.get("company") or ""), str(args.get("domain") or ""),
+                             str(args.get("linkedin_url") or ""))
+
+
 def list_applications(db, args):
     q = db.query(Application).join(Job, Application.job_id == Job.id)
     if args.get("status"):
@@ -1133,6 +1142,18 @@ TOOLS: tuple[Tool, ...] = (
          "ats); agent is your name.",
          _schema({"note": {"type": "string"}, "topic": {"type": "string"}, "agent": {"type": "string"}}, ["note"]),
          log_note, write=True, title="Add a journal note"),
+    Tool("email_candidates", "Likely work email addresses for one person, from this account's own data (no paid "
+         "finder, no SMTP check): the company's email domain (given, else learned from emails stored for the "
+         "company on leads and hiring posts, else the stored company format, else its own career/job links), the "
+         "company's address patterns learned from those stored emails (first.last, flast, ...) with their example "
+         "count, whether the domain has MX records, and ranked candidates (learned patterns first, then common "
+         "defaults), plus free ways to confirm one. Use it before giving up on emailing someone; a candidate whose "
+         "basis is 'common default' is a guess.",
+         _schema({"name": {"type": "string", "description": "The person's full name"},
+                  "company": {"type": "string"}, "domain": {"type": "string", "description": "e.g. acme.com"},
+                  "linkedin_url": {"type": "string", "description": "Their LinkedIn profile URL; a stored lead "
+                                   "with it gives the company and any email already stored"}}, ["name"]),
+         email_candidates, title="Email candidates"),
     Tool("update_application", "Update an application: move its status (applied, interview, offer, rejected; "
          "written to its status history), append a dated note, replace all its notes (notes; read them first "
          "with get_application), or set the next step and its date.",

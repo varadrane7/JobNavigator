@@ -331,6 +331,40 @@ def test_companies_with_no_sponsor_record_come_last(test_db):
     assert [j.company for j in plan.apply_list(test_db, now=now)] == ["Spons", "Unk", "Maven", "Nope"]
 
 
+def test_sponsors_first_then_easy_apply_after_other_links(test_db):
+    from backend.curator import plan
+    put_setting(test_db, "fit_score_threshold", "80")
+    test_db.commit()
+    now = datetime.now(timezone.utc)
+    _job(test_db, company="EasySpons", loc_country="US", best_cv_score=95, posted_at=now, h1b_verdict="likely",
+         link_kind="easy_apply", url="https://www.linkedin.com/jobs/view/1", external_id="es")
+    _job(test_db, company="DirectSpons", loc_country="US", best_cv_score=85, posted_at=now,
+         h1b_verdict="possible", link_kind="direct", external_id="ds")
+    _job(test_db, company="EasyUnk", loc_country="US", best_cv_score=99, posted_at=now, link_kind="easy_apply",
+         url="https://www.linkedin.com/jobs/view/2", external_id="eu")
+    _job(test_db, company="BoardUnk", loc_country="US", best_cv_score=81, posted_at=now, h1b_verdict="unknown",
+         url="https://www.indeed.com/viewjob?jk=3", external_id="bu")
+    _job(test_db, company="DirectNo", loc_country="US", best_cv_score=99, posted_at=now, h1b_verdict="unlikely",
+         link_kind="direct", external_id="dn")
+    assert [(j.company, j.link_kind) for j in plan.apply_list(test_db, now=now)] == [
+        ("DirectSpons", "direct"), ("EasySpons", "easy_apply"), ("BoardUnk", "board"), ("EasyUnk", "easy_apply"),
+        ("DirectNo", "direct")]
+
+
+def test_the_apply_list_skips_agencies_and_globally_excluded_companies(test_db):
+    from backend.curator import plan
+    put_setting(test_db, "fit_score_threshold", "80")
+    put_setting(test_db, "company_exclude_global", json.dumps(["Globex, Inc."]))
+    test_db.commit()
+    now = datetime.now(timezone.utc)
+    for i, name in enumerate(["Acme Staffing", "Insight Global Recruiting", "Jobgether", "Dice", "Apex Talent Solutions",
+                              "Smith Search Group", "GLOBEX", "Real Co", "Recruitly"]):
+        _job(test_db, company=name, loc_country="US", best_cv_score=90, posted_at=now, external_id=f"a{i}")
+    assert sorted(j.company for j in plan.apply_list(test_db, now=now)) == ["Real Co", "Recruitly"]
+    assert plan.AGENCY_RE.search("TEKsystems Recruiters")
+    assert not plan.AGENCY_RE.search("Diced Labs")
+
+
 def test_the_apply_list_stops_at_the_days_target_instead_of_refilling(test_db):
     from backend.curator import plan
     put_setting(test_db, "nag_apply_target", "2")
