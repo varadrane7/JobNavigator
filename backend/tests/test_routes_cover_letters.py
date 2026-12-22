@@ -504,3 +504,24 @@ def test_create_without_template_uses_the_setting(api_client, test_db):
 def test_patch_settings_validates_cover_letter_template(api_client, test_db, value, status):
     _seed_first_run(test_db)
     assert api_client.patch("/api/settings", json={"cover_letter_template": value}).status_code == status
+
+
+def test_contact_line_breaks_only_between_items():
+    """Every letter template keeps a contact item whole and lets the line wrap only after a separator."""
+    import re
+    from backend.api.routes_cover_letters import TEMPLATES_DIR, _render_html
+    from backend.api.routes_resumes import template_paths
+
+    data = {"header": {"name": "V", "contact_items": [
+        {"text": "+1 201-555-0100", "url": ""},
+        {"text": "Authorized to work in the US", "url": ""},
+        {"text": "github.com/v", "url": "https://github.com/v"}]}}
+    names = list(template_paths(TEMPLATES_DIR))
+    assert names
+    for name in names:
+        html = _render_html(data, name, "letter")
+        assert re.search(r"\.ci \{[^}]*white-space: nowrap", html), name
+        assert '<span class="ci">+1 201-555-0100</span>' in html, name
+        assert '<span class="ci">Authorized to work in the US</span>' in html, name
+        assert '<a class="ci" href="https://github.com/v">github.com/v</a>' in html, name
+        assert len(re.findall(r'</(?:span|a)>(?:&nbsp;)?<span class="sep">[^<]*</span>(?: |<wbr>)<', html)) == 2, name

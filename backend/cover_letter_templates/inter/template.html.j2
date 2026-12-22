@@ -27,7 +27,9 @@ html, body {
 }
 .header { margin-bottom: 22pt; }
 .header h1 { font-size: 20pt; font-weight: 700; letter-spacing: -0.4px; margin-bottom: 4pt; }
-.header .contact { font-size: 9.5pt; color: #555; }
+.header .contact { font-size: 9.5pt; color: #555; text-wrap: balance; }
+/* Lines break only after a separator, never inside an item. */
+.header .contact .ci { white-space: nowrap; }
 .header .contact a { color: #555; text-decoration: none; }
 .header .contact .sep { margin: 0 6pt; color: #bbb; }
 .meta { margin-bottom: 16pt; color: #333; }
@@ -49,12 +51,12 @@ html, body {
       {% for item in (header.contact_items or []) %}
         {% if item.url %}
           {% set href = item.url if (item.url.startswith('http') or item.url.startswith('mailto')) else 'https://' ~ item.url %}
-          {% set _ = parts.append('<a href="' ~ href ~ '">' ~ item.text ~ '</a>') %}
+          {% set _ = parts.append('<a class="ci" href="' ~ href ~ '">' ~ item.text ~ '</a>') %}
         {% else %}
-          {% set _ = parts.append(item.text) %}
+          {% set _ = parts.append('<span class="ci">' ~ item.text ~ '</span>') %}
         {% endif %}
       {% endfor %}
-      {{ parts | join('<span class="sep">/</span>') }}
+      {{ parts | join('<span class="sep">/</span><wbr>') }}
     </div>
   </div>
   {% endif %}
