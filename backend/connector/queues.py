@@ -98,7 +98,7 @@ def _find(db, job: Job, team: Optional[str], aff) -> list:
 
 
 def muse_queue(db, limit: int = DEFAULT_TASKS, guide: bool = False) -> dict:
-    from backend.curator import actions, audience, followups, invites, quarantine, sequence
+    from backend.curator import actions, audience, email_threads, followups, invites, quarantine, sequence
     now = datetime.now(timezone.utc)
     post_first = lambda c: not sequence.is_post_lead(c)
     suspects = (db.query(QuarantinedProfile).filter(QuarantinedProfile.state == quarantine.SUSPECT)
@@ -111,14 +111,19 @@ def muse_queue(db, limit: int = DEFAULT_TASKS, guide: bool = False) -> dict:
     since = utcnow() - timedelta(days=sequence.REFERRAL_WINDOW_DAYS)
 
     def workable(c):
-        """A pending request cannot be messaged on LinkedIn, and an old reply with no job has nothing to follow up."""
-        if c.status in ("new", "requested"):
+        """A pending request cannot be messaged on LinkedIn, someone only emailed is the email agent's, and an old
+        reply with no job has nothing to follow up."""
+        if c.status in ("new", "requested") or (c.status == "messaged" and c.invited_on is None and c.id in emailed):
             return False
         if c.status != "replied":
             return True
         at = c.last_action_at if c.last_action_at is None or c.last_action_at.tzinfo else c.last_action_at.replace(tzinfo=timezone.utc)
         return at is not None and at >= since and (c.job_id is None or c.message_stage == sequence.REFERRAL_ASKED)
-    due = [c for c in followups.due_leads(db) if workable(c)]
+    emailed = {i.lead_id for i in actions.sent_items(db, email_threads.LOOKBACK_DAYS) if i.lead_id}
+    today, sched = local_today(), followups.schedule(db)
+    # filtered before any cut: due_leads' daily limit would be used up by the people left out here
+    due = [c for c in db.query(Contact).filter(Contact.status.in_(("connected", "messaged", "replied")))
+           .order_by(*invites.due_order(db)).all() if workable(c) and followups.is_due(c, today, sched)]
     due += [c for c in db.query(Contact).filter(Contact.status == "new", Contact.message_stage == sequence.COMMENTED).all()
             if (sequence.dm_due_at(c) or now) <= now]
     # an accepted request waits for its first message, then the follow-ups, then the older conversations
@@ -130,7 +135,7 @@ def muse_queue(db, limit: int = DEFAULT_TASKS, guide: bool = False) -> dict:
     company = actions.open_items(db, actions.MUSE, kinds=(actions.APP_FOLLOW_UP,))
     asks = [i for i in actions.open_items(db, actions.VARAD) if _is(i.agent, "muse")]
     handoffs = _handoffs(db, actions.MUSE)
-    aff, sched = audience.load_affiliations(db), followups.schedule(db)
+    aff = audience.load_affiliations(db)
     jobs = {j.id: j for j in db.query(Job).filter(
         Job.id.in_({t.job_id for t in tasks[:limit] + company[:limit] if t.job_id})).all()}
 

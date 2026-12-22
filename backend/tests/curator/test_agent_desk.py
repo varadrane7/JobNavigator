@@ -180,6 +180,17 @@ def test_a_sent_email_is_followed_up_twice_then_left(api_client, test_db):
     assert [r["follow_ups_sent"] for r in rows] == [2, 1, 0] and not any(r["answered"] for r in rows)
 
 
+def test_someone_only_emailed_is_not_in_the_linkedin_follow_ups(test_db):
+    from datetime import timedelta
+    long_ago = local_today() - timedelta(days=8)
+    item = _sent(test_db)
+    lead = test_db.query(Contact).filter(Contact.id == item.lead_id).one()
+    lead.status, lead.contacted_on = "messaged", long_ago
+    test_db.add(Contact(name="On LinkedIn", status="messaged", invited_on=long_ago, contacted_on=long_ago))
+    test_db.commit()
+    assert [d["name"] for d in _call(test_db, "muse_queue")["follow_ups_due"]] == ["On LinkedIn"]
+
+
 def test_an_email_about_no_one_known_is_not_followed_up(test_db):
     from backend.curator import email_threads
     item = _sent(test_db)

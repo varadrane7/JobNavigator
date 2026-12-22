@@ -23,7 +23,7 @@ const STATUS = [['new', 'New'], ['requested', 'Requested'], ['connected', 'Conne
 const NEXT = { new: ['requested', 'Sent request'], requested: ['connected', 'Accepted'], connected: ['messaged', 'Messaged'],
   messaged: ['replied', 'Replied'], replied: ['referral', 'Got referral'] }
 // which tab each lead status shows on ("contacted" is the old name of "requested")
-const GROUP = { new: 'new', requested: 'contacted', contacted: 'contacted', connected: 'contacted', messaged: 'contacted',
+const GROUP = { new: 'new', requested: 'invited', contacted: 'invited', connected: 'contacted', messaged: 'contacted',
   replied: 'talking', referral: 'talking', skip: 'closed', snoozed: 'closed' }
 // one request per group, so a long list of one kind never pushes another past the API's row limit
 const FETCH = ['new', 'requested,contacted,connected,messaged', 'replied,referral', 'skip,snoozed']
@@ -238,14 +238,16 @@ export default function People() {
   const needle = query.trim().toLowerCase()
   const match = (...vals) => !needle || vals.some((v) => String(v || '').toLowerCase().includes(needle))
   const groups = useMemo(() => {
-    const out = { new: [], contacted: [], talking: [], closed: [] }
+    const out = { new: [], invited: [], contacted: [], talking: [], closed: [] }
     const due = (c) => (c.follow_up?.due && !c.follow_up.closed) || c.send_today ? 0 : 1
     const list = (rows || []).filter((c) => !kind || c.lead_kind === kind || c.purpose === kind)
       .sort((a, b) => due(a) - due(b) || audienceRank(a) - audienceRank(b) || (b.score ?? -1) - (a.score ?? -1) || String(b.found_on || '').localeCompare(String(a.found_on || '')))
-    for (const c of list) out[GROUP[c.status] || 'new'].push(c)
+    // a referral given more than three weeks ago is a result, not a conversation
+    const old = new Date(Date.now() - 21 * 86400000).toISOString()
+    for (const c of list) out[c.status === 'referral' && String(c.last_action_at || '') < old ? 'closed' : GROUP[c.status] || 'new'].push(c)
     // someone already contacted: whoever moved last is on top
     const last = (c) => String(c.last_action_at || c.found_on || '')
-    for (const k of ['contacted', 'talking', 'closed']) out[k].sort((a, b) => last(b).localeCompare(last(a)))
+    for (const k of ['invited', 'contacted', 'talking', 'closed']) out[k].sort((a, b) => last(b).localeCompare(last(a)))
     return out
   }, [rows, kind])
   const shown = Object.fromEntries(Object.entries(groups).map(([k, l]) => [k, l.filter((c) => match(c.name, c.company))]))
@@ -258,8 +260,9 @@ export default function People() {
   const n = (loaded, count) => (loaded == null ? null : count)
   const tabs = [
     ['new', 'To contact', n(rows, shown.new.length)],
-    ['contacted', 'Contacted', n(rows, shown.contacted.length)],
     ['talking', 'Talking', n(rows, shown.talking.length)],
+    ['contacted', 'Messaged', n(rows, shown.contacted.length)],
+    ['invited', 'Invite pending', n(rows, shown.invited.length)],
     ['posts', 'Hiring posts', n(posts.data, postRows.filter((x) => x.status === 'new').length)],
     ['quarantine', 'Quarantine', n(quarantine.data, held.length)],
     ['closed', 'Closed', n(rows, shown.closed.length)],

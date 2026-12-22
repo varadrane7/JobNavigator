@@ -96,7 +96,8 @@ export default function Emails() {
   const waitingThreads = all.filter((t) => t.state === 'waiting')
     .sort((a, b) => String(a.due_on || '9999').localeCompare(String(b.due_on || '9999')))
   const sentRows = listOf(sent.data, 'sent', 'emails')
-  const unanswered = sentRows.filter((m) => !m.answered)
+  // one row per open exchange: an email with no follow-up left is only in Sent
+  const unanswered = sentRows.filter((m) => !m.answered && m.follow_up_due)
     .sort((a, b) => String(a.follow_up_due || '9999').localeCompare(String(b.follow_up_due || '9999')))
   const byDay = {}
   for (const m of sentRows) {

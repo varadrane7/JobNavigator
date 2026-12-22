@@ -41,7 +41,7 @@ describe('People tabs', () => {
     await waitFor(() => expect(screen.getByText('New Nina')).toBeTruthy())
     expect(screen.getByText('Needs you · 1')).toBeTruthy()
     expect(screen.queryByText('Ann Alum')).toBeNull()
-    fireEvent.click(tab('Contacted · 4'))
+    fireEvent.click(tab('Invite pending · 3'))
     expect(screen.getByText('Ann Alum')).toBeTruthy()
     await waitFor(() => expect(tab('Hiring posts · 1')).toBeTruthy())
     fireEvent.click(tab('Hiring posts · 1'))
@@ -54,36 +54,41 @@ describe('People tabs', () => {
   })
 
   it('opens on Talking when it has rows, and searches by name', async () => {
-    rows.push(lead({ name: 'Rae Replied', status: 'replied' }), lead({ name: 'Ref Ray', status: 'referral', company: 'Other' }))
+    rows.push(lead({ name: 'Rae Replied', status: 'replied' }), lead({ name: 'Ref Ray', status: 'referral', company: 'Other', last_action_at: new Date().toISOString() }),
+      lead({ name: 'Old Otto', status: 'referral', company: 'Other', last_action_at: '2026-01-05T00:00:00Z' }))
     view()
     await waitFor(() => expect(screen.getByText('Rae Replied')).toBeTruthy())
     fireEvent.change(screen.getByRole('textbox', { name: 'Search name or company' }), { target: { value: 'other' } })
     expect(screen.queryByText('Rae Replied')).toBeNull()
     expect(screen.getByText('Ref Ray')).toBeTruthy()
-    rows.splice(-2)
+    expect(screen.queryByText('Old Otto')).toBeNull()          // an old referral is on Closed
+    rows.splice(-3)
   })
 })
 
 describe('People rows', () => {
   it('shows the follow-up on the line, audience and E-Verify on expand', async () => {
     view()
-    fireEvent.click(await screen.findByRole('button', { name: 'Contacted · 4' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Invite pending · 3' }))
     expect(screen.getByText('follow-up 1 of 2 due')).toBeTruthy()
     expect(screen.queryByText('Alum')).toBeNull()
-    open('Ann Alum'); open('Zed Recruiter'); open('Nora None'); open('Cam Connected')
+    open('Ann Alum'); open('Zed Recruiter'); open('Nora None')
     expect(screen.getByText('Alum')).toBeTruthy()
     expect(screen.getByText('E-Verify: yes')).toBeTruthy()
-    expect(screen.getAllByText('E-Verify: unknown').length).toBe(2)
+    expect(screen.getAllByText('E-Verify: unknown').length).toBe(1)
     expect(screen.getByText('E-Verify: no')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Follow-up sent' })).toBeTruthy()
-    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Draft message' }).length).toBe(2))   // Ann (follow-up due) and Cam (connected)
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Draft message' }).length).toBe(1))   // Ann: follow-up due
+    fireEvent.click(tab('Messaged · 1'))
+    open('Cam Connected')
+    expect(screen.getAllByRole('button', { name: 'Draft message' }).length).toBe(1)                       // Cam: connected
   })
 
   it('hides the Draft message control when the profile has drafts turned off', async () => {
     draftsOn = false
     view()
-    fireEvent.click(await screen.findByRole('button', { name: 'Contacted · 4' }))
-    open('Cam Connected')
+    fireEvent.click(await screen.findByRole('button', { name: 'Invite pending · 3' }))
+    open('Ann Alum')
     await waitFor(() => expect(screen.queryAllByRole('button', { name: 'Draft message' }).length).toBe(0))
     expect(screen.getByRole('button', { name: 'Follow-up sent' })).toBeTruthy()
     draftsOn = true

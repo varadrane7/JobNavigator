@@ -233,7 +233,7 @@ def _ordered(rows: list, order) -> list:
 
 
 def insights(db, args):
-    from backend.curator import patterns as pt
+    from backend.curator import history, patterns as pt
     since = _since(args)
     q = db.query(Application, Job).join(Job, Application.job_id == Job.id)
     if since is not None:
@@ -253,16 +253,19 @@ def insights(db, args):
         d = a.applied_at.date() if a.applied_at else None
         return (d - timedelta(days=d.weekday())).isoformat() if d else None
 
-    leads = db.query(Contact.status, Contact.kind, Contact.lead_kind, func.count()).group_by(
-        Contact.status, Contact.kind, Contact.lead_kind).all()
+    # a lead closed later still counts as contacted, and as replied when its history says so
+    answered = {(d or {}).get("lead_id") for (d,) in db.query(ActivityLog.details).filter(
+        ActivityLog.type == history.TYPE).all() if (d or {}).get("what") in ("replied", "referral")}
     by_role, by_kind = {}, {}
-    for status, role, kind, n in leads:
-        if status in ("requested", "connected", "messaged", "replied", "referral"):
+    for lead_id, status, role, kind, invited, messaged in db.query(
+            Contact.id, Contact.status, Contact.kind, Contact.lead_kind, Contact.invited_on, Contact.contacted_on).all():
+        replied = status in ("replied", "referral") or str(lead_id) in answered
+        if replied or invited or messaged or status in ("requested", "connected", "messaged"):
             r = by_role.setdefault(role or "unknown", {"contacted": 0, "replied": 0, "referral": 0})
-            r["contacted"] += n
-            r["replied"] += n if status in ("replied", "referral") else 0
-            r["referral"] += n if status == "referral" else 0
-            by_kind[kind or "job"] = by_kind.get(kind or "job", 0) + n
+            r["contacted"] += 1
+            r["replied"] += replied
+            r["referral"] += status == "referral"
+            by_kind[kind or "job"] = by_kind.get(kind or "job", 0) + 1
     runs = (db.query(JobRun).filter(JobRun.job_type.in_(("curate", "network_scout")))
             .order_by(JobRun.started_at.desc()).limit(6).all())
     n = len(rows)

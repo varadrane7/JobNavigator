@@ -260,7 +260,7 @@ def _to(item: ActionItem) -> list:
 
 def _about(item: ActionItem) -> Optional[tuple]:
     """What makes a later email a follow-up of an earlier one even when it was not drafted as a reply."""
-    subject = item.job_id or item.hiring_post_id
+    subject = item.job_id or item.hiring_post_id or item.lead_id
     return (_to(item)[0], subject) if subject and _to(item) else None
 
 
