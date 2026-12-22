@@ -75,9 +75,10 @@ def test_tools_tell_muse_the_stage_and_record_stage_messages(test_db):
     lead = _call(test_db, "get_lead", {"lead_id": str(c.id)})
     assert lead["step"].startswith("2 proof") and lead["next_step"] == sequence.STAGES["proof"]
     assert lead["proof_points"][0].startswith("Cut p95 latency")
-    q = _call(test_db, "muse_queue")
-    assert set(q["sequence"]) >= {"hook", "proof", "referral"}
-    assert any(r["id"] == str(c.id) and r["step"].startswith("2 proof") for r in q["follow_ups_due"]["leads"])
+    assert "guide" not in _call(test_db, "muse_queue")
+    q = _call(test_db, "muse_queue", {"guide": True})
+    assert set(q["guide"]["sequence"]) >= {"hook", "proof", "referral"}
+    assert any(r["id"] == str(c.id) and r["step"].startswith("2 proof") for r in q["follow_ups_due"])
     # stage 2 sent: the text goes in with the status and is remembered as the text a follow-up refers to
     out = _call(test_db, "update_lead", {"lead_id": str(c.id), "status": "messaged", "message_draft": "Thanks Pat ..."})
     test_db.refresh(c)
@@ -85,9 +86,9 @@ def test_tools_tell_muse_the_stage_and_record_stage_messages(test_db):
     # they answered: the referral ask is due, then recorded
     _call(test_db, "update_lead", {"lead_id": str(c.id), "status": "replied"})
     q = _call(test_db, "muse_queue")
-    assert [r["id"] for r in q["referral_asks_due"]["leads"]] == [str(c.id)]
+    assert [r["id"] for r in q["referral_asks_due"]] == [str(c.id)]
     _call(test_db, "update_lead", {"lead_id": str(c.id), "referral_asked": True})
-    assert _call(test_db, "muse_queue")["referral_asks_due"]["total"] == 0
+    assert _call(test_db, "muse_queue")["totals"]["referral_asks_due"] == 0
 
 
 def test_referral_asked_needs_a_reply_and_old_replies_are_not_offered(test_db):
@@ -104,7 +105,7 @@ def test_referral_asked_needs_a_reply_and_old_replies_are_not_offered(test_db):
     test_db.add(Contact(name="Stale", company="Acme", status="replied", job_id=j.id,
                         last_action_at=utcnow() - timedelta(days=sequence.REFERRAL_WINDOW_DAYS + 1)))
     test_db.commit()
-    assert _call(test_db, "muse_queue")["referral_asks_due"]["total"] == 0
+    assert _call(test_db, "muse_queue")["totals"]["referral_asks_due"] == 0
 
 
 # ── comment-then-DM on hiring posts ──────────────────────────────────────────
@@ -117,22 +118,21 @@ def test_comment_then_dm_waits_24_hours_and_leaves_the_invite_plan(test_db):
                 next_action_at=local_today(), evidence="We're hiring a backend engineer. DM me.")
     test_db.add(c)
     test_db.commit()
-    play = _call(test_db, "muse_queue")["hiring_post_play"]
-    assert [r["id"] for r in play["to_comment"]["leads"]] == [str(c.id)]
+    assert [(r["id"], r["post"]) for r in _call(test_db, "muse_queue")["new_leads"]] == [(str(c.id), True)]
     assert c.id in invites.plan(test_db)["send"]
     _call(test_db, "update_lead", {"lead_id": str(c.id), "commented": True, "comment_text": "Interested: I built X."})
     test_db.refresh(c)
     assert c.message_stage == sequence.COMMENTED and c.last_sent_text == "Interested: I built X."
     assert c.id not in invites.plan(test_db)["send"] + invites.plan(test_db)["carried"]
     q = _call(test_db, "muse_queue")
-    play = q["hiring_post_play"]
-    assert play["dm_due"]["total"] == 0 and play["dm_waiting"] == 1 and play["to_comment"]["total"] == 0
-    assert all(r["id"] != str(c.id) for r in q["follow_ups_due"].get("leads", []))
+    assert q["totals"]["new_leads"] == 0 and q["totals"]["follow_ups_due"] == 0
     # 24 hours later the DM is due, with a draft from the point bank
     c.last_action_at = utcnow() - timedelta(hours=24, minutes=1)
     test_db.commit()
-    row = _call(test_db, "muse_queue")["hiring_post_play"]["dm_due"]["leads"][0]
-    assert row["id"] == str(c.id) and row["step"] == "commented; DM due now"
+    due = _call(test_db, "muse_queue")["follow_ups_due"]
+    assert [r["id"] for r in due] == [str(c.id)] and "DM" in due[0]["step"]
+    row = _call(test_db, "get_lead", {"lead_id": str(c.id)})
+    assert row["step"] == "commented; DM due now" and row["commented"] == "Interested: I built X."
     assert "Hi Pat," in row["dm_draft"] and row["proof_points"][0] in row["dm_draft"]
     assert "15 minutes" in row["dm_draft"] and "https://sam.example" in row["dm_draft"]
     # the DM went out: the normal follow-ups take over, remembering the DM as the text sent
@@ -190,8 +190,9 @@ def test_muse_queue_tasks_carry_the_people_plan_and_the_priority_text(test_db):
     test_db.commit()
     test_db.add(Application(job_id=j.id, status="applied"))
     test_db.commit()
-    task = _call(test_db, "muse_queue")["outreach_tasks"]["tasks"][0]
-    assert task["text"] == actions.OUTREACH_TEXT and "alumni" in task["text"] and "only if they posted" in task["text"]
-    assert [p["audience"] for p in task["people_plan"]][:2] == ["alum", "ex_colleague"]
-    assert "people who worked at Kotak Securities" == task["people_plan"][1]["who"]
+    q = _call(test_db, "muse_queue", {"guide": True})
+    text = q["guide"]["outreach"]
+    assert text == actions.OUTREACH_TEXT and "alumni" in text and "only if they posted" in text
+    assert [p["who"] for p in q["outreach"][0]["find"]] == ["recruiter", "alum", "ex_colleague"]
+    assert all(p["url"].startswith("https://www.linkedin.com/search/results/people/?") for p in q["outreach"][0]["find"])
 

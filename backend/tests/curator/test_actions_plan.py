@@ -55,14 +55,14 @@ def test_muse_queue_shows_the_task_with_hints_and_complete_outreach_links_leads(
     test_db.add(Application(job_id=j.id, status="applied"))
     test_db.commit()
     q = _call(test_db, "muse_queue")
-    task = q["outreach_tasks"]["tasks"][0]
-    assert task["company"] == "Stripe" and task["job_url"] == j.url
+    task = q["outreach"][0]
+    assert task["company"] == "Stripe" and task["job_id"] == str(j.id)
     assert task["team"] == "Payments Platform" and "Python" in task["keywords"]
     lead = _call(test_db, "add_lead", {"name": "Hiring Manager", "company": "Stripe", "job_id": str(j.id),
                                        "status": "requested", "agent": "muse"})
     done = _call(test_db, "complete_outreach", {"task_id": task["id"], "lead_ids": [lead["id"]], "note": "HM found"})
     assert done["status"] == "done" and done["lead_ids"] == [lead["id"]]
-    assert _call(test_db, "muse_queue")["outreach_tasks"]["total"] == 0
+    assert _call(test_db, "muse_queue")["totals"]["outreach"] == 0
 
 
 # ── Ask Varad ───────────────────────────────────────────────────────────────
@@ -113,7 +113,7 @@ async def test_the_telegram_buttons_resolve_an_ask(test_db):
 def test_an_ask_message_has_done_and_snooze_buttons(test_db):
     from backend.curator import actions
     item = actions.create_ask(test_db, {"kind": "send_email", "text": "Email the recruiter <b>",
-                                        "attachments": ["a.pdf"], "agent": "muse"})
+                                        "attachments": ["a.pdf"]})
     test_db.commit()
     text, kb = actions.ask_message(actions.row(test_db, item))
     assert "&lt;b&gt;" in text and "attach: a.pdf" in text
@@ -140,10 +140,14 @@ def test_app_follow_ups_come_at_5_to_7_and_14_business_days_without_a_reply(test
     test_db.add(Application(job_id=j3.id, status="applied", applied_at=ago(today - timedelta(days=7)),
                             last_email_received=datetime.now(timezone.utc)))                               # replied
     test_db.commit()
+    assert raise_app_follow_ups(test_db, today) == []                # the jobs' own outreach is still open
+    test_db.query(ActionItem).filter(ActionItem.kind == "outreach").update({"status": "done"})
+    test_db.commit()
     new = raise_app_follow_ups(test_db, today)
     test_db.commit()
     # round 1 for A; B is in round 2's window but never had a first, so nothing (no flood on the first run)
     assert [i.dedupe_key.rsplit(":", 1)[1] for i in new] == ["1"] and new[0].job_id == j1.id
+    assert new[0].owner == "muse"                                    # never Varad's to find someone
     assert raise_app_follow_ups(test_db, today) == []                 # once per round
     # nine business days later A reaches round 2, which replaces the open first one
     later = today + timedelta(days=13)
@@ -269,9 +273,12 @@ def test_the_apply_list_skips_postings_a_visa_holder_cannot_take(test_db):
 
 def test_rest_create_and_list_asks(api_client, test_db):
     j = _job(test_db)
-    r = api_client.post("/api/actions", json={"kind": "send_email", "text": "Email Asha the résumé",
-                                              "job_id": str(j.short_id or j.id), "attachments": ["cv.pdf"],
-                                              "agent": "muse"})
+    ask = {"kind": "send_email", "text": "Email Asha the résumé", "job_id": str(j.short_id or j.id),
+           "attachments": ["cv.pdf"], "agent": "muse"}
+    r = api_client.post("/api/actions", json=ask)                    # an agent's email needs a recipient
+    assert r.status_code == 422 and "recipient" in r.json()["detail"]
+    ask["draft"] = {"to": ["asha@acme.example"], "subject": "Hello", "body": "Hi"}
+    r = api_client.post("/api/actions", json=ask)
     assert r.status_code == 201, r.text
     body = r.json()
     assert body["status"] == "open" and body["agent"] == "muse" and body["company"] == "Acme"
@@ -305,14 +312,14 @@ def test_muse_over_rest_queue_and_complete(api_client, test_db):
     test_db.add(Application(job_id=j.id, status="applied"))
     test_db.commit()
     q = api_client.get("/api/muse/queue").json()
-    task = q["outreach_tasks"]["tasks"][0]
+    task = q["outreach"][0]
     assert task["company"] == "Stripe" and "invites" in q and "follow_ups_due" in q
     lead = api_client.post("/api/contacts", json={"name": "HM", "company": "Stripe", "job_id": str(j.id),
                                                   "status": "requested", "agent": "muse"}).json()
     lead_id = (lead[0] if isinstance(lead, list) else lead)["id"]
     r = api_client.post(f"/api/muse/outreach/{task['id']}/complete", json={"lead_ids": [lead_id], "note": "HM"})
     assert r.status_code == 200 and r.json()["status"] == "done" and r.json()["lead_ids"] == [lead_id]
-    assert api_client.get("/api/muse/queue").json()["outreach_tasks"]["total"] == 0
+    assert api_client.get("/api/muse/queue").json()["totals"]["outreach"] == 0
     assert api_client.post("/api/muse/outreach/not-an-id/complete", json={}).status_code == 404
 
 

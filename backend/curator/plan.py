@@ -8,7 +8,7 @@ each freshness band, companies with an H-1B record (likely/possible) first, then
 that, LinkedIn Easy Apply links after the other link kinds; then the best fit and coverage blend, then freshest;
 at most 3 per company; staffing agencies (AGENCY_RE) and companies in `company_exclude_global` are left out;
 `nag_apply_target` of them), each with its sponsor
-record and the base résumé of its lane; follow-ups due (Muse's leads, Varad's application emails); open
+record and the base résumé of its lane; follow-ups due (Muse's leads and applications); open
 asks; outreach tasks waiting for Muse. On Sundays, a line asking for the weekly review with Claude.
 
 Scorecard (22:00): applied today against the target, connection requests and messages logged today
@@ -221,7 +221,7 @@ def _counts(db, today: date) -> dict:
     asks = actions.open_items(db, actions.VARAD, today)
     outreach = actions.open_items(db, actions.MUSE, today, kinds=(actions.OUTREACH,))
     return {"muse_due": muse_due, "asks": asks, "outreach": outreach,
-            "app_fu": [a for a in asks if a.kind == actions.APP_FOLLOW_UP]}
+            "app_fu": actions.open_items(db, actions.MUSE, today, kinds=(actions.APP_FOLLOW_UP,))}
 
 
 MAX_ASK_BUTTONS = 8
@@ -262,21 +262,15 @@ def morning_plan(db, today: Optional[date] = None, now: Optional[datetime] = Non
         lines.append(f"Target done ({done}/{target})." if not left else
                      "Nothing fresh above the threshold. Search the boards yourself (past 24h).")
     lines.append(f"\n<b>Follow-ups due</b>: Muse {c['muse_due']} lead{'s' if c['muse_due'] != 1 else ''} · "
-                 f"you {len(c['app_fu'])} application email{'s' if len(c['app_fu']) != 1 else ''}")
-    # agent asks first (each in full), then the application follow-up emails (one short line each)
-    asks = sorted(c["asks"], key=lambda a: a.kind == actions.APP_FOLLOW_UP)
+                 f"{len(c['app_fu'])} application{'s' if len(c['app_fu']) != 1 else ''}")
+    asks = c["asks"]
     kb_rows = []
     if asks:
         lines.append(f"\n<b>Open asks</b> ({len(asks)})")
         for i, a in enumerate(asks, 1):
             r = actions.row(db, a)
-            if a.kind == actions.APP_FOLLOW_UP:
-                rnd = "2nd" if (a.dedupe_key or "").endswith(":2") else "1st"
-                lines.append(f"{i}. ✉️ {rnd} follow-up email: {html.escape(r.get('company') or '?')} · "
-                             f"{html.escape((r.get('title') or '')[:60])}")
-            else:
-                label = actions.KIND_LABEL.get(a.kind, a.kind)
-                lines.append(f"{i}. <i>{html.escape(label)}</i>: {actions.ask_line(r)}")
+            label = actions.KIND_LABEL.get(a.kind, a.kind)
+            lines.append(f"{i}. <i>{html.escape(label)}</i>: {actions.ask_line(r)}")
             if i <= MAX_ASK_BUTTONS:
                 kb_rows.append([{"text": f"✅ {i}", "callback_data": actions.CB_DONE + r["id"]},
                                 {"text": f"💤 {i}", "callback_data": actions.CB_SNOOZE + r["id"]}])
@@ -314,8 +308,8 @@ def scorecard_numbers(db, today: Optional[date] = None) -> dict:
                                         Contact.last_action_at >= start).count())
     emails = db.query(Application).filter(Application.last_email_received >= start).count()
     asks = actions.open_items(db, actions.VARAD, today)
-    overdue_apps = [a for a in asks if a.kind == actions.APP_FOLLOW_UP and a.created_at is not None
-                    and followups.local_date(a.created_at) < today]
+    overdue_apps = [a for a in actions.open_items(db, actions.MUSE, today, kinds=(actions.APP_FOLLOW_UP,))
+                    if a.created_at is not None and followups.local_date(a.created_at) < today]
     overdue_leads = len([c for c in followups.due_leads(db, today)
                          if c.status in followups.ACTIVE and c.next_action_at is not None and c.next_action_at < today])
     return {"applied": applied, "requests": requests, "requests_muse": requests_muse, "messages": messages,
@@ -336,7 +330,7 @@ def scorecard(db, today: Optional[date] = None) -> str:
              f"✉️ Messages {n['messages']} (Muse {n['messages_muse']}) · follow-ups {n['follow_ups']}",
              f"💬 Replies {n['replies']} · application emails {n['emails']}",
              f"🙋 Open asks {n['open_asks']} · Muse outreach waiting {n['outreach_waiting']}",
-             f"⏰ Overdue follow-ups: {n['overdue_lead_follow_ups']} leads, {n['overdue_app_follow_ups']} application emails"]
+             f"⏰ Overdue follow-ups: {n['overdue_lead_follow_ups']} leads, {n['overdue_app_follow_ups']} applications (Muse)"]
     if n["applied"] < apply_t:
         lines.append(f"{apply_t - n['applied']} applications short. The list is on Today.")
     return "\n".join(lines)
@@ -344,7 +338,7 @@ def scorecard(db, today: Optional[date] = None) -> str:
 
 def daily_upkeep(db, today: Optional[date] = None) -> dict:
     """What the lead scout used to do each morning plus the application follow-ups: close leads that ran out of
-    follow-ups, put due ones on today's list, raise application follow-up asks. Commits."""
+    follow-ups, put due ones on today's list, raise Muse's application follow-ups. Commits."""
     from backend.curator import actions, followups
     today = today or local_today()
     due = followups.mark_due(db, today, commit=False)

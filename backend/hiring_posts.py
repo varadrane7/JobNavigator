@@ -16,7 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import or_
 
-from backend.models.db import HiringPost, utcnow
+from backend.models.db import HiringPost, Job, utcnow
 
 MAX_AGE_HOURS = 24        # "less than a day old"
 MAX_LIKES = 100           # "under 100 likes"
@@ -36,7 +36,9 @@ FIELDS = {
     "author_name": "Optional but expected. The poster's name, as shown on the post.",
     "author_title": "Optional. The poster's headline, e.g. 'Founder & CEO at Acme'.",
     "author_url": "Optional. The poster's LinkedIn profile URL.",
+    "author_degree": "Optional. How far the poster is in the user's network: 1, 2 or 3.",
     "company": "Optional but expected. The company that is hiring.",
+    "job_id": "Optional. The stored job the post is about (its id or number), when there is one.",
     "email": "Optional. The poster's email address, if you found one (from the post, the company site or a "
              "pattern you verified). Leave it out rather than guess.",
     "roles": "Optional. The role titles the post hires for, as a list of strings (a comma-separated string "
@@ -161,6 +163,12 @@ def clean(data: dict, partial: bool = False) -> dict:
     for key in ("likes", "comments"):
         if key in data:
             out[key] = _int(data[key], key)
+    if "author_degree" in data:
+        out["author_degree"] = _int(data["author_degree"], "author_degree")
+        if out["author_degree"] not in (None, 1, 2, 3):
+            raise PostError("author_degree must be 1, 2 or 3")
+    if "job_id" in data:
+        out["job_id"] = _text(str(data["job_id"]) if data["job_id"] is not None else None, "job_id", 60)
     if "status" in data and data["status"] not in (None, ""):
         if data["status"] not in STATUSES:
             raise PostError("status must be one of " + ", ".join(STATUSES))
@@ -168,10 +176,31 @@ def clean(data: dict, partial: bool = False) -> dict:
     return out
 
 
+def _with_job(db, fields: dict) -> dict:
+    """`fields` with job_id as the id of a job of this account (sent as an id or the dashboard's number)."""
+    import uuid
+    ref = str(fields.get("job_id") or "").lstrip("#")
+    if not ref:
+        return fields
+    try:
+        match = Job.short_id == int(ref) if ref.isdigit() else Job.id == uuid.UUID(ref)
+    except ValueError:
+        raise PostError("job_id must be a job's id or number")
+    job = db.query(Job).filter(match).first()
+    if job is None:
+        raise PostError(f"no such job: {ref}")
+    return {**fields, "job_id": job.id}
+
+
 def save_post(db, data: dict) -> tuple:
     """(post, created). A post already stored under the same post_url is updated with the
-    fields sent (a blank never wipes a stored value; status is kept unless sent)."""
-    fields = clean(data)
+    fields sent (a blank never wipes a stored value; status is kept unless sent). A quarantined
+    author is refused (curator/quarantine.py)."""
+    from backend.curator import history, quarantine
+    fields = _with_job(db, clean(data))
+    blocked = quarantine.block_of(db, urls=(fields.get("author_url"),), emails=(fields.get("email"),))
+    if blocked is not None:
+        raise PostError(quarantine.refusal(blocked))
     post = db.query(HiringPost).filter(HiringPost.post_url == fields["post_url"]).first()
     created = post is None
     if created:
@@ -184,12 +213,16 @@ def save_post(db, data: dict) -> tuple:
         post.status = "new"
     post.updated_at = utcnow()
     db.flush()
+    if created:
+        who = " at ".join(x for x in (post.author_name, post.company) if x) or "unknown poster"
+        history.log_event(db, "post_added", f"Hiring post by {who}", history.PEOPLE, agent=post.agent,
+                          company=post.company, post_id=post.id, link=post.post_url)
     return post, created
 
 
 def update_post(db, post: HiringPost, data: dict) -> HiringPost:
     """Change what was sent; here a blank clears a field (except post_url and text)."""
-    for key, value in clean(data, partial=True).items():
+    for key, value in _with_job(db, clean(data, partial=True)).items():
         setattr(post, key, value)
     post.updated_at = utcnow()
     db.flush()
@@ -207,12 +240,18 @@ def checks(post: HiringPost) -> dict:
             "under_100_likes": (post.likes < MAX_LIKES) if post.likes is not None else None}
 
 
-def to_dict(post: HiringPost) -> dict:
+def to_dict(post: HiringPost, failed: Optional[set] = None) -> dict:
+    from sqlalchemy.orm import object_session
+    from backend.curator import post_resume
     iso = lambda d: d.isoformat() if d else None
+    db = object_session(post)
     return {"id": str(post.id), "post_url": post.post_url, "text": post.text, "summary": post.summary,
             "author_name": post.author_name, "author_title": post.author_title, "author_url": post.author_url,
             "company": post.company, "email": post.email, "roles": post.roles or [], "location": post.location,
             "posted_at": iso(post.posted_at), "likes": post.likes, "comments": post.comments,
+            "author_degree": post.author_degree, "job_id": str(post.job_id) if post.job_id else None,
+            "resume_id": str(post.resume_id) if post.resume_id else None,
+            "resume_state": post_resume.post_state(db, post, failed) if db is not None else None,
             "status": post.status, "agent": post.agent, "added_at": iso(post.created_at),
             "updated_at": iso(post.updated_at), "checks": checks(post)}
 

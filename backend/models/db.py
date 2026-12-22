@@ -739,8 +739,8 @@ class ActionItem(AccountScoped, Base):
     __tablename__ = "action_items"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    owner = Column(String(16), nullable=False, default="varad")      # varad | muse
-    kind = Column(String(32), nullable=False)       # send_resume | send_email | reply_decision | other | app_follow_up | outreach | interview_*
+    owner = Column(String(16), nullable=False, default="varad")      # varad | muse | duet
+    kind = Column(String(32), nullable=False)       # send_resume | send_email | reply_decision | other | app_follow_up | outreach | handoff | interview_*
     status = Column(String(16), nullable=False, default="open", index=True)   # open | snoozed | done
     text = Column(Text, nullable=True)
     lead_id = Column(UUID(as_uuid=True), ForeignKey("contacts.id", ondelete="SET NULL"), nullable=True)
@@ -761,6 +761,10 @@ class ActionItem(AccountScoped, Base):
     # the Telegram message the ask was pushed as, edited when the ask is resolved (actions.ask_edit_text)
     tg_chat_id = Column(String(32), nullable=True)
     tg_message_id = Column(BigInteger, nullable=True)
+    # an email drafted for a hiring post, the résumé picked for it (NULL: worked out at send), the thread it answers
+    hiring_post_id = Column(UUID(as_uuid=True), ForeignKey("hiring_posts.id", ondelete="SET NULL"), nullable=True)
+    resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id", ondelete="SET NULL"), nullable=True)
+    email_thread_id = Column(UUID(as_uuid=True), ForeignKey("email_threads.id", ondelete="SET NULL"), nullable=True)
 
 
 class ScrapeLog(AccountScoped, Base):
@@ -878,9 +882,66 @@ class HiringPost(AccountScoped, Base):
     comments = Column(Integer, nullable=True)
     status = Column(String, nullable=False, default="new")   # new | emailed | skipped
     agent = Column(String, nullable=True)
+    resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id", ondelete="SET NULL"), nullable=True)   # made for the post (curator/post_resume.py)
+    job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)         # the job the post is about, when known
+    author_degree = Column(Integer, nullable=True)   # 1 / 2 / 3: the poster's distance in the user's network
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     __table_args__ = (UniqueConstraint("account_id", "post_url", name="uq_hiring_posts_account_url"),)
+
+
+# ── Email threads (Emails screen) ────────────────────────────────────────────
+class EmailThread(AccountScoped, Base):
+    """One mailbox thread the email agent tracks (curator/email_threads.py): what it is about, whose move it
+    is, and the latest message's ids so a reply sent from the app threads. No message body is stored."""
+    __tablename__ = "email_threads"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    account_id = _account_fk()
+    gmail_thread_id = Column(String, nullable=False)
+    gmail_message_id = Column(String, nullable=True)     # the latest message
+    message_id = Column(String, nullable=True)           # its RFC Message-ID header
+    references_text = Column(Text, nullable=True)        # its References header
+    subject = Column(Text, nullable=True)
+    from_name = Column(String, nullable=True)
+    from_email = Column(String, nullable=True)
+    summary = Column(Text, nullable=True)
+    category = Column(String(16), nullable=False, default="other")       # interview | recruiter | application | offer | rejection | other
+    state = Column(String(16), nullable=False, default="needs_reply", index=True)   # needs_reply | needs_varad | waiting | fyi | done
+    next_step = Column(Text, nullable=True)
+    due_on = Column(Date, nullable=True)
+    application_id = Column(UUID(as_uuid=True), ForeignKey("applications.id", ondelete="SET NULL"), nullable=True)
+    lead_id = Column(UUID(as_uuid=True), ForeignKey("contacts.id", ondelete="SET NULL"), nullable=True)
+    job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    agent = Column(String(40), nullable=True)
+    last_at = Column(DateTime(timezone=True), nullable=True)             # when the latest message came
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    __table_args__ = (UniqueConstraint("account_id", "gmail_thread_id", name="uq_email_threads_account_thread"),)
+
+
+# ── Quarantined profiles (People screen) ─────────────────────────────────────
+class QuarantinedProfile(AccountScoped, Base):
+    """A LinkedIn profile that looks like a consultancy or a résumé-marketing service (curator/quarantine.py).
+    "quarantined" blocks it from leads, posts and emails; "suspect" only asks for a check."""
+    __tablename__ = "quarantine"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    account_id = _account_fk()
+    slug = Column(String, nullable=False)                # lowercase /in/<slug>
+    linkedin_url = Column(String, nullable=True)
+    name = Column(String, nullable=True)
+    company = Column(String, nullable=True)
+    headline = Column(String, nullable=True)
+    state = Column(String(16), nullable=False, default="suspect", index=True)   # suspect | quarantined | cleared
+    reason = Column(Text, nullable=True)
+    evidence = Column(Text, nullable=True)
+    related_to = Column(String, nullable=True)           # slug of the flagged profile this one was found through
+    relation = Column(String(16), nullable=True)         # liked | shared | commented | coworker
+    agent = Column(String(40), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    checked_at = Column(DateTime(timezone=True), nullable=True)
+    __table_args__ = (UniqueConstraint("account_id", "slug", name="uq_quarantine_account_slug"),)
 
 
 # ── Resumes ─────────────────────────────────────────────────────────────────

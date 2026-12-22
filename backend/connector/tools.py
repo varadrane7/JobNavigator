@@ -1,4 +1,5 @@
-"""The connector's tools, served at /api/mcp (backend/mcp_server.py) next to the REST-backed ones.
+"""The connector's operations, run through the two MCP tools read and execute (backend/mcp_server.py,
+backend/connector/ops.py) next to the REST-backed ones.
 
 Each tool answers one question with the fewest fields that answer it: lists are short rows
 with ids, and a `get_*` tool returns one item in full. Empty fields are left out. A tool runs
@@ -17,7 +18,8 @@ from sqlalchemy import func, or_
 
 import re
 
-from backend.models.db import ActivityLog, Application, Contact, Interview, Job, JobRun, Persona, Resume, utcnow
+from backend.models.db import (ActivityLog, Application, Contact, EmailThread, HiringPost, Interview, Job, JobRun,
+                               Persona, Resume, utcnow)
 from backend.tz import local_today
 
 DESCRIPTION_CHARS = 6000
@@ -543,6 +545,7 @@ def _lead_row(c: Contact) -> dict:
 
 
 from backend.curator import audience as audience_mod  # noqa: E402
+from backend.curator import history as history_log  # noqa: E402
 from backend.curator import invites  # noqa: E402
 from backend.curator import sequence  # noqa: E402
 
@@ -614,6 +617,9 @@ def _lead_full(db, c: Contact) -> dict:
         out["next_step"] = sequence.STAGES.get(step["stage"]) if step["due"] else step["label"]
         if step["stage"] != "hook":     # stages 2-3 (and the DM after a comment) cite the point bank
             out["proof_points"] = sequence.proof_points(db.query(Persona).first(), job)
+        if step["stage"] == "comment_dm":
+            out["commented"] = c.last_sent_text
+            out["dm_draft"] = c.message_draft or sequence.dm_draft(c, db.query(Persona).first(), job, out["proof_points"])
     return out
 
 
@@ -627,6 +633,7 @@ def update_lead(db, args):
     from backend.curator import followups, invites
     from backend.curator.routes import CONTACT_STATUSES, _SNOOZE_DAYS
     c = _lead(db, args.get("lead_id"))
+    before = history_log.lead_state(c)
     if "message_draft" in args:         # before the status: moving to messaged remembers it as the text sent
         c.message_draft = args["message_draft"] or None
     status = args.get("status")
@@ -671,6 +678,7 @@ def update_lead(db, args):
         if not isinstance(points, list) or not all(isinstance(p, str) for p in points):
             raise ToolError("talking_points must be a list of strings")
         c.talking_points = points
+    history_log.log_lead_change(db, c, before, args.get("agent"))
     db.commit()
     return {**_lead_full(db, c), "invites": _invites(db)}
 
@@ -698,7 +706,10 @@ def add_lead(db, args):
     except leads.LeadError as exc:
         raise ToolError(str(exc))
     db.commit()
-    return {**({} if created else {"already_a_lead": True}), **_lead_full(db, lead), "invites": _invites(db)}
+    from backend.curator import quarantine as qn
+    doubt = qn.suspicion(db, lead.linkedin_url)
+    return {**({} if created else {"already_a_lead": True}), **({"verify_first": doubt} if doubt else {}),
+            **_lead_full(db, lead), "invites": _invites(db)}
 
 
 def update_application(db, args):
@@ -747,7 +758,7 @@ def _action(db, ref, what="ask_id"):
 
 def ask_varad(db, args):
     from backend.curator import actions
-    data = dict(args)
+    data = {**args, "from_agent": True}
     if data.get("job_id"):
         data["job"] = _job(db, data["job_id"])
     try:
@@ -778,9 +789,9 @@ def resolve_ask(db, args):
     from backend.curator import actions
     item = _action(db, args.get("ask_id"))
     if item.owner != actions.VARAD:
-        raise ToolError("ask_id is not an ask (use complete_outreach for outreach tasks)")
+        raise ToolError("ask_id is not an ask (use complete_task for an agent's tasks)")
     try:
-        actions.resolve(db, item, args.get("action"), args.get("days", 1), args.get("note"))
+        actions.resolve(db, item, args.get("action"), args.get("days", 1), args.get("note"), agent=args.get("agent"))
     except actions.ActionError as exc:
         raise ToolError(str(exc))
     db.commit()
@@ -788,63 +799,8 @@ def resolve_ask(db, args):
 
 
 def muse_queue(db, args):
-    from backend.curator import actions, followups
-    plan = invites.plan(db)
-    carried = set(plan["carried"])
-    tasks = actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))
-    due = [c for c in followups.due_leads(db) if c.id not in carried and c.message_stage != sequence.COMMENTED]
-    limit = _limit(args, 20)
-    since = utcnow() - timedelta(days=sequence.REFERRAL_WINDOW_DAYS)
-    asks = [c for c in db.query(Contact).filter(Contact.status == "replied", Contact.job_id.isnot(None),
-                                                 Contact.last_action_at >= since)
-            .order_by(Contact.last_action_at.desc()).all() if c.message_stage != sequence.REFERRAL_ASKED]
-    aff = audience_mod.load_affiliations(db)
-
-    def task_row(t):
-        r = actions.row(db, t, full=True)
-        r["text"] = actions.OUTREACH_TEXT       # tasks queued before the people plan carry the old text
-        if r.get("company"):
-            r["people_plan"] = sequence.people_plan(db, r["company"], r.get("title") or "", r.get("team"), aff)
-        return r
-    return {"sequence": sequence.STAGES,
-            "outreach_tasks": {"total": len(tasks), "instructions": actions.OUTREACH_TEXT,
-                               "tasks": [task_row(t) for t in tasks[:limit]]},
-            "follow_ups_due": {"total": len(due), "leads": [_lead_row(c) for c in due[:limit]]},
-            "referral_asks_due": {"total": len(asks), "leads": [_lead_row(c) for c in asks[:limit]]},
-            **({"hiring_post_play": _comment_play(db, limit)} if sequence.comment_play_on(db) else {}),
-            "open_asks_for_varad": len(actions.open_items(db, actions.VARAD)),
-            "invites": _invites(db)}
-
-
-COMMENT_FRESH_DAYS = 7      # hiring-post leads found in the last week are offered for a comment
-
-
-def _comment_play(db, limit: int) -> dict:
-    """The comment-then-DM lane (curator/sequence.py): hiring-post leads to comment on, and those whose DM is due."""
-    persona = db.query(Persona).first()
-    post_lead = or_(Contact.lead_kind == "hiring_post", Contact.from_post.is_(True))
-    fresh = (db.query(Contact).filter(Contact.status == "new", post_lead,
-                                      or_(Contact.message_stage.is_(None), Contact.message_stage != sequence.COMMENTED),
-                                      Contact.found_on >= local_today() - timedelta(days=COMMENT_FRESH_DAYS))
-             .order_by(Contact.score.desc().nullslast(), Contact.found_on.desc()).all())
-    commented = (db.query(Contact).filter(Contact.status == "new", Contact.message_stage == sequence.COMMENTED)
-                 .order_by(Contact.last_action_at.asc()).all())
-    now = datetime.now(timezone.utc)
-    due = [c for c in commented if (sequence.dm_due_at(c) or now) <= now]
-
-    def dm_row(c):
-        job = db.query(Job).filter(Job.id == c.job_id).first() if c.job_id else None
-        pts = sequence.proof_points(persona, job)
-        return {**_lead_row(c), "linkedin": c.linkedin_url, "post": _short(c.evidence, 300),
-                "commented": c.last_sent_text, "dm_due_at": sequence.dm_due_at(c).isoformat(timespec="minutes"),
-                "proof_points": pts, "dm_draft": c.message_draft or sequence.dm_draft(c, persona, job, pts),
-                **({"job": {"id": str(job.id), "url": job.apply_url or job.url}} if job else {})}
-    return {"instructions": sequence.COMMENT_PLAY_TEXT,
-            "to_comment": {"total": len(fresh), "leads": [{**_lead_row(c), "linkedin": c.linkedin_url,
-                                                            "post": _short(c.evidence, 300)} for c in fresh[:5]],
-                           "proof_points": sequence.proof_points(persona)},
-            "dm_due": {"total": len(due), "leads": [dm_row(c) for c in due[:limit]]},
-            "dm_waiting": len(commented) - len(due)}
+    from backend.connector import queues
+    return queues.muse_queue(db, _limit(args, queues.DEFAULT_TASKS), bool(args.get("guide")))
 
 
 def complete_outreach(db, args):
@@ -956,6 +912,166 @@ def story_gaps(db, args):
     return st.gaps(_story_persona(db))
 
 
+# ── The agents' working ops (Muse: LinkedIn and outreach; Duet: email and scheduling) ────────────
+
+def duet_queue(db, args):
+    from backend.connector import queues
+    return queues.duet_queue(db, _limit(args, 10))
+
+
+def _found(db, model, ref, what: str):
+    """The row `ref` names, or None when it was left out."""
+    if ref in (None, ""):
+        return None
+    row = db.query(model).filter(model.id == _uuid(ref, what)).first()
+    if row is None:
+        raise ToolError(f"No such {what.removesuffix('_id')}")
+    return row
+
+
+def _found_job(db, args):
+    return _job(db, args["job_id"]) if args.get("job_id") else None
+
+
+def draft_email(db, args):
+    from backend.curator import actions, email_drafts
+    try:
+        item = email_drafts.create(
+            db, args["body"], to=args.get("to"), cc=args.get("cc"), subject=args.get("subject"),
+            lead=_lead(db, args["lead_id"]) if args.get("lead_id") else None, job=_found_job(db, args),
+            post=_found(db, HiringPost, args.get("post_id"), "post_id"),
+            thread=_found(db, EmailThread, args.get("thread_id"), "thread_id"),
+            earlier=_action(db, args["reply_to_ask"], "reply_to_ask") if args.get("reply_to_ask") else None,
+            resume=args.get("resume"), attach_resume=bool(args.get("attach_resume")), why=args.get("why"),
+            agent=args.get("agent"))
+    except actions.ActionError as exc:
+        raise ToolError(str(exc))
+    pushed = actions.push_ask_sync(db, item)
+    return {**_draft_row(db, item), "sent_to_telegram": pushed}
+
+
+def _draft_row(db, item) -> dict:
+    from backend.curator import actions, email_drafts
+    return {**actions.row(db, item), "resume": email_drafts.resume_info(db, item)}
+
+
+def update_draft(db, args):
+    from backend.curator import actions
+    item = _action(db, args.get("ask_id"))
+    fields = {k: args[k] for k in ("to", "cc", "subject", "body") if k in args}
+    if not fields:
+        raise ToolError("Give at least one of to, cc, subject, body")
+    try:
+        actions.edit_draft(db, item, fields)
+    except actions.ActionError as exc:
+        raise ToolError(str(exc))
+    if not item.draft["to"]:
+        db.rollback()
+        raise ToolError("the draft needs a recipient (to)")
+    actions.retire_message(db, item)        # Varad must not send, from an old message, a text he has not seen
+    db.commit()
+    pushed = actions.push_ask_sync(db, item)
+    return {**_draft_row(db, item), "sent_to_telegram": pushed}
+
+
+def tailor_resume(db, args):
+    from backend import public_links
+    from backend.curator import post_resume
+    if sum(bool(args.get(k)) for k in ("job_id", "post_id", "text")) != 1:
+        raise ToolError("give one of job_id, post_id, or text with label")
+    try:
+        base = public_links.find_resume(db, args["resume"]) if args.get("resume") else None
+        if base is not None and not base.is_base:
+            raise ToolError(f"{base.name} is a tailored copy; resume must be a base résumé")
+        return post_resume.start(db, job=_found_job(db, args), post=_found(db, HiringPost, args.get("post_id"), "post_id"),
+                                 text=args.get("text"), label=args.get("label"), base=base)
+    except (public_links.LinkError, post_resume.ResumeError) as exc:
+        raise ToolError(str(exc))
+
+
+def log_email(db, args):
+    from backend.curator import email_threads
+    data = {k: v for k, v in args.items() if k not in ("application_id", "lead_id", "job_id")}
+    data["application"] = _found(db, Application, args.get("application_id"), "application_id")
+    data["lead"] = _lead(db, args["lead_id"]) if args.get("lead_id") else None
+    data["job"] = _found_job(db, args)
+    if "due_on" in args:
+        data["due_on"] = _date(args["due_on"], "due_on")
+    data["last_at"] = _moment(args.get("last_at"), "last_at")
+    try:
+        thread, created = email_threads.upsert(db, data)
+    except email_threads.ThreadError as exc:
+        raise ToolError(str(exc))
+    db.commit()
+    return {**({} if created else {"already_logged": True}), **email_threads.row(db, thread)}
+
+
+def list_emails(db, args):
+    from backend.curator import email_threads
+    try:
+        q = email_threads.query(db, state=args.get("state"), text=args.get("query"), since=_since(args))
+    except email_threads.ThreadError as exc:
+        raise ToolError(str(exc))
+    return {"total": q.count(), "threads": [email_threads.row(db, t) for t in q.limit(_limit(args, 20)).all()]}
+
+
+HISTORY_EVENTS = 40      # events of one day the history tool lists; its counts cover them all
+
+
+def history(db, args):
+    from backend.curator import history as hist
+    try:
+        n = int(args.get("days") or 7)
+    except (TypeError, ValueError):
+        raise ToolError("days must be a whole number")
+    if args.get("lane") not in (None, *hist.LANES):
+        raise ToolError("lane must be people or email")
+    return {"days": [{"date": d["date"], "counts": d["counts"],
+                      "events": [{k: e[k] for k in ("what", "text", "agent", "lead_id", "ask_id")}
+                                 for e in d["events"][:HISTORY_EVENTS]]} for d in hist.days(db, n, args.get("lane"))]}
+
+
+def quarantine(db, args):
+    from backend.curator import quarantine as qn
+    try:
+        profile = qn.set_profile(db, args)
+    except qn.QuarantineError as exc:
+        raise ToolError(str(exc))
+    db.commit()
+    return qn.row(profile)
+
+
+def list_quarantine(db, args):
+    from backend.curator import quarantine as qn
+    try:
+        q = qn.profiles(db, state=args.get("state"), slug=args.get("slug"))
+    except qn.QuarantineError as exc:
+        raise ToolError(str(exc))
+    return {"total": q.count(), "profiles": [qn.row(p) for p in q.limit(_limit(args, 20)).all()]}
+
+
+def handoff(db, args):
+    from backend.curator import actions
+    try:
+        item = actions.create_handoff(db, args["to_agent"], args["text"], lead_id=args.get("lead_id"),
+                                      job=_found_job(db, args), link=args.get("link"), agent=args.get("agent"))
+    except actions.ActionError as exc:
+        raise ToolError(str(exc))
+    db.commit()
+    return actions.row(db, item)
+
+
+def complete_task(db, args):
+    from backend.curator import actions
+    item = _action(db, args.get("task_id"), "task_id")
+    try:
+        actions.complete_task(db, item, args.get("lead_ids"), args.get("note"), bool(args.get("skip")), args.get("agent"))
+    except actions.ActionError as exc:
+        raise ToolError(str(exc))
+    db.commit()
+    return actions.row(db, item)
+
+
 # ── Registry ─────────────────────────────────────────────────────────────────
 
 def resume_link(db, args):
@@ -994,6 +1110,7 @@ def _schema(props: dict, required=()) -> dict:
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": MAX_ROWS, "description": "Rows to return"}
 _SINCE = {"type": "integer", "minimum": 1, "description": "Only the last N days"}
 _OFFSET = {"type": "integer", "minimum": 0, "description": "Rows to skip, for the next page"}
+_AGENT = {"type": "string", "description": "Your name, e.g. muse or duet"}
 _LEAD_STATUS = "new, requested (connection sent), connected, messaged, replied, referral, snoozed, skip"
 
 def _post_schema(required=()) -> dict:
@@ -1105,7 +1222,7 @@ TOOLS: tuple[Tool, ...] = (
                   "referral_asked": {"type": "boolean"}, "message_draft": {"type": "string"},
                   "linkedin_note": {"type": "string", "maxLength": 300}, "email_draft": {"type": "string"},
                   "email": {"type": "string"}, "talking_points": {"type": "array", "items": {"type": "string"}},
-                  "next_action_at": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"}},
+                  "next_action_at": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"}, "agent": _AGENT},
                  ["lead_id"]), update_lead, write=True, title="Update a lead"),
     Tool("add_lead", "Record a person: someone worth reaching out to, or someone an agent or the user has "
          "already contacted. Safe to call again for the same person (matched by LinkedIn URL, email, or name and "
@@ -1167,7 +1284,7 @@ TOOLS: tuple[Tool, ...] = (
          "attachments), reply_decision (a reply needs his decision), other. text says exactly what to do and why. "
          "Give lead_id or job_id when it is about one, resume (the résumé's name) and attachments (file names) when "
          "files are involved, link (the LinkedIn thread or profile), and agent (your name). Never send files yourself. "
-         "For send_email you may attach a ready draft: {to (may be left empty for Varad to fill), cc, subject, body (plain text), attachments (résumé ids "
+         "For an email prefer draft_email. send_email needs a ready draft: {to, cc, subject, body (plain text), attachments (résumé ids "
          "from list_resumes: the tailored copy or a base)}; Varad reviews it and sends it from the app with one "
          "confirmed tap (the PDF goes out as <Name>_Resume_<Company>.pdf). Nothing is sent without him.",
          _schema({"kind": {"type": "string", "enum": ["send_resume", "send_email", "reply_decision", "other"]},
@@ -1187,26 +1304,23 @@ TOOLS: tuple[Tool, ...] = (
                             "required": ["subject", "body"], "additionalProperties": False}},
                  ["kind", "text"]),
          ask_varad, write=True, title="Ask Varad"),
-    Tool("list_asks", "Asks waiting for Varad (open by default; status done, snoozed or all for others), including "
-         "the application follow-up emails the app raises after 5-7 and 14 business days with no reply.",
+    Tool("list_asks", "Asks waiting for Varad (open by default; status done, snoozed or all for others): email drafts to "
+         "send, résumés to send, decisions, and the interview asks the app raises.",
          _schema({"status": {"type": "string", "enum": ["open", "snoozed", "done", "all"]}, "limit": _LIMIT}),
          list_asks, title="List asks"),
     Tool("resolve_ask", "Close an ask (action done) or put it off (action snooze, days 1-30, default 1); note says "
          "what happened. Only when Varad really did it or asked you to snooze it.",
          _schema({"ask_id": {"type": "string"}, "action": {"type": "string", "enum": ["done", "snooze"]},
-                  "days": {"type": "integer", "minimum": 1, "maximum": 30}, "note": {"type": "string"}},
+                  "days": {"type": "integer", "minimum": 1, "maximum": 30}, "note": {"type": "string"}, "agent": _AGENT},
                  ["ask_id", "action"]), resolve_ask, write=True, title="Resolve an ask"),
-    Tool("muse_queue", "Muse's work queue: sequence (what to send at each stage: 1 hook, a short note with one small "
-         "ask; 2 proof, after acceptance; 3 referral, after they answer), outreach tasks (one per application Varad "
-         "marked applied: job, company, title, link, team and keywords from the posting, and people_plan: who to look "
-         "for in priority order, alumni, ex-colleagues, a team engineer, the recruiter, the hiring manager only if "
-         "they posted, each with a ready LinkedIn search URL), the leads due today with "
-         "their step (stage messages and follow-ups: weekly x 3; an accepted connection that never answered gets 2), "
-         "referral_asks_due (leads who answered in the last 3 weeks, about a job, not yet asked), hiring_post_play "
-         "(comment-then-DM: fresh hiring-post leads to comment on, and DMs due 24 hours after a comment, with a "
-         "draft), the number of asks "
-         "open for Varad, and today's invite budget.",
-         _schema({"limit": _LIMIT}), muse_queue, title="Muse's queue"),
+    Tool("muse_queue", "Muse's work queue (LinkedIn and outreach): the latest check-in note, today's invite budget, three "
+         "LinkedIn searches for fresh hiring posts, new leads to contact (hiring-post leads first), follow-ups and DMs "
+         "due, referral asks due, outreach tasks (one per application, with the people searches to run), "
+         "company_follow_ups (applications with no reply, with the people already known there), suspects to verify, "
+         "handoffs and the asks still open with Varad; totals count everything. guide=true adds the instruction "
+         "texts (the outreach stages, who to look for, the hiring-post play).",
+         _schema({"limit": _LIMIT, "guide": {"type": "boolean", "description": "Include the instruction texts"}}),
+         muse_queue, title="Muse's queue"),
     Tool("complete_outreach", "Close an outreach task from muse_queue once its people are logged (add_lead with "
          "job_id): lead_ids are the leads you created or used; note says what you did. skip=true when nobody "
          "suitable could be found.",
@@ -1254,6 +1368,95 @@ TOOLS: tuple[Tool, ...] = (
          "(and those only a draft covers), and the point-bank points (id, role or project) that no story backs. "
          "Use it to suggest which story Varad should write next.", _schema({}), story_gaps,
          title="STAR story gaps"),
+    Tool("duet_queue", "Duet's work queue (email and scheduling): the threads that need a reply, waiting threads "
+         "past their date, sent emails due a follow-up, interviews in the next 14 days and whether they have prep, "
+         "email drafts waiting for Varad's Send, handoffs from Muse and Duet's latest check-in note.",
+         _schema({"limit": _LIMIT}), duet_queue, title="Duet's queue"),
+    Tool("draft_email", "Draft an email for Varad to send: it becomes an ask he sends with one tap (Today, Emails or "
+         "Telegram); nothing is sent by this call. to, subject and body (plain text); why is one line for him. Name "
+         "what it is about: lead_id, job_id or post_id (a hiring post). thread_id (from list_emails) or reply_to_ask "
+         "(an email already sent from the app) makes it a reply in that thread: to and subject may then be left out. "
+         "Put {resume_link} in the body for a link to the right résumé: the job's tailored copy, or the one made for "
+         "the post (started here when the post has none). resume picks another one (id or name) or none; "
+         "attach_resume=true attaches the PDF too.",
+         _schema({"to": {"type": "array", "items": {"type": "string"}, "description": "Addresses"},
+                  "cc": {"type": "array", "items": {"type": "string"}},
+                  "subject": {"type": "string", "maxLength": 2000}, "body": {"type": "string", "maxLength": 10000},
+                  "lead_id": {"type": "string"},
+                  "job_id": {"type": "string", "description": "A job's id or number"},
+                  "post_id": {"type": "string", "description": "An id from list_hiring_posts"},
+                  "thread_id": {"type": "string", "description": "An id from list_emails"},
+                  "reply_to_ask": {"type": "string", "description": "The ask id of an email already sent"},
+                  "resume": {"type": "string", "description": "auto (default), none, or a résumé id or name"},
+                  "attach_resume": {"type": "boolean"},
+                  "why": {"type": "string", "maxLength": 2000}, "agent": _AGENT}, ["body"]),
+         draft_email, write=True, title="Draft an email"),
+    Tool("update_draft", "Change an email draft that Varad has not sent yet: only the fields given (to, cc, subject, "
+         "body) are replaced.",
+         _schema({"ask_id": {"type": "string"}, "to": {"type": "array", "items": {"type": "string"}},
+                  "cc": {"type": "array", "items": {"type": "string"}},
+                  "subject": {"type": "string", "maxLength": 2000}, "body": {"type": "string", "maxLength": 10000},
+                  "agent": _AGENT}, ["ask_id"]), update_draft, write=True, title="Change a draft"),
+    Tool("tailor_resume", "Make a résumé tailored to a job (job_id), a hiring post (post_id) or any job description "
+         "(text, with label: the company, or the person's name when no company is known). resume names the base; left "
+         "out, the base of the role's lane is used. Answers the copy that already exists, or a run_id to poll with "
+         "get_run.",
+         _schema({"job_id": {"type": "string", "description": "A job's id or number"}, "post_id": {"type": "string"},
+                  "text": {"type": "string", "maxLength": 20000}, "label": {"type": "string", "maxLength": 120},
+                  "resume": {"type": "string", "description": "Base résumé, by id or name"}, "agent": _AGENT}),
+         tailor_resume, write=True, title="Tailor a résumé"),
+    Tool("log_email", "Record an email thread from the mailbox so it is tracked on the Emails screen, or update it "
+         "(matched by gmail_thread_id; only the fields sent change). Give the latest message: gmail_message_id, "
+         "message_id (its RFC Message-ID, so replies thread), references, from, subject, last_at, a one or two "
+         "sentence summary, category and state (needs_reply, needs_varad, waiting, fyi, done), next_step and due_on. "
+         "Link it to application_id, job_id or lead_id when known.",
+         _schema({"gmail_thread_id": {"type": "string"}, "gmail_message_id": {"type": "string"},
+                  "message_id": {"type": "string"}, "references": {"type": "string"},
+                  "subject": {"type": "string"}, "from_name": {"type": "string"}, "from_email": {"type": "string"},
+                  "summary": {"type": "string", "maxLength": 2000},
+                  "category": {"type": "string", "enum": ["interview", "recruiter", "application", "offer",
+                                                          "rejection", "other"]},
+                  "state": {"type": "string", "enum": ["needs_reply", "needs_varad", "waiting", "fyi", "done"]},
+                  "next_step": {"type": "string", "maxLength": 2000},
+                  "due_on": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"},
+                  "application_id": {"type": "string"}, "lead_id": {"type": "string"},
+                  "job_id": {"type": "string", "description": "A job's id or number"},
+                  "last_at": {"type": "string", "description": "ISO time of the latest message"}, "agent": _AGENT},
+                 ["gmail_thread_id"]), log_email, write=True, title="Log an email thread"),
+    Tool("list_emails", "Tracked email threads, latest first. Filter by state (comma-separated), by text (sender, "
+         "subject, summary) or to the last N days.",
+         _schema({"state": {"type": "string"}, "query": {"type": "string"}, "since_days": _SINCE, "limit": _LIMIT}),
+         list_emails, title="List email threads"),
+    Tool("history", "What was done each day in outreach (lane people) and email (lane email): counts and events, "
+         "newest day first.",
+         _schema({"days": {"type": "integer", "minimum": 1, "maximum": 90},
+                  "lane": {"type": "string", "enum": ["people", "email"]}}), history, title="Outreach history"),
+    Tool("quarantine", "Flag a LinkedIn profile that looks like a consultancy or a résumé-marketing service. state "
+         "suspect (default) puts it on the list to verify; quarantined (needs reason and evidence) blocks it: its "
+         "leads and posts are skipped and open asks closed; cleared lifts it. related_to (a flagged person's profile) "
+         "with relation says how this one was found.",
+         _schema({"linkedin_url": {"type": "string"}, "name": {"type": "string"},
+                  "state": {"type": "string", "enum": ["suspect", "quarantined", "cleared"]},
+                  "reason": {"type": "string", "maxLength": 2000}, "evidence": {"type": "string", "maxLength": 4000},
+                  "related_to": {"type": "string", "description": "Profile URL or slug"},
+                  "relation": {"type": "string", "enum": ["liked", "shared", "commented", "coworker"]},
+                  "headline": {"type": "string"}, "company": {"type": "string"}, "agent": _AGENT},
+                 ["linkedin_url"]), quarantine, write=True, title="Quarantine a profile"),
+    Tool("list_quarantine", "Flagged profiles, newest first. Filter by state (suspect, quarantined, cleared) or look "
+         "up one by slug (or profile URL).",
+         _schema({"state": {"type": "string"}, "slug": {"type": "string"}, "limit": _LIMIT}), list_quarantine,
+         title="List flagged profiles"),
+    Tool("handoff", "Pass a piece of work to the other agent (to_agent muse or duet); it shows in that agent's queue "
+         "until complete_task closes it. text says what to do; lead_id, job_id and link say about what.",
+         _schema({"to_agent": {"type": "string", "enum": ["muse", "duet"]}, "text": {"type": "string", "maxLength": 2000},
+                  "lead_id": {"type": "string"}, "job_id": {"type": "string", "description": "A job's id or number"},
+                  "link": {"type": "string"}, "agent": _AGENT}, ["to_agent", "text"]),
+         handoff, write=True, title="Hand work over"),
+    Tool("complete_task", "Close a task from an agent's queue (outreach, company follow-up or handoff): lead_ids are "
+         "the people logged or contacted, note says what was done. skip=true when nobody suitable could be found.",
+         _schema({"task_id": {"type": "string"}, "lead_ids": {"type": "array", "items": {"type": "string"}},
+                  "note": {"type": "string"}, "skip": {"type": "boolean"}, "agent": _AGENT}, ["task_id"]),
+         complete_task, write=True, title="Complete a task"),
 )
 
 BY_NAME = {t.name: t for t in TOOLS}
@@ -1265,8 +1468,9 @@ INSTRUCTIONS = (
     "call a get tool with an id for the full item. Call overview first for questions about progress. Before "
     "drafting outreach in the user's voice, read get_profile and the lead (get_lead). Change a lead's status "
     "only after the step was really taken. An outreach agent works from muse_queue, logs every person with "
-    "add_lead and every step with update_lead, and raises steps only the user can take (files, emails, "
-    "decisions) with ask_varad."
+    "add_lead and every step with update_lead; an email agent works from duet_queue and logs threads with log_email. "
+    "Emails go out only when the user sends the draft made with draft_email; other steps only the user can take "
+    "(files, decisions) are raised with ask_varad."
 )
 
 
@@ -1274,7 +1478,7 @@ def annotations(t: Tool) -> dict:
     """The MCP tool annotations of a tool: read-only or not, and whether a repeat call adds a row."""
     return {"title": t.title or t.name, "readOnlyHint": not t.write, "destructiveHint": False,
             "idempotentHint": not t.write or t.name not in ("add_lead", "log_note", "add_hiring_post", "ask_varad",
-                                                                     "upsert_story"),
+                                                                     "upsert_story", "draft_email", "handoff"),
             "openWorldHint": False}
 
 

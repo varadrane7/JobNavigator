@@ -1,24 +1,22 @@
-"""MCP server at /api/mcp: tools for MCP clients such as claude.ai, Claude Desktop and Claude Code.
+"""MCP server at /api/mcp: two tools, `read` and `execute`, for MCP clients such as claude.ai,
+Claude Desktop and Claude Code.
 
-It is the only MCP server of JobNavigator. Besides the tools below it serves the connector's
-tools (backend/connector/tools.py: overview, leads, asks, Muse's queue, ...), registered at
-the end of this module with their own schemas.
+It is the only MCP server of JobNavigator. Each tool takes a list of calls `{op, args}`; the
+ops, their short texts and the batch rules are in backend/connector/ops.py. The ops' own
+names stay callable as tools (old schedules use them) but are not listed.
 
-Each tool is one request to this backend's own REST API, sent in-process (no socket) with
+Each op is a request to this backend's own REST API, sent in-process (no socket) with
 the caller's own credentials (`_FORWARDED`). The auth middleware in
-`backend.main` therefore checks the tool call exactly as it checks a REST call: the
-install password, the account, the account's data scope. A tool holds no query logic.
-Read tools send a GET; the write tools send the POST, PATCH or DELETE that the dashboard
-sends for the same action.
+`backend.main` therefore checks the call exactly as it checks a REST call: the
+install password, the account, the account's data scope. This module holds no query logic.
 
 Transport: streamable HTTP, stateless, plain JSON replies (no SSE stream, no session).
 See docs/MCP.md for the client setup.
 """
-import copy
-import functools
 import json
+import time
 from contextlib import asynccontextmanager
-from typing import Literal, Optional
+from typing import Optional
 
 import httpx
 from mcp.server.mcpserver import Context, MCPServer
@@ -27,30 +25,21 @@ from mcp.server.mcpserver.tools.base import Tool as _SdkTool
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
-from backend.connector import tools as connector_tools
+from backend.connector import ops
 
 PATH = "/api/mcp"
 # Every header the auth middleware reads: the two of an API client and the cookies of
 # a browser session. Whatever let the MCP request in must also let the tool's request
 # in; a subset made the tool fail with a 401 after the MCP request itself passed.
 _FORWARDED = ("x-api-key", "x-account-token", "cookie")
-_ERROR_CHARS = 500
-_MASK = "•" * 6
 
-server = MCPServer(
-    "JobNavigator",
-    instructions=connector_tools.INSTRUCTIONS + " " + (
-        "The install also holds searches, companies, resumes, "
-        "cover letters, settings, scrape runs and logs. All data belongs to the signed-in "
-        "account (OAuth connection or X-Account-Token header). Most tools only read; the "
-        "tools that change data are marked as not read-only, and a read-only connection "
-        "cannot call them. Settings: get_settings first (secrets come back masked), then "
-        "update_settings with only the keys whose `editable` is true. For "
-        "more than one job use generate_for_jobs: its queue is on the server and holds "
-        "the limit of LLM runs. With generate_cover_letter, start at most 2 runs, then "
-        "wait with get_run."
-    ),
-)
+
+class _Server(MCPServer):
+    async def list_tools(self):
+        return [t for t in await super().list_tools() if t.name in ("read", "execute")]
+
+
+server = _Server("JobNavigator", instructions=ops.INSTRUCTIONS)
 
 
 def _bearer_of(ctx: Optional[Context]) -> str:
@@ -78,1108 +67,96 @@ async def _require_write(ctx: Optional[Context]) -> None:
         finally:
             db.close()
     if await run_in_threadpool(_scope) != "write":
-        raise ToolError("This connection can only read. Connect again and tick "
-                        "\"Also let it make changes\" to use this tool.")
-
-
-def _tool(**hints):
-    # structured_output=False: the reply is the API's JSON text, sent one time.
-    register = server.tool(annotations=ToolAnnotations(**{"openWorldHint": False, **hints}),
-                           structured_output=False)
-    if hints.get("readOnlyHint"):
-        return register
-
-    def guarded(fn):
-        @functools.wraps(fn)
-        async def run(*args, **kwargs):
-            ctx = kwargs.get("ctx") or next((a for a in args if isinstance(a, Context)), None)
-            await _require_write(ctx)
-            return await fn(*args, **kwargs)
-        return register(run)
-    return guarded
-
-
-_read_tool = _tool(readOnlyHint=True)
-
-
-def _present(values: dict) -> dict:
-    return {k: v for k, v in values.items() if v is not None}
-
-
-async def _send(ctx: Context, method: str, path: str, *, params=None, body=None) -> httpx.Response:
-    """`method path` on this backend, sent as the caller of the tool."""
-    from backend.main import app  # at call time: backend.main imports this module
-
-    sent = ctx.headers or {}
-    headers = {name: sent[name] for name in _FORWARDED if sent.get(name)}
-    if _bearer_of(ctx):
-        # A connector token (claude.ai): it opens this in-process call only with the
-        # per-process secret, never the REST API from outside (main._connector_bearer_auth).
-        from backend.connector import tokens
-        headers["authorization"] = sent["authorization"]
-        headers[tokens.INTERNAL_HEADER] = tokens.INTERNAL_KEY
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                 base_url="http://jobnavigator") as client:
-        return await client.request(method, path, params=params, json=body, headers=headers)
-
-
-async def _request(ctx: Context, method: str, path: str, *, params=None, body=None) -> str:
-    """The JSON text of `method path` on this backend, as the caller of the tool."""
-    resp = await _send(ctx, method, path, params=params, body=body)
-    if resp.status_code >= 400:
-        raise ToolError(f"{method} {path} returned {resp.status_code}: {resp.text[:_ERROR_CHARS]}")
-    return resp.text
-
-
-async def _get(ctx: Context, path: str, **params) -> str:
-    return await _request(ctx, "GET", path, params=_present(params))
-
-
-async def _post(ctx: Context, path: str, **body) -> str:
-    return await _request(ctx, "POST", path, body=_present(body))
-
-
-# ── Read tools ───────────────────────────────────────────────────────────────
-
-@_read_tool
-async def get_stats(ctx: Context) -> str:
-    """Counts of jobs (total, new, saved) and of applications by status."""
-    return await _get(ctx, "/api/stats")
-
-
-@_read_tool
-async def list_jobs(
-    ctx: Context,
-    status: Optional[str] = None,
-    company: Optional[str] = None,
-    min_score: Optional[int] = None,
-    max_score: Optional[int] = None,
-    search_id: Optional[str] = None,
-    source: Optional[str] = None,
-    saved: Optional[bool] = None,
-    remote: Optional[bool] = None,
-    location: Optional[str] = None,
-    title_search: Optional[str] = None,
-    open_state: Optional[Literal["open", "closed"]] = None,
-    apply_ats: Optional[str] = None,
-    needs_account: Optional[bool] = None,
-    sort_by: Literal["date", "score", "salary", "company"] = "date",
-    fields: Optional[str] = None,
-    limit: int = 20,
-    offset: int = 0,
-) -> str:
-    """Job listings without the long text fields, plus the total count of matches.
-
-    `status`, `company` and `source` accept comma-separated values. `min_score` and
-    `max_score` filter on the best resume score (0-100). `search_id` is the id of a
-    search from `list_searches`. `title_search` is a substring of the title.
-    `limit` is 200 at most. A row has `tailored_resume_id` when the job has a tailored
-    resume. Use `get_job` for the description and a fit summary, `get_job_record` for the
-    whole scoring report.
-
-    Triage before documents: `open_state=closed` keeps the postings a check found closed,
-    `open` keeps all others (open, unknown, never checked). `apply_ats` and `needs_account`
-    are stored on the job from its links (see `check_job_open`), so they need no check:
-    `apply_ats` is a comma list (`greenhouse,lever,ashby`; `none` = no system known), and
-    `needs_account=false` keeps forms that usually need no account. A row also has
-    `needs_linkedin_session`.
-
-    A full row is about 1.2 KB. For more than 20 rows, give `fields`: a comma-separated
-    list of the row keys to keep, for example
-    `id,company,title,best_score,status,link,apply_ats,needs_account,open_state,discovered_at`.
-    """
-    return await _get(ctx, "/api/jobs", brief=True, status=status, company=company,
-                      min_score=min_score, max_score=max_score, search_id=search_id,
-                      source=source, saved=saved, remote=remote, location=location,
-                      title_search=title_search, open_state=open_state, apply_ats=apply_ats,
-                      needs_account=needs_account, sort_by=sort_by, fields=fields,
-                      limit=limit, offset=offset)
-
-
-@_read_tool
-async def get_job_record(ctx: Context, job_id: str) -> str:
-    """One job by id with every stored field, as the dashboard API returns it: the full
-    description, every score, the whole scoring report, H-1B data. `get_job` is shorter
-    (it also takes the job number) and is enough for most questions."""
-    return await _get(ctx, f"/api/jobs/{job_id}")
-
-
-@_read_tool
-async def list_searches(ctx: Context, brief: bool = True) -> str:
-    """All job-board searches with their configuration and the result of the last run.
-
-    `brief=false` adds the title and company filter lists of each search; they are long
-    and often the same on each search.
-    """
-    return await _get(ctx, "/api/searches", brief=brief)
-
-
-@_read_tool
-async def list_scheduled_jobs(ctx: Context, overrides: bool = False) -> str:
-    """Scheduler jobs (scrapes, email check, digest, backup): schedule, next run, state.
-
-    `overrides=true` adds one row for each search and each company that has its own
-    interval; an install can have more than 100 of them.
-    """
-    return await _get(ctx, "/api/scheduler/jobs", overrides=overrides)
-
-
-@_read_tool
-async def list_active_runs(ctx: Context) -> str:
-    """Background runs in progress now (scrapes, scoring, email check), with elapsed time."""
-    return await _get(ctx, "/api/monitor/active")
-
-
-@_read_tool
-async def list_run_history(ctx: Context, job_type: Optional[str] = None,
-                           status: Optional[str] = None, limit: int = 30,
-                           offset: int = 0) -> str:
-    """Finished and running background runs, newest first.
-
-    `job_type` is an exact run type such as `scrape_all` or `email_check`.
-    """
-    return await _get(ctx, "/api/monitor/history", job_type=job_type, status=status,
-                      limit=limit, offset=offset)
-
-
-@_read_tool
-async def get_scrape_log(ctx: Context, errors_only: bool = False,
-                         warnings_only: bool = False, limit: int = 30) -> str:
-    """Scrape history per search and company, with the counts per job board.
-
-    `errors_only` keeps the failed scrapes. `warnings_only` keeps the scrapes that
-    returned 0 results.
-    """
-    return await _get(ctx, "/api/scrape-log", errors_only=errors_only,
-                      warnings_only=warnings_only, limit=limit)
-
-
-@_read_tool
-async def list_failing_sources(ctx: Context, window: int = 3) -> str:
-    """Active companies and searches whose last `window` scrapes all failed or returned 0 results."""
-    return await _get(ctx, "/api/health/entities", window=window)
-
-
-@_read_tool
-async def get_activity_log(ctx: Context, type: Optional[str] = None,
-                           company: Optional[str] = None, limit: int = 50,
-                           offset: int = 0) -> str:
-    """Activity log entries, newest first. `type` is exact; `company` is a substring."""
-    return await _get(ctx, "/api/activity-log", type=type, company=company,
-                      limit=limit, offset=offset)
-
-
-@_read_tool
-async def list_runners(ctx: Context) -> str:
-    """State of the CLI runner containers (Claude Code, Codex, Antigravity)."""
-    return await _get(ctx, "/api/llm/runners")
-
-
-@_read_tool
-async def list_in_flight(ctx: Context, job_ids: Optional[str] = None) -> str:
-    """Runs in progress per job: {job_id: [{job_type, meta}]}, for example `analyze_job`.
-
-    `job_ids` is a comma-separated list of job ids. A job that is absent has no run now.
-    """
-    return await _get(ctx, "/api/monitor/in-flight", job_ids=job_ids, detail=True)
-
-
-@_read_tool
-async def get_run(ctx: Context, run_id: str) -> str:
-    """One background run by its `run_id`: status, times and the error text of a failure.
-
-    `status` is `running`, `completed` or `failed`; a run that a backend restart ended
-    is `failed` with the error `Process restarted`. A completed run has what it created
-    in `meta.created`: `cover_letter_id` for `generate_cover_letter`.
-    """
-    return await _get(ctx, f"/api/monitor/run/{run_id}")
-
-
-@_read_tool
-async def list_cover_letters(ctx: Context, job_id: Optional[str] = None) -> str:
-    """Cover letters, most recently updated first, optionally for one job."""
-    return await _get(ctx, "/api/cover-letters", job_id=job_id)
-
-
-@_read_tool
-async def get_cover_letter(ctx: Context, cover_letter_id: str) -> str:
-    """One cover letter with its text (`json_data`), for a form that takes text, not a file."""
-    return await _get(ctx, f"/api/cover-letters/{cover_letter_id}")
-
-
-@_read_tool
-async def get_persona(ctx: Context) -> str:
-    """The Persona of the account: contact data and career facts for application forms."""
-    return await _get(ctx, "/api/persona")
-
-
-@_read_tool
-async def get_pdf_link(ctx: Context, resume_id: Optional[str] = None,
-                       cover_letter_id: Optional[str] = None) -> str:
-    """A link that downloads the PDF of a resume or a cover letter. With both ids, the
-    reply has one link for each: `{"resume": {...}, "cover_letter": {...}}`.
-
-    Save it with `curl -fsSLOJ -w '%{filename_effective}\\n' '<url>'`: the file gets the
-    name that the dashboard gives it, and curl prints that name (it does not overwrite a
-    file of the same name; use `-o <file>.pdf` for your own name). The link needs no
-    header. It opens that one PDF only and expires after `expires_in` seconds (5
-    minutes), so get a new link for each download. `url` uses the host of this MCP
-    request; when that host is wrong (a proxy that changes it), join `path` to the
-    dashboard address.
-    """
-    ids = _present({"resume_id": resume_id, "cover_letter_id": cover_letter_id})
-    if len(ids) < 2:
-        return await _signed_link(ctx, "/api/auth/download-link", **ids)
-    return json.dumps({key[:-3]: json.loads(await _signed_link(ctx, "/api/auth/download-link",
-                                                                **{key: value}))
-                       for key, value in ids.items()})
-
-
-async def _signed_link(ctx: Context, path: str, **body) -> str:
-    """The reply of a signed-link endpoint plus `url`: its `path` on the host of this request."""
-    link = json.loads(await _post(ctx, path, **body))
-    sent = ctx.headers or {}
-    host = sent.get("x-forwarded-host") or sent.get("host")
-    if host:
-        scheme = sent.get("x-forwarded-proto") or "http"
-        link["url"] = f"{scheme}://{host}{link['path']}"
-    return json.dumps(link)
-
-
-# ── Write tools ──────────────────────────────────────────────────────────────
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
-async def update_jobs(ctx: Context, job_ids: list[str], status: Optional[str] = None,
-                      saved: Optional[bool] = None, seen: Optional[bool] = None) -> str:
-    """Set `status`, `saved` or `seen` on many jobs in one call.
-
-    Usual `status` values: `new`, `saved`, `applied`, `skip`. The reply has `updated`
-    (a count), `not_found` (ids) and `previous` ({job_id: the values before this call}).
-    Keep `previous` to undo the change. For an application that was sent, use
-    `mark_job_applied`: this tool sets the status only and creates no application.
-    """
-    updates = _present({"status": status, "saved": saved, "seen": seen})
-    if not updates:
-        raise ToolError("Give at least one of status, saved, seen")
-    return await _post(ctx, "/api/jobs/bulk-update", job_ids=job_ids, updates=updates)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
-async def mark_job_applied(ctx: Context, job_id: str) -> str:
-    """Record that the application for one job was sent: status `applied`.
-
-    As in the dashboard, this creates the application (and the company when it is new).
-    The reply has the job's `id`, `company`, `title`, `status`, and
-    `created_application_id` and `created_company_id` (null when the job had its
-    application or company already).
-    """
-    job = json.loads(await _request(ctx, "PATCH", f"/api/jobs/{job_id}", body={"status": "applied"}))
-    return json.dumps({key: job.get(key) for key in ("id", "company", "title", "status",
-                                                     "created_application_id", "created_company_id")})
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def delete_application(ctx: Context, application_id: str) -> str:
-    """Delete an application, for example one that `mark_job_applied` created by mistake.
-
-    As in the dashboard, a job in status `applied` goes back to `saved` (not to the
-    status it had before); set it with `update_jobs` when needed. A company that
-    `mark_job_applied` created stays. The interviews and status history of the
-    application are deleted with it.
-    """
-    return await _request(ctx, "DELETE", f"/api/applications/{application_id}")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
-async def check_job_open(ctx: Context, job_id: str, force: bool = False) -> str:
-    """Is the posting still open, and where does the application go? Call it before you
-    generate documents for a job and before you fill its form.
-
-    The server fetches the job link (or uses the LinkedIn lookup) and stores the answer
-    on the job: `open_state`, `open_reason`, `open_checked_at`. An answer under a day old
-    is returned without a new fetch, unless `force`. The check changes no status and no
-    application.
-
-    The reply also says where the application goes, from the job's links (the same
-    values are stored on the job, so `list_jobs` can filter on them):
-    - `apply_ats`: `taleo`, `workday`, `greenhouse`, `lever`, `ashby`, `icims`, ... (the
-      applicant system), `linkedin_easy_apply`, `linkedin_offsite` (LinkedIn sends you to
-      the company's site and names that link only to a signed-in session), `board`
-      (another board's own form), `company_site` (no known system), or null: only a board
-      listing is known. Open `apply_link` in a browser to see the form before you generate
-      documents when it is null, `linkedin_offsite` or `company_site`; `apply_reason` says why.
-    - `needs_account`: true when the system usually asks you to create an account or sign
-      in to it first (Taleo, Workday, SuccessFactors, iCIMS), false when it usually does not
-      (Greenhouse, Lever, Ashby, LinkedIn Easy Apply, ...), null when not known. Ask the
-      user before you make an account.
-    - `needs_linkedin_session`: true for `linkedin_easy_apply` and `linkedin_offsite`: you
-      apply through LinkedIn signed in as the user (Easy Apply is the shortest path).
-    - `apply_link`: the link to open.
-    """
-    return await _request(ctx, "POST", f"/api/jobs/{job_id}/open-check",
-                          params=_present({"force": force or None}))
-
-
-def _steps(data, path: str):
-    """(the container, the last key or index) of a dot path in `data`, or ToolError."""
-    *steps, last = path.split(".")
-    node = data
-    try:
-        for step in steps:
-            node = node[int(step)] if isinstance(node, list) else node[step]
-        if isinstance(node, list):
-            last = int(last)
-            node[last]  # noqa: B018 — an index past the end is refused, not appended
-        elif not isinstance(node, dict):
-            raise TypeError
-    except (KeyError, IndexError, ValueError, TypeError):
-        raise ToolError(f"No such place in json_data: {path}")
-    return node, last
-
-
-def _with_changes(data, changes: dict) -> dict:
-    """A copy of `data` with each `path: value` of `changes` set."""
-    data = copy.deepcopy(data or {})
-    for path, value in changes.items():
-        node, last = _steps(data, path)
-        node[last] = value
-    return data
-
-
-async def _update_document(ctx: Context, path: str, body: dict, changes: Optional[dict],
-                           check=None) -> str:
-    """PATCH a resume or a cover letter. `changes` ({path: value}) are set on its stored
-    `json_data`, and the reply is then short: `id`, `name` and the stored values of the
-    changed paths. `check(document)` runs on the stored document first."""
-    body = _present(body)
-    if changes and "json_data" in body:
-        raise ToolError("Give json_data or changes, not both")
-    if not body and not changes:
-        raise ToolError("Give at least one field to change")
-    if changes or check:
-        stored = json.loads(await _get(ctx, path))
-        if check:
-            check(stored)
-        if changes:
-            body["json_data"] = _with_changes(stored.get("json_data"), changes)
-    reply = await _request(ctx, "PATCH", path, body=body)
-    if not changes:
-        return reply
-    saved = json.loads(reply)
-    values = {}
-    for changed in changes:
-        node, last = _steps(saved.get("json_data") or {}, changed)
-        values[changed] = node[last]
-    return json.dumps({"id": saved.get("id"), "name": saved.get("name"), "changed": values})
-
-
-def _resume_kind(base: bool):
-    def check(resume: dict) -> None:
-        if bool(resume.get("is_base")) != base:
-            raise ToolError("This is a tailored copy; use update_resume" if base
-                            else "This is a base resume; use update_base_resume")
-    return check
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def update_resume(ctx: Context, resume_id: str, changes: Optional[dict] = None,
-                        json_data: Optional[dict] = None, name: Optional[str] = None) -> str:
-    """Change a tailored resume (a copy for one job), for example a wrong claim in it.
-
-    `changes` sets single values and keeps the rest: `{path: new value}`, where a path is
-    the dot-separated keys and list indexes in `json_data` (from 0), for example
-    `{"summary": "...", "experience.0.bullets.2": "..."}`. The reply then has only the
-    changed values. Every step of a path must exist; to add or remove a list item, set
-    the whole list. `json_data` replaces all the content instead.
-
-    A base resume is refused: use `update_base_resume`.
-    """
-    return await _update_document(ctx, f"/api/resumes/{resume_id}",
-                                  {"json_data": json_data, "name": name}, changes,
-                                  _resume_kind(False))
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def update_base_resume(ctx: Context, resume_id: str, changes: Optional[dict] = None,
-                             json_data: Optional[dict] = None, name: Optional[str] = None,
-                             template: Optional[str] = None,
-                             page_format: Optional[Literal["letter", "a4"]] = None) -> str:
-    """Change a base resume. WARNING: each later copy and score starts from it.
-
-    An error here goes into every new tailored copy and every new score, and the copies
-    made before keep the old text. Show the user the change before you send it.
-    `changes` and `json_data` work as in `update_resume`. `template` is a name from the
-    resume template list of the dashboard. A tailored copy is refused: use
-    `update_resume`.
-    """
-    return await _update_document(ctx, f"/api/resumes/{resume_id}",
-                                  {"json_data": json_data, "name": name, "template": template,
-                                   "page_format": page_format}, changes, _resume_kind(True))
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def create_base_resume(ctx: Context, name: str, json_data: dict,
-                             template: Optional[str] = None) -> str:
-    """Create a base resume from structured content (`json_data`, the shape that
-    `get_resume` shows with `format=json`: header, summary, experience, skills). To start from a PDF, use
-    `get_upload_link` with target `resume` instead.
-    """
-    return await _post(ctx, "/api/resumes", name=name, json_data=json_data, template=template,
-                       is_base=True)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def copy_resume_for_job(ctx: Context, base_resume_id: str, job_id: str) -> str:
-    """Copy a base resume for a job without an LLM: an exact copy to edit with
-    `update_resume`."""
-    return await _post(ctx, "/api/resumes/copy", base_resume_id=base_resume_id, job_id=job_id)
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def delete_resume(ctx: Context, resume_id: str) -> str:
-    """Delete a resume. WARNING: deleting a base resume also deletes all its tailored
-    copies. The cover letters stay, without their resume. There is no undo."""
-    return await _request(ctx, "DELETE", f"/api/resumes/{resume_id}")
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
-async def get_upload_link(ctx: Context, target: Literal["resume", "persona"]) -> str:
-    """A link to send one PDF resume to the server with `curl`, with no header.
-
-    Send it with `curl -fsS -F 'file=@<file>.pdf' '<url>'` (a multipart POST; the file
-    name must end in `.pdf`). `resume` makes a new base resume; `persona` replaces the
-    contact and resume content of the Persona (its other parts stay). The server parses
-    the PDF with one LLM call, so the reply can take a minute. The link allows that one
-    POST only and expires after `expires_in` seconds (5 minutes).
-    """
-    return await _signed_link(ctx, "/api/auth/upload-link", target=target)
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def update_persona(ctx: Context, updates: dict) -> str:
-    """Replace one or more parts of the Persona (the keys of `get_persona`, for example
-    `contact`, `resume_content`, `qa_bank`).
-
-    Each part in `updates` is replaced as a whole: read it with `get_persona`, change it,
-    and send all of that part. A part that is not in `updates` stays. An unknown key
-    gives a 400.
-    """
-    if not updates:
-        raise ToolError("Give at least one part in updates")
-    return await _request(ctx, "PATCH", "/api/persona", body=updates)
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def import_persona_from_resume(ctx: Context, resume_id: str) -> str:
-    """Fill the Persona from a base resume: its contact and resume content are replaced,
-    its other parts stay. For a PDF, use `get_upload_link` with target `persona`."""
-    return await _post(ctx, "/api/persona/import", resume_id=resume_id)
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def delete_cover_letter(ctx: Context, cover_letter_id: str) -> str:
-    """Delete a cover letter. There is no undo."""
-    return await _request(ctx, "DELETE", f"/api/cover-letters/{cover_letter_id}")
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def update_cover_letter(ctx: Context, cover_letter_id: str,
-                              changes: Optional[dict] = None,
-                              json_data: Optional[dict] = None,
-                              name: Optional[str] = None) -> str:
-    """Change a cover letter: its text, the greeting or the recipient.
-
-    `changes` and `json_data` work as in `update_resume`; for example
-    `{"body_paragraphs.1": "..."}` replaces the second paragraph only. A new
-    `generate_cover_letter` run with this id rewrites the letter and the change.
-    """
-    return await _update_document(ctx, f"/api/cover-letters/{cover_letter_id}",
-                                  {"json_data": json_data, "name": name}, changes)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def create_search(ctx: Context, search: dict) -> str:
-    """Create a job-board search. `search` has the fields of a `list_searches` row.
-
-    `name` is required. Usual fields: `search_mode` (`keyword` by default; for example
-    `creative`, `himalayas`, `eluta`, `linkedin_personal`), `search_term`, `direct_url`,
-    `location`, `country`, `is_remote`, `sources`, `title_include_keywords`,
-    `title_exclude_keywords` (default `intern`, `junior`, `associate`), `hours_old`,
-    `results_wanted`, `run_interval_minutes`, `auto_scoring_depth`, `active`. A field
-    that is not given gets its default; a paid mode (`apify`) starts paused. The API
-    refuses an unknown mode, board or country with a 400.
-    """
-    return await _request(ctx, "POST", "/api/searches", body=search)
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def update_search(ctx: Context, search_id: str, updates: dict) -> str:
-    """Change the fields in `updates` on one search (the same fields as `create_search`).
-
-    A list field such as `title_include_keywords` is replaced, not merged. `active=false`
-    pauses the search. The reply is the search after the change.
-    """
-    if not updates:
-        raise ToolError("Give at least one field in updates")
-    return await _request(ctx, "PATCH", f"/api/searches/{search_id}", body=updates)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
-async def run_search(ctx: Context, search_id: str) -> str:
-    """Start one search now in the background. The reply has `run_id`; wait with `get_run`.
-
-    A paid mode (`apify`) costs money on each run. A search whose run is in progress,
-    or a scheduled scrape in progress, gives a 409.
-    """
-    return await _request(ctx, "POST", f"/api/searches/{search_id}/run")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def generate_cover_letter(ctx: Context, resume_id: str, job_id: str,
-                                cover_letter_id: Optional[str] = None,
-                                length: Optional[str] = None,
-                                voice: Optional[str] = None) -> str:
-    """Start a background LLM run that writes a cover letter from a resume for a job.
-    `generate_for_jobs` writes the letters of a batch; use this tool for one new letter.
-
-    Use the tailored copy of the job as `resume_id` when it exists. With
-    `cover_letter_id` the run rewrites that letter; without it the run creates a letter.
-    The reply has `run_id`. Wait with `get_run`: when it is `completed`,
-    `meta.created.cover_letter_id` is the letter.
-    """
-    return await _post(ctx, "/api/cover-letters/generate", resume_id=resume_id,
-                       job_id=job_id, cover_letter_id=cover_letter_id, length=length,
-                       voice=voice)
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
-async def generate_for_jobs(ctx: Context, job_ids: list[str], base_resume_id: str,
-                            only_missing: bool = False) -> str:
-    """Start a batch on the server that writes a cover letter for each job. This is the
-    usual way to prepare letters, for one job or many. Each letter is written from the
-    resume copy that the job has, else from the base resume; resumes are not changed.
-
-    `base_resume_id`: find the base resumes with `list_resumes`, or
-    `persona`.
-
-    200 jobs at most; one batch at a time (a second one gives a 409). The server works on
-    2 jobs at a time (a limit in Settings), so the batch needs no pacing by the caller.
-    The letter of a job that has one is rewritten. The reply has `batch_id`; read the
-    progress with `get_batch`. The batch does not depend on this session: it runs to its
-    end on the server. A backend restart ends it; then start a new batch with the same
-    jobs and `only_missing=true`.
-
-    `only_missing=true`: a job that has a letter is `skipped` with no LLM call. The reply
-    has the number of `skipped` jobs.
-    """
-    return await _post(ctx, "/api/generate-batches", job_ids=job_ids,
-                       base_resume_id=base_resume_id, only_missing=only_missing)
-
-
-@_read_tool
-async def get_batch(ctx: Context, batch_id: str, state: str = "none") -> str:
-    """A batch of `generate_for_jobs`: `status` (`running`, `completed`, `failed`),
-    `stopped` (a stop request cancelled its queue), `counts` for each job state, and the
-    jobs of one state.
-
-    Without `state` the reply has the counts only, and `jobs` is empty: that does not
-    mean that the batch has no jobs. Give `state` to get the job rows.
-
-    `state` chooses the jobs in the reply: `none` (the default: counts only), `done`,
-    `failed`, `cancelled`, `skipped`, `queued`, `cover_letter`.
-    A `done` or `skipped` job has `resume_id` and `cover_letter_id`; a `failed` job has
-    `step` and `error`; a started job has `started_at`, and each job in a final state
-    has `finished_at`. When `status` is not `running`, a job that is not `done` or
-    `skipped` got no result.
-
-    `average_job_seconds` is the mean time of a `done` job. Estimate of the time left: jobs not final x `average_job_seconds` / 2 (the jobs in progress at a time).
-    """
-    return await _get(ctx, f"/api/generate-batches/{batch_id}", state=state)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
-async def stop_batch(ctx: Context, batch_id: str) -> str:
-    """Stop a batch: the queued jobs become `cancelled` at once. A job in progress is not
-    interrupted: its letter is written; then the batch ends as `completed` with `stopped` true.
-
-    The reply has `cancelled_now`, `in_progress` and the `counts`."""
-    return await _request(ctx, "POST", f"/api/generate-batches/{batch_id}/stop")
-
-
-# ── Applications, interviews, jobs, searches ─────────────────────────────────
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def add_interview(ctx: Context, application_id: str, what: str,
-                        when_at: Optional[str] = None, where_text: Optional[str] = None,
-                        prep: Optional[str] = None) -> str:
-    """Add an interview round to an application. `what` names the round (for example
-    "Portfolio review"); `when_at` is an ISO date and time; `where_text` is the place
-    or the call link. `get_application` shows the interviews of an application."""
-    return await _post(ctx, f"/api/applications/{application_id}/interviews", what=what,
-                       when_at=when_at, where_text=where_text, prep=prep)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
-async def update_interview(ctx: Context, interview_id: str, what: Optional[str] = None,
-                           when_at: Optional[str] = None, where_text: Optional[str] = None,
-                           status: Optional[str] = None, prep: Optional[str] = None) -> str:
-    """Change an interview round, for example `status` `done` or `cancelled`, a new
-    `when_at`, or the `prep` notes (replaced as a whole)."""
-    body = _present({"what": what, "when_at": when_at, "where_text": where_text,
-                     "status": status, "prep": prep})
-    if not body:
-        raise ToolError("Give at least one field to change")
-    return await _request(ctx, "PATCH", f"/api/applications/interviews/{interview_id}", body=body)
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def delete_interview(ctx: Context, interview_id: str) -> str:
-    """Delete an interview round. There is no undo."""
-    return await _request(ctx, "DELETE", f"/api/applications/interviews/{interview_id}")
-
-
-@_read_tool
-async def get_interview_prep(ctx: Context, application_id: str) -> str:
-    """The interview preparation of an application: the role, the resume that was sent,
-    the posting text and a closing question. Use it as context to prepare the user."""
-    return await _get(ctx, f"/api/applications/{application_id}/prep")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
-async def add_job(ctx: Context, title: str, company: str, url: str,
-                  location: Optional[str] = None,
-                  status: Literal["new", "saved"] = "saved",
-                  source: Literal["manual", "hiring_cafe", "wellfound", "ycombinator"] = "manual") -> str:
-    """Add one job by hand, for example a posting that the user found outside the
-    searches. The server then reads the posting page for the description.
-
-    `source` names the board the posting was found on when an agent collects it
-    there (for example `hiring_cafe`); keep `manual` for a job the user found.
-
-    A posting that the account has already is not added again: the reply has its `id`,
-    `created` false and its current status.
-    """
-    return await _post(ctx, "/api/jobs/manual", title=title, company=company, url=url,
-                       location=location, status=status, source=source)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def score_job(ctx: Context, job_id: str, depth: Literal["light", "full"] = "full") -> str:
-    """Start a background LLM run that scores the base resumes against one job again.
-
-    The reply has `run_id`; wait with `get_run`, then read the scores with `get_job_record`.
-    The new scores replace the old ones. A scoring run of the same job in progress gives
-    a 409.
-    """
-    return await _request(ctx, "POST", f"/api/analyze/{job_id}", params={"depth": depth})
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def delete_search(ctx: Context, search_id: str) -> str:
-    """Delete a search. Its jobs and run history stay, without the search. To stop it
-    for a while, use `update_search` with `active=false` instead. There is no undo."""
-    return await _request(ctx, "DELETE", f"/api/searches/{search_id}")
-
-
-# ── Companies (career pages that the scheduler scrapes) ──────────────────────
-
-_COMPANY_FIELDS = ("id,name,active,tier,scrape_urls,scrape_interval_minutes,open_jobs,"
-                   "last_error,last_scraped_at")
-
-
-@_read_tool
-async def list_companies(ctx: Context, active: Optional[bool] = None,
-                         fields: str = _COMPANY_FIELDS) -> str:
-    """The companies whose career pages the account scrapes, with the last scrape result.
-
-    `fields` is a comma-separated list of the row keys to keep; a full row is about
-    1.5 KB, so keep the default for a long list. Other keys: `aliases`,
-    `title_include_expr`, `title_exclude_keywords`, `selected_resume_ids`,
-    `auto_scoring_depth`, `application_count`, `open_jobs_week`, `avg_fit`, `notes`.
-    """
-    return await _get(ctx, "/api/companies", active=active, fields=fields)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def create_company(ctx: Context, company: dict) -> str:
-    """Add a company to scrape. `company` has `name` (required) and, for example,
-    `scrape_urls` (career page links), `tier` (a number; tier 1 sorts first),
-    `title_include_expr`, `title_exclude_keywords`, `scrape_interval_minutes`,
-    `auto_scoring_depth`, `notes`.
-
-    A name that the account has already gives a 409. Start a first scrape with
-    `scrape_company`.
-    """
-    return await _request(ctx, "POST", "/api/companies", body=company)
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def update_company(ctx: Context, company_id: str, updates: dict) -> str:
-    """Change the fields in `updates` on one company (the same fields as
-    `create_company`, plus `active`). A list field is replaced, not merged."""
-    if not updates:
-        raise ToolError("Give at least one field in updates")
-    return await _request(ctx, "PATCH", f"/api/companies/{company_id}", body=updates)
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def delete_company(ctx: Context, company_id: str) -> str:
-    """Delete a company. Its jobs stay in the feed. To stop its scrapes for a while, use
-    `update_company` with `active=false` instead. There is no undo."""
-    return await _request(ctx, "DELETE", f"/api/companies/{company_id}")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
-async def scrape_company(ctx: Context, company_id: str) -> str:
-    """Start a scrape of one company's career pages now. The reply has `run_id`; wait
-    with `get_run`. A scrape of the same company in progress gives a 409."""
-    return await _request(ctx, "POST", f"/api/scrape/company/{company_id}")
-
-
-# ── Settings, models and keys ────────────────────────────────────────────────
-
-def _settings_secret(key: str) -> bool:
-    """The API's own redaction list, plus any other token or cookie."""
-    from backend.api.routes_settings import _is_secret
-    return _is_secret(key) or key.endswith(("_token", "_cookie", "_cookies"))
-
-
-_LONG = 300
-
-
-@_read_tool
-async def get_settings(ctx: Context, section: Optional[str] = None,
-                       keys: Optional[str] = None) -> str:
-    """The account's settings: {settings: {key: {value, section, source, editable,
-    set_by_owner?}}, sections: [...]}. Secrets (API keys, tokens, passwords, cookies) are
-    always masked: "" when not set, "••••••" when set. The real value is never returned.
-
-    `editable` says whether `update_settings` may change that key for this account. A
-    member owns some sections (models, linkedin, jobright, apify by default: their own
-    keys) and reads the owner's values in the others (`source` "install", not editable).
-    `sections` lists each section's id, label, scope (`policy`, `own_always`,
-    `owner_only`), `mode` for a member (`own` or `inherit`) and its keys.
-
-    `section` keeps one section's keys (an id from `sections`, such as `models`);
-    `keys` is a comma-separated list of keys. Without either, text values longer than
-    300 characters (prompts) are cut; ask for that key with `keys` to read it whole.
-    """
-    data = json.loads(await _get(ctx, "/api/settings", meta=True))
-    sections = json.loads(await _get(ctx, "/api/settings/sections"))
-    meta = data.pop("_meta", None) or {}
-    data.pop("_effective", None)
-    wanted = {k.strip() for k in (keys or "").split(",") if k.strip()}
-    if section:
-        found = next((s for s in sections if s.get("id") == section), None)
-        if found is None:
-            raise ToolError(f"No section {section!r}; sections: "
-                            + ", ".join(str(s.get("id")) for s in sections))
-        wanted |= set(found.get("keys") or [])
-    out = {}
-    for key, value in data.items():
-        if wanted and key not in wanted:
-            continue
-        if _settings_secret(key):
-            value = _MASK if value else ""
-        elif not wanted and isinstance(value, str) and len(value) > _LONG:
-            value = value[:_LONG] + f"… ({len(value)} characters; ask with keys={key})"
-        out[key] = {"value": value, **(meta.get(key) or {})}
-    if section:
-        sections = [s for s in sections if s.get("id") == section]
-    return json.dumps({"settings": out, "sections": sections})
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def update_settings(ctx: Context, changes: dict) -> str:
-    """Change settings: `changes` is {key: value}, only the keys to change.
-
-    Unknown keys give a 400 and nothing is written; a bad value (a negative number, a
-    broken cron, an unknown provider) gives a 400. A member can change only the keys
-    whose `editable` is true in `get_settings` (its own sections); any other key gives a
-    403 and nothing is written. To keep a secret as it is, leave it out (sending the
-    "••••••" placeholder also keeps it). An empty string clears a value. Read the keys
-    of a section with `get_settings(section=...)` first.
-    """
-    if not changes:
-        raise ToolError("Give at least one key in changes")
-    return await _request(ctx, "PATCH", "/api/settings", body=changes)
-
-
-@_read_tool
-async def get_setting_defaults(ctx: Context, keys: Optional[str] = None) -> str:
-    """The default value of each setting (prompts included), for a reset to default.
-
-    `keys` is a comma-separated list; without it, values longer than 300 characters
-    are cut.
-    """
-    data = json.loads(await _get(ctx, "/api/settings/defaults"))
-    wanted = {k.strip() for k in (keys or "").split(",") if k.strip()}
-    if wanted:
-        return json.dumps({k: v for k, v in data.items() if k in wanted})
-    return json.dumps({k: (v[:_LONG] + "…" if isinstance(v, str) and len(v) > _LONG else v)
-                       for k, v in data.items()})
-
-
-@_read_tool
-async def list_llm_models(ctx: Context, provider: str = "openrouter") -> str:
-    """The models a provider serves now (cached about 1 hour), for the model settings.
-
-    `provider`: `openrouter` (needs no key), `openai`, `claude_api`, `claude_code`,
-    `antigravity_cli` and the others in the Models section. A provider whose key is not
-    set gives a 400.
-    """
-    return await _get(ctx, "/api/llm/models", provider=provider)
-
-
-@_read_tool
-async def list_llm_efforts(ctx: Context) -> str:
-    """The reasoning-effort values each provider takes ({efforts: {provider: [...]}})."""
-    return await _get(ctx, "/api/llm/efforts")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
-async def refresh_llm_models(ctx: Context) -> str:
-    """Sync the model list of the subscription CLIs this account uses (the daily sync does
-    the same). 403 for a member that uses the owner's Models section; 409 while a sync runs."""
-    return await _request(ctx, "POST", "/api/llm/models/refresh")
-
-
-@_tool(readOnlyHint=True, openWorldHint=True)
-async def check_apify(ctx: Context) -> str:
-    """Check that the stored Apify key works, without a paid run: {ok, username}.
-    A 400 names what Apify said about the key."""
-    return await _request(ctx, "POST", "/api/settings/apify/check")
-
-
-@_read_tool
-async def gmail_status(ctx: Context) -> str:
-    """Whether this account has connected Gmail (used for reply tracking and outreach)."""
-    return await _get(ctx, "/api/gmail/status")
-
-
-@_read_tool
-async def credentials_status(ctx: Context) -> str:
-    """Which CLI runner logins (Codex, Antigravity) this account has stored; no secrets."""
-    return await _get(ctx, "/api/credentials")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def telegram_link_code(ctx: Context) -> str:
-    """A 6-digit code, valid 10 minutes, that links a Telegram chat to this account: send
-    `/start <code>` (or just the code) to the bot named in the reply."""
-    return await _request(ctx, "POST", "/api/telegram/link-code")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
-async def telegram_test(ctx: Context) -> str:
-    """Send a test message to this account's Telegram chat. The reply has `run_id`; a
-    failure shows in `get_run`."""
-    return await _request(ctx, "POST", "/api/telegram/test")
-
-
-# ── Persona ──────────────────────────────────────────────────────────────────
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def add_qa_entry(ctx: Context, question: str, answer: str) -> str:
-    """Add one question and answer to the Persona's Q&A bank (the answers the browser
-    extension fills into application forms). Reply: {count}."""
-    return await _post(ctx, "/api/persona/qa-bank", question=question, answer=answer)
-
-
-# ── Searches and companies: setup helpers ────────────────────────────────────
-
-@_read_tool
-async def list_apify_boards(ctx: Context) -> str:
-    """The job boards an Apify search can use (`value` goes in the search's board field),
-    with the price per 1,000 results and the cap of a test run."""
-    return await _get(ctx, "/api/searches/apify-boards")
-
-
-@_read_tool
-async def list_search_countries(ctx: Context) -> str:
-    """The countries a keyword (Indeed) search accepts: [{value, label}]."""
-    return await _get(ctx, "/api/searches/countries")
-
-
-@_read_tool
-async def list_search_clone_sources(ctx: Context) -> str:
-    """Other accounts' searches that this account can copy with `clone_search`:
-    {accounts: [{id, name, items: [{id, name, search_mode, ...}]}]}."""
-    return await _get(ctx, "/api/searches/clone-sources")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def clone_search(ctx: Context, source_id: str) -> str:
-    """Copy one search of another account (an item id from `list_search_clone_sources`)
-    into this account; it runs at the next scrape. A name clash gets " (copy)"."""
-    return await _post(ctx, "/api/searches/clone", source_id=source_id)
-
-
-@_read_tool
-async def list_company_clone_sources(ctx: Context) -> str:
-    """Other accounts' companies that this account can copy with `clone_company`
-    (`exists` marks a name this account already has)."""
-    return await _get(ctx, "/api/companies/clone-sources")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-async def clone_company(ctx: Context, source_id: str) -> str:
-    """Copy one company of another account (an item id from
-    `list_company_clone_sources`) into this account: its scrape settings only, no jobs or
-    notes. A name this account already has gives a 409."""
-    return await _post(ctx, "/api/companies/clone", source_id=source_id)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
-async def test_search(ctx: Context, search_id: str) -> str:
-    """Try a search without saving jobs. Keyword searches answer with the results; other
-    modes answer {run_id}: read the results with `get_search_test_result`. An Apify test
-    is a paid run (small cap; see `list_apify_boards`)."""
-    return await _request(ctx, "POST", f"/api/searches/{search_id}/test")
-
-
-@_read_tool
-async def get_search_test_result(ctx: Context, run_id: str) -> str:
-    """The result of a background `test_search`; {status: "running"} until it ends."""
-    return await _get(ctx, f"/api/searches/test-result/{run_id}")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
-async def test_company_scrape(ctx: Context, company_id: str) -> str:
-    """Scrape one company's career pages now and show what it finds, without saving
-    anything. Can take a minute."""
-    return await _request(ctx, "POST", f"/api/companies/{company_id}/test-scrape")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
-async def import_yc_companies(ctx: Context, limit: int = 30, activate: bool = False) -> str:
-    """Add up to `limit` (1-100) hiring Y Combinator startups that have a public job board
-    to this account's companies, paused unless `activate`. Runs in the background: the
-    reply has `run_id` for `get_run`."""
-    return await _request(ctx, "POST", "/api/companies/import-yc",
-                          params={"limit": limit, "activate": activate})
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def bulk_activate_companies(ctx: Context, active: bool,
-                                  tiers: Optional[list[str]] = None) -> str:
-    """Turn the scrapes of many companies on (`active=true`) or off. `tiers` limits it to
-    those tiers (numbers as text, `none` = no tier); without it, every company. Reply:
-    {updated, active}."""
-    return await _post(ctx, "/api/companies/bulk-activate", active=active, tiers=tiers)
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
-async def run_all_scrapes(ctx: Context) -> str:
-    """Run every active search and company scrape of this account now, then score the new
-    jobs. Reply: {run_id}; follow it with `get_run` or `list_active_runs`."""
-    return await _request(ctx, "POST", "/api/scrape/run-all")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
-async def backfill_descriptions(ctx: Context) -> str:
-    """Fetch the description of each new, saved or applied job that has none. Reply:
-    {run_id}."""
-    return await _request(ctx, "POST", "/api/jobs/backfill-descriptions")
-
-
-# ── Applications ─────────────────────────────────────────────────────────────
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
-async def bulk_update_applications(ctx: Context, application_ids: list[str],
-                                   status: Literal["applied", "interview", "offer", "rejected"]) -> str:
-    """Move many applications to one `status`. Rows already in it are skipped. Reply:
-    {updated, skipped, not_found}."""
-    return await _post(ctx, "/api/applications/bulk-update", ids=application_ids, status=status)
-
-
-# ── Hiring posts (the Emails screen) ─────────────────────────────────────────
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
-async def acknowledge_source_warning(ctx: Context, kind: Literal["search", "company"], source_id: str) -> str:
-    """Mute the current scrape warning of one search or company (it stops counting in
-    `list_failing_sources` until a newer scrape warns again)."""
-    path = "searches" if kind == "search" else "companies"
-    return await _request(ctx, "POST", f"/api/{path}/{source_id}/acknowledge")
-
-
-@_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
-async def auto_create_companies_from_jobs(ctx: Context) -> str:
-    """Add every employer of the account's jobs that has no company yet, as an inactive
-    company (turn its scrapes on with `update_company` or `bulk_activate_companies`)."""
-    return await _request(ctx, "POST", "/api/companies/auto-create-from-jobs")
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def bulk_delete_applications(ctx: Context, application_ids: list[str]) -> str:
-    """Delete many applications at once, as `delete_application` does one: each job goes
-    back to `saved` and the interviews go with it. There is no undo."""
-    return await _post(ctx, "/api/applications/bulk-delete", ids=application_ids)
-
-
-@_tool(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
-async def delete_hiring_post(ctx: Context, post_id: str) -> str:
-    """Delete one hiring post. There is no undo."""
-    return await _request(ctx, "DELETE", f"/api/hiring-posts/{post_id}")
-
-
-# ── The connector's tools (backend/connector/tools.py) ───────────────────────
-# Short rows over the job search for agents (overview, leads, asks, Muse's queue, ...). They
-# keep their own JSON schemas and run in the connector's REST route, sent in-process like
-# every other tool here, so the middleware checks the caller the same way.
-
-class _ConnectorTool(_SdkTool):
-    """One connector tool: the schema is the connector's; a call is sent to
-    /api/connector/tools/<name> (GET for a read tool, POST for a write tool)."""
-    write: bool = False
+        raise ops.ToolError("This connection can only read. Connect again and tick "
+                        "\"Also let it make changes\" to use this.")
+
+
+class _Caller:
+    """Sends one op's REST request on this backend as the caller of the MCP tool."""
+
+    def __init__(self, ctx: Context):
+        sent = ctx.headers or {}
+        self.headers = {name: sent[name] for name in _FORWARDED if sent.get(name)}
+        if _bearer_of(ctx):
+            # A connector token (claude.ai): it opens this in-process call only with the
+            # per-process secret, never the REST API from outside (main._connector_bearer_auth).
+            from backend.connector import tokens
+            self.headers["authorization"] = sent["authorization"]
+            self.headers[tokens.INTERNAL_HEADER] = tokens.INTERNAL_KEY
+        # The dashboard address as this request saw it, for links; "" when not known.
+        host = sent.get("x-forwarded-host") or sent.get("host")
+        self.origin = f"{sent.get('x-forwarded-proto') or 'http'}://{host}" if host else ""
+
+    async def __call__(self, method: str, path: str, *, params=None, body=None) -> httpx.Response:
+        from backend.main import app  # at call time: backend.main imports this module
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://jobnavigator") as client:
+            return await client.request(method, path, params=params, json=body, headers=self.headers)
+
+
+async def _log_call(tool: str, agent, names: list, errors: int, chars: int, started: float) -> None:
+    """One activity row per MCP call: which ops ran, and what the reply cost."""
+    from fastapi.concurrency import run_in_threadpool
+    from backend.activity import log_activity
+    details = {"agent": agent, "ops": names, "errors": errors, "chars_out": chars,
+               "ms": round((time.monotonic() - started) * 1000)}
+    message = f"{tool}: {', '.join(map(str, names))}" + (f" ({errors} failed)" if errors else "")
+    await run_in_threadpool(log_activity, "mcp", message[:500], None, details)
+
+
+class _Tool(_SdkTool):
+    """`read`, `execute` or an op under its own name. The arguments arrive as the client sent them."""
 
     async def run(self, arguments, context, convert_result=False):
+        arguments, started = arguments or {}, time.monotonic()
+        agent = arguments.get("agent") if isinstance(arguments.get("agent"), str) else None
+        names, errors, text = [self.name], 1, ""
         try:
-            if self.write:
-                await _require_write(context)
-            text = await _connector_call(context, self.name, arguments, self.write)
-        except ToolError:
-            raise
+            if self.name in ("read", "execute"):
+                done = await ops.run_batch(_Caller(context), arguments.get("calls"), write=self.name == "execute",
+                                           agent=agent, may_write=lambda: _require_write(context))
+                names, errors = [row["op"] for row in done], sum("error" in row for row in done)
+                text = json.dumps(done, ensure_ascii=False, separators=(",", ":"))
+            else:
+                op = ops.find(self.name)
+                if op.write:
+                    await _require_write(context)
+                text, errors = await ops.run_op(_Caller(context), op, arguments), 0
+        except ops.ToolError as exc:
+            text = str(exc)
+            raise ToolError(text) from exc
         except Exception as exc:
             raise UnexpectedToolError(f"Error executing tool {self.name}") from exc
+        finally:
+            await _log_call(self.name, agent, names, errors, len(text), started)
         return self.fn_metadata.convert_result(text) if convert_result else text
 
 
-async def _connector_call(ctx: Context, name: str, arguments: dict, write: bool) -> str:
-    path = f"/api/connector/tools/{name}"
-    if write:
-        resp = await _send(ctx, "POST", path, body=arguments or {})
-    else:
-        resp = await _send(ctx, "GET", path, params={"arguments": json.dumps(arguments or {})})
-    if resp.status_code >= 400:
-        try:
-            detail = resp.json().get("detail")
-        except ValueError:
-            detail = None
-        raise ToolError(detail if isinstance(detail, str)
-                        else f"{name} returned {resp.status_code}: {resp.text[:_ERROR_CHARS]}")
-    return resp.text
-
-
-async def _connector_placeholder(ctx: Context) -> str:
-    """Never called: _ConnectorTool.run sends the call. It gives the SDK its call plumbing."""
+async def _placeholder(ctx: Context) -> str:
+    """Never called: _Tool.run does the work. It gives the SDK its call plumbing."""
     raise ToolError("not callable")
 
 
-def _add_connector_tools() -> None:
-    template = _SdkTool.from_function(_connector_placeholder, name="connector_tool", structured_output=False)
+def _register() -> None:
+    # structured_output=False: the reply is JSON text, sent one time.
+    template = _SdkTool.from_function(_placeholder, name="placeholder", structured_output=False)
     registered = server._tool_manager._tools   # the SDK takes a function only; these have a JSON schema
-    for t in connector_tools.TOOLS:
-        if t.name in registered:
-            raise RuntimeError(f"Two MCP tools are named {t.name}")
-        registered[t.name] = _ConnectorTool(
-            fn=template.fn, name=t.name, title=t.title or None, description=t.description,
-            parameters=t.schema, fn_metadata=template.fn_metadata, is_async=True,
-            context_kwarg=template.context_kwarg, annotations=ToolAnnotations(**connector_tools.annotations(t)),
-            write=t.write)
+
+    def add(name, description, schema, write):
+        registered[name] = _Tool(
+            fn=template.fn, name=name, description=description, parameters=schema,
+            fn_metadata=template.fn_metadata, is_async=True, context_kwarg=template.context_kwarg,
+            annotations=ToolAnnotations(readOnlyHint=not write, destructiveHint=False,
+                                        idempotentHint=not write, openWorldHint=write))
+
+    read_text, execute_text = ops.descriptions()
+    add("read", read_text, ops.READ_SCHEMA, False)
+    add("execute", execute_text, ops.EXECUTE_SCHEMA, True)
+    for op in (*ops.OPS.values(), *ops.ALIASES.values()):
+        add(op.name, op.description, op.schema, op.write)
 
 
-_add_connector_tools()
+_register()
 
 
 # ── ASGI endpoint ────────────────────────────────────────────────────────────

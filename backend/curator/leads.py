@@ -10,7 +10,7 @@ from typing import Optional
 
 from sqlalchemy import func
 
-from backend.curator import audience, followups, invites
+from backend.curator import audience, followups, history, invites, quarantine
 from backend.models.db import Contact, Job, utcnow
 from backend.tz import local_today
 
@@ -73,7 +73,7 @@ def find_lead(db, linkedin_url=None, email=None, name=None, company=None) -> Opt
 
 def log_lead(db, data: dict, default_source: str = "api") -> tuple[Contact, bool]:
     """Add the person in `data`, or update the row they already have. Returns (lead, created).
-    Does not commit.
+    A quarantined profile is refused (curator/quarantine.py). Does not commit.
 
     Keys: name (required), company, title, linkedin_url, email, location,
     role (founder | hiring_manager | recruiter | engineer), kind (LEAD_KINDS),
@@ -120,7 +120,11 @@ def log_lead(db, data: dict, default_source: str = "api") -> tuple[Contact, bool
     source = f"agent:{agent[:40]}" if agent else default_source
 
     lead = find_lead(db, url, email, name, company)
+    blocked = quarantine.block_of(db, urls=(url, lead.linkedin_url if lead is not None else None), emails=(email,))
+    if blocked is not None:
+        raise LeadError(quarantine.refusal(blocked))
     created = lead is None
+    before = None if created else history.lead_state(lead)
     if created:
         lead = Contact(name=name, status="new", found_on=local_today(), source=source,
                        purpose="job" if job is not None else "network")
@@ -154,4 +158,5 @@ def log_lead(db, data: dict, default_source: str = "api") -> tuple[Contact, bool
                 lead.next_action_at = None
     if next_action_at is not None:
         lead.next_action_at = next_action_at
+    history.log_lead_change(db, lead, before, agent)
     return lead, created

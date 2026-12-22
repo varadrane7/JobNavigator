@@ -1,146 +1,159 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState } from 'react'
 import api from '../api'
 import { useToasts, ToastStack } from '../Toast'
-import { Button, Card, HeaderRow, Helper, Link, Mono, PageTitle, Select, Tag, Notice, Spinner } from '../ui'
-import { agoShort } from '../time'
+import { Button, Card, HeaderRow, Helper, Link, PageTitle, Tag } from '../ui'
+import { useLoad, ListState, Tabs, History, NeedsYou, useApprovals, listOf, dayLabel } from '../outreach'
+import { agoShort, tzDateKey } from '../time'
 import '../theme.css'
 
-// Emails: fresh LinkedIn "we're hiring" posts, to answer with a short email to the poster.
-// JobNavigator does not find these posts or summarise them: an outside agent sends each one in
-// (POST /api/hiring-posts, or the connector's add_hiring_post; docs/HIRING_POSTS.md) and this
-// screen shows the post's text and the agent's summary. The target is a post under a day old
-// with under 100 likes; posts outside that are kept and flagged, never hidden.
+// Emails: what Duet (the email agent) keeps track of, and what of it needs Varad. Threads come from
+// /emails/threads (logged by the agent), sent mail from /emails/sent, open applications from /applications.
 
-const TABS = [['new', 'To email'], ['emailed', 'Emailed'], ['skipped', 'Skipped'], ['', 'All']]
-const STATUS = [['new', 'New'], ['emailed', 'Emailed'], ['skipped', 'Skipped']]
-const CLIP = 360
+const CATEGORY = { interview: 'good', offer: 'good', recruiter: 'accent', rejection: 'bad' }
+const FIRST = { needs_reply: 0, needs_varad: 0 }
+const INBOX = new Set(['needs_reply', 'needs_varad', 'fyi'])
+const OPEN_APPS = new Set(['applied', 'interview', 'offer'])
 
-const copy = async (text, push, what) => {
-  try { await navigator.clipboard.writeText(text); push({ kind: 'success', msg: `${what} copied` }) }
-  catch { push({ kind: 'error', msg: 'Clipboard unavailable' }) }
-}
+const inDays = (n) => tzDateKey(new Date(Date.now() + n * 86400000))
+const dueTone = (day) => (day && day <= tzDateKey() ? 'warn' : 'neutral')
 
-export function ageTag(p, maxHours = 24) {
-  const age = p.checks?.age_hours
-  if (age == null) return ['Age unknown', 'neutral', 'The agent did not send when the post went up']
-  const label = `${agoShort(p.posted_at)} old`
-  return age < maxHours ? [label, 'good', 'Under a day old'] : [label, 'warn', `Older than ${maxHours} hours`]
-}
-
-export function likesTag(p, maxLikes = 100) {
-  if (p.likes == null) return null
-  const label = `${p.likes} like${p.likes === 1 ? '' : 's'}`
-  return p.likes < maxLikes ? [label, 'good', `Under ${maxLikes} likes`] : [label, 'warn', `${maxLikes} likes or more: crowded already`]
-}
-
-export function PostCard({ p, limits, onStatus, onDelete, push }) {
-  const [open, setOpen] = useState(false)
-  const long = (p.text || '').length > CLIP
-  const shown = open || !long ? p.text : `${p.text.slice(0, CLIP).trimEnd()}…`
-  const [ageLabel, ageTone, ageWhy] = ageTag(p, limits?.max_age_hours)
-  const likes = likesTag(p, limits?.max_likes)
-  const done = p.status !== 'new'
+function ThreadRow({ t, onPatch }) {
+  const company = t.company || t.job?.company
   return (
-    <Card style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '12px 14px', opacity: done ? 0.65 : 1 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
-        <div style={{ minWidth: 0, flex: '1 1 240px', display: 'flex', flexDirection: 'column' }}>
-          {p.author_url
-            ? <Link href={p.author_url} target="_blank" rel="noreferrer">{p.author_name || 'Poster'}</Link>
-            : <span style={{ fontWeight: 600 }}>{p.author_name || 'Unknown poster'}</span>}
-          <Helper size="xs" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={p.author_title || ''}>
-            {[p.author_title, p.company, p.location].filter(Boolean).join(' · ')}
-          </Helper>
-        </div>
-        <Tag tone={ageTone} title={ageWhy}>{ageLabel}</Tag>
-        {likes && <Tag tone={likes[1]} title={likes[2]}>{likes[0]}</Tag>}
-        {p.comments != null && <Tag tone="neutral">{p.comments} comment{p.comments === 1 ? '' : 's'}</Tag>}
-        {p.status === 'new' && <Button size="xs" variant="primary" onClick={() => onStatus(p, 'emailed')}>Emailed</Button>}
-        {p.status === 'new' && <Button size="xs" variant="ghost" onClick={() => onStatus(p, 'skipped')}>Skip</Button>}
-        <Select value={p.status} options={STATUS} onPick={(v) => onStatus(p, v)} width="110px" ariaLabel="Post status" />
+    <Card style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 14px', minWidth: 0 }}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <div style={{ flex: '1 1 220px', minWidth: 0, fontSize: 13, fontWeight: 600, overflowWrap: 'anywhere' }}>{t.subject || '(no subject)'}</div>
+        {t.state === 'needs_varad' && <Tag tone="warn">needs you</Tag>}
+        {t.state === 'needs_reply' && <Tag tone="accent">needs reply</Tag>}
+        {t.category && t.category !== 'other' && <Tag tone={CATEGORY[t.category] || 'neutral'}>{t.category}</Tag>}
+        {company && <Tag tone="neutral">{company}</Tag>}
+        {t.due_on && <Tag tone={dueTone(t.due_on)}>due {t.due_on}</Tag>}
       </div>
-      {p.roles?.length > 0 && (
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-          {p.roles.map((r) => <Tag key={r} tone="accent">{r}</Tag>)}
-        </div>
-      )}
-      {p.summary
-        ? <div style={{ fontSize: 'var(--t-13)', lineHeight: 1.45 }}><b>Summary:</b> {p.summary}</div>
-        : <Helper size="xs">No summary sent.</Helper>}
-      <div style={{ whiteSpace: 'pre-wrap', fontSize: 'var(--t-12)', lineHeight: 1.5, color: 'var(--muted)',
-        borderLeft: '2px solid var(--card-border)', paddingLeft: 10 }}>{shown}</div>
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-        {long && <Button size="xs" variant="ghost" onClick={() => setOpen((v) => !v)}>{open ? 'Less ▴' : 'Full post ▾'}</Button>}
-        <Button size="xs" variant="ghost" href={p.post_url} target="_blank" rel="noreferrer">Open post</Button>
-        {p.email
-          ? <><Mono size="xs">{p.email}</Mono><Button size="xs" variant="ghost" onClick={() => copy(p.email, push, 'Email')}>Copy email</Button></>
-          : <Helper size="xs">No email found</Helper>}
-        <Button size="xs" variant="ghost" onClick={() => copy(p.text, push, 'Post text')}>Copy text</Button>
-        <Button size="xs" variant="ghost" onClick={() => onDelete(p)} title="Remove this post from the list">Delete</Button>
-        <Helper size="xs" style={{ marginLeft: 'auto' }}>
-          added {agoShort(p.added_at)} ago{p.agent ? ` · by ${p.agent}` : ''}
-        </Helper>
+      <Helper size="xs">{[t.from_name || t.from_email, t.last_at && `${agoShort(t.last_at)} ago`].filter(Boolean).join(' · ')}</Helper>
+      {t.summary && <div style={{ fontSize: 'var(--t-12)', overflowWrap: 'anywhere' }}>{t.summary}</div>}
+      {t.next_step && <Helper size="xs"><b>Next:</b> {t.next_step}</Helper>}
+      <div style={{ display: 'flex', gap: 8 }}>
+        <Button size="xs" variant="primary" onClick={() => onPatch(t, { state: 'done' }, 'Done')}>Done</Button>
+        <Button size="xs" variant="ghost" title="Move to Waiting, due tomorrow" onClick={() => onPatch(t, { state: 'waiting', due_on: inDays(1) }, 'Snoozed until tomorrow')}>Snooze</Button>
       </div>
+    </Card>
+  )
+}
+
+function SentRow({ m, waiting }) {
+  return (
+    <Card style={{ display: 'flex', flexDirection: 'column', gap: 2, padding: '6px 12px', minWidth: 0 }}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <div style={{ flex: '1 1 220px', minWidth: 0, fontSize: 12.5, overflowWrap: 'anywhere' }}>{m.subject}</div>
+        {m.answered ? <Tag tone="good">answered</Tag> : <Tag tone="neutral">no answer yet</Tag>}
+        {waiting && m.follow_up_due && <Tag tone={dueTone(m.follow_up_due)}>follow up {m.follow_up_due}</Tag>}
+      </div>
+      <Helper size="xs">
+        {[`to ${(m.to || []).join(', ')}`, m.sent_at && `${agoShort(m.sent_at)} ago`,
+          m.company && `${m.company}${m.title ? ` · ${m.title}` : ''}`, m.lead && `lead: ${m.lead}`,
+          m.follow_ups_sent ? `${m.follow_ups_sent} follow-up${m.follow_ups_sent === 1 ? '' : 's'} sent` : null,
+          m.sent_copy === false && 'no copy in Sent folder'].filter(Boolean).join(' · ')}
+      </Helper>
+    </Card>
+  )
+}
+
+function AppRow({ a }) {
+  return (
+    <Card style={{ display: 'flex', flexDirection: 'column', gap: 2, padding: '8px 14px', minWidth: 0 }}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <div style={{ flex: '1 1 220px', minWidth: 0, fontSize: 13, overflowWrap: 'anywhere' }}>
+          <b>{a.company}</b> · {a.url ? <Link href={a.url} target="_blank" rel="noreferrer">{a.title}</Link> : a.title}
+        </div>
+        <Tag tone={a.status === 'applied' ? 'neutral' : 'good'}>{a.status}</Tag>
+        {a.next_action_date && <Tag tone={dueTone(a.next_action_date.slice(0, 10))}>due {a.next_action_date.slice(0, 10)}</Tag>}
+      </div>
+      {a.next_action && <Helper size="xs"><b>Next:</b> {a.next_action}</Helper>}
+      {a.last_email_received && <Helper size="xs">Employer wrote {agoShort(a.last_email_received)} ago{a.last_email_snippet ? `: ${a.last_email_snippet}` : ''}</Helper>}
     </Card>
   )
 }
 
 export default function Emails() {
   const { toasts, push, dismiss } = useToasts()
-  const [tab, setTab] = useState('new')
-  const [fresh, setFresh] = useState(false)
-  const [data, setData] = useState(null)
-  const [err, setErr] = useState(null)
+  const [tab, setTab] = useState('inbox')
+  const threads = useLoad('/emails/threads', null, 'Could not load the email threads')
+  const sent = useLoad('/emails/sent', { days: 30 }, 'Could not load sent emails')
+  const apps = useLoad('/applications', { limit: 2000 }, 'Could not load applications')
+  const approvals = useApprovals(push, sent.reload)
 
-  const load = useCallback(() => {
-    setErr(null)
-    const params = { limit: 200, ...(tab ? { status: tab } : {}), ...(fresh ? { fresh: true } : {}) }
-    api.get('/hiring-posts', { params })
-      .then(({ data: d }) => setData(d))
-      .catch((e) => setErr(e?.response?.data?.detail || 'Could not load posts'))
-  }, [tab, fresh])
-  useEffect(() => { load() }, [load])
-
-  const setStatus = async (p, status) => {
+  const patch = async (t, body, msg) => {
     try {
-      const { data: row } = await api.patch(`/hiring-posts/${p.id}`, { status })
-      setData((d) => ({
-        ...d,
-        counts: { ...d.counts, [p.status]: (d.counts[p.status] || 1) - 1, [status]: (d.counts[status] || 0) + 1 },
-        posts: tab && tab !== status ? d.posts.filter((x) => x.id !== p.id) : d.posts.map((x) => (x.id === p.id ? row : x)),
-      }))
-    } catch { push({ kind: 'error', msg: 'Could not update' }) }
-  }
-  const remove = async (p) => {
-    try {
-      await api.delete(`/hiring-posts/${p.id}`)
-      setData((d) => ({ ...d, counts: { ...d.counts, [p.status]: Math.max(0, (d.counts[p.status] || 1) - 1) },
-        posts: d.posts.filter((x) => x.id !== p.id) }))
-    } catch { push({ kind: 'error', msg: 'Could not delete' }) }
+      await api.patch(`/emails/threads/${t.id}`, body)
+      threads.setData((d) => listOf(d, 'threads').map((x) => (x.id === t.id ? { ...x, ...body } : x)))
+      push({ kind: 'success', msg })
+    } catch (e) { push({ kind: 'error', msg: e?.response?.data?.detail || 'Could not update the thread' }) }
   }
 
-  const counts = data?.counts || {}
-  const options = TABS.map(([k, l]) => [k, k ? `${l} · ${counts[k] ?? 0}` : l])
+  const all = listOf(threads.data, 'threads')
+  const inbox = all.filter((t) => INBOX.has(t.state))
+    .sort((a, b) => (FIRST[a.state] ?? 1) - (FIRST[b.state] ?? 1) || String(b.last_at || '').localeCompare(String(a.last_at || '')))
+  const waitingThreads = all.filter((t) => t.state === 'waiting')
+    .sort((a, b) => String(a.due_on || '9999').localeCompare(String(b.due_on || '9999')))
+  const sentRows = listOf(sent.data, 'sent', 'emails')
+  const unanswered = sentRows.filter((m) => !m.answered)
+    .sort((a, b) => String(a.follow_up_due || '9999').localeCompare(String(b.follow_up_due || '9999')))
+  const byDay = {}
+  for (const m of sentRows) {
+    const day = m.sent_at ? tzDateKey(new Date(m.sent_at)) : ''
+    ;(byDay[day] ||= []).push(m)
+  }
+  // open applications with a next step due within a week, or an employer email in the last two
+  const openApps = listOf(apps.data, 'applications').filter((a) => OPEN_APPS.has(a.status) && (
+    (a.next_action_date && a.next_action_date.slice(0, 10) <= inDays(7))
+    || (a.last_email_received && Date.now() - new Date(a.last_email_received).getTime() < 14 * 86400000)))
+    .sort((a, b) => String(a.next_action_date || '9999').localeCompare(String(b.next_action_date || '9999')))
+
+  const n = (load, count) => (load.data == null ? null : count)
+  const tabs = [
+    ['inbox', 'Inbox', n(threads, inbox.length)],
+    ['waiting', 'Waiting', n(threads, waitingThreads.length + unanswered.length)],
+    ['sent', 'Sent', n(sent, sentRows.length)],
+    ['applications', 'Applications', n(apps, openApps.length)],
+    ['history', 'History'],
+  ]
+
   return (
     <div style={{ position: 'relative', flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <HeaderRow as="header" variant="screen" align="flex-end" style={{ gap: 18, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
           <PageTitle>Emails</PageTitle>
-          <Helper>Fresh “we're hiring” posts. Email the poster directly, under five lines, before the post fills up. Do not DM or fill the form.</Helper>
+          <Helper>Duet keeps track of your mail. Approve what goes out; nothing is sent until you tap Send.</Helper>
         </div>
       </HeaderRow>
-      <div style={{ display: 'flex', gap: 12, alignItems: 'center', padding: '10px 30px 0', flexWrap: 'wrap' }}>
-        <Select value={tab} options={options} onPick={setTab} width="170px" ariaLabel="Which posts" />
-        <Select value={fresh ? 'fresh' : 'any'} options={[['any', 'Any age'], ['fresh', 'Under a day old']]}
-          onPick={(v) => setFresh(v === 'fresh')} width="160px" ariaLabel="Post age" />
-        {data && <Helper size="xs">{data.total} post{data.total === 1 ? '' : 's'}</Helper>}
-      </div>
-      <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '12px 30px 40px', display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 1000 }}>
-        {err && <Notice tone="bad">{err}</Notice>}
-        {!data && !err && <Spinner />}
-        {data && data.posts.length === 0 && (
-          <Helper>No posts here yet. An agent adds them through the API (POST /api/hiring-posts) or the connector tool add_hiring_post.</Helper>
-        )}
-        {data?.posts.map((p) => <PostCard key={p.id} p={p} limits={data.limits} onStatus={setStatus} onDelete={remove} push={push} />)}
+      <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '12px clamp(12px, 4vw, 30px) 40px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 1000 }}>
+          <NeedsYou group="emails" approvals={approvals} push={push} />
+          <Tabs tabs={tabs} value={tab} onChange={setTab} ariaLabel="Email lists" />
+          {tab === 'inbox' && <>
+            <ListState data={threads.data} error={threads.error} count={inbox.length} empty="Inbox is clear." />
+            {inbox.map((t) => <ThreadRow key={t.id} t={t} onPatch={patch} />)}
+          </>}
+          {tab === 'waiting' && <>
+            <ListState data={threads.data} error={threads.error || sent.error} count={waitingThreads.length + unanswered.length} empty="Nothing waiting on an answer." />
+            {waitingThreads.map((t) => <ThreadRow key={t.id} t={t} onPatch={patch} />)}
+            {unanswered.map((m) => <SentRow key={m.id} m={m} waiting />)}
+          </>}
+          {tab === 'sent' && <>
+            <ListState data={sent.data} error={sent.error} count={sentRows.length} empty="No emails sent in the last 30 days." />
+            {Object.keys(byDay).sort().reverse().map((day) => (
+              <section key={day} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <Helper>{dayLabel(day)} · {byDay[day].length}</Helper>
+                {byDay[day].map((m) => <SentRow key={m.id} m={m} />)}
+              </section>
+            ))}
+          </>}
+          {tab === 'applications' && <>
+            <ListState data={apps.data} error={apps.error} count={openApps.length} empty="No application needs a step right now." />
+            {openApps.map((a) => <AppRow key={a.id} a={a} />)}
+          </>}
+          {tab === 'history' && <History lane="email" />}
+        </div>
       </div>
       <ToastStack toasts={toasts} onClose={dismiss} />
     </div>

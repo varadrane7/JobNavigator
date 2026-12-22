@@ -817,6 +817,16 @@ def run_migrations(db):
         "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS prompt TEXT",
         "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS tg_chat_id VARCHAR(32)",
         "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS tg_message_id BIGINT",
+        # emails drafted for a hiring post or as a reply in a tracked thread (curator/email_drafts.py); the
+        # email_threads and quarantine tables themselves are made by create_all()
+        "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS hiring_post_id UUID REFERENCES hiring_posts(id) ON DELETE SET NULL",
+        "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS resume_id UUID REFERENCES resumes(id) ON DELETE SET NULL",
+        "ALTER TABLE action_items ADD COLUMN IF NOT EXISTS email_thread_id UUID REFERENCES email_threads(id) ON DELETE SET NULL",
+        "ALTER TABLE hiring_posts ADD COLUMN IF NOT EXISTS resume_id UUID REFERENCES resumes(id) ON DELETE SET NULL",
+        "ALTER TABLE hiring_posts ADD COLUMN IF NOT EXISTS job_id UUID REFERENCES jobs(id) ON DELETE SET NULL",
+        "ALTER TABLE hiring_posts ADD COLUMN IF NOT EXISTS author_degree INTEGER",
+        # application follow-ups are the outreach agent's work now: it finds the person, the user never does
+        "UPDATE action_items SET owner = 'muse' WHERE kind = 'app_follow_up' AND owner = 'varad' AND status <> 'done'",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS fit_summary",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS fit_strengths",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS fit_gaps",

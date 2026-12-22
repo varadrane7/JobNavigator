@@ -905,21 +905,56 @@ async def pick_tailor_resume(body: dict, db: Session = Depends(get_db)):
     Core skills line from JD terms in the skills inventory, trims to the base résumé's page count,
     and stores a coverage report under json_data["_tailor_report"]. No model-written text."""
     from backend.analyzer import pick_tailor as pt
-    from backend.analyzer.model_json import ModelReplyError
     base_resume_id, job_id = body.get("base_resume_id"), body.get("job_id")
+    if not job_id and (body.get("post_id") or body.get("text")):
+        return _start_freeform_tailor(db, body)
     if not base_resume_id or not job_id:
         raise HTTPException(400, "base_resume_id and job_id are required")
     base = get_owned_or_404(db, Resume, base_resume_id, "Base resume not found")
     job = get_owned_or_404(db, Job, job_id)
+    if not pt.wording_index(_account_persona(db).resume_bank or {}):
+        raise HTTPException(400, NO_BANK)
+    jd = await _resolve_generation_jd(job, db)
+    job_name = f"{job.company} — {job.title}" if job.company else job.title or ""
+    copy, report = await build_tailored_copy(db, base, jd, job.title, job_name, job=job, company=job.company)
+    return {**_resume_to_dict(copy, include_json_data=True), "report": report,
+            "report_markdown": pt.report_markdown(report, job_name)}
+
+
+NO_BANK = "The persona has no point bank (persona.resume_bank) to pick from"
+
+
+def _start_freeform_tailor(db: Session, body: dict) -> dict:
+    """Pick-tailor for a hiring post ({post_id}) or a pasted job description ({text, label}), with an optional
+    base_resume_id: the copy that already exists ({state: "ready", resume_id, name}) or the background run that
+    makes it ({state: "making", run_id})."""
+    from backend.curator import post_resume
+    from backend.models.db import HiringPost
+    base = (get_owned_or_404(db, Resume, body["base_resume_id"], "Base resume not found")
+            if body.get("base_resume_id") else None)
+    post = get_owned_or_404(db, HiringPost, body["post_id"], "No such post") if body.get("post_id") else None
+    try:
+        return post_resume.start(db, post=post, text=body.get("text"), label=body.get("label"), base=base)
+    except post_resume.ResumeError as e:
+        raise HTTPException(422, str(e))
+
+
+async def build_tailored_copy(db, base: Resume, jd: str, title: Optional[str], label: str, job: Optional[Job] = None,
+                              company: Optional[str] = None, context: Optional[dict] = None) -> tuple:
+    """(copy, report): the pick-only tailored copy of `base` for a job description, named "<base> → <label>" and
+    linked to `job` when there is one. `context` is stored as json_data["_tailor_context"] for a copy without a job
+    (what it was made for: its download name and its score read it). Commits. HTTPException on failure."""
+    from types import SimpleNamespace
+    from backend.analyzer import pick_tailor as pt
+    from backend.analyzer.model_json import ModelReplyError
     bank = _account_persona(db).resume_bank or {}
     if not pt.wording_index(bank):
-        raise HTTPException(400, "The persona has no point bank (persona.resume_bank) to pick from")
-    jd = await _resolve_generation_jd(job, db)
-    if not jd.strip():
+        raise HTTPException(400, NO_BANK)
+    if not (jd or "").strip():
         raise HTTPException(400, "This job has no description to tailor against")
     base_json = base.json_data or {}
     try:
-        picks, call = await pt.pick(bank, base.name, base_json, job.title, job.company, jd)
+        picks, call = await pt.pick(bank, base.name, base_json, title, company, jd)
     except ModelReplyError as e:
         raise HTTPException(503, str(e))
     except Exception as e:  # provider down or signed out: say so instead of a bare 500
@@ -941,16 +976,19 @@ async def pick_tailor_resume(body: dict, db: Session = Depends(get_db)):
         logger.warning(f"pick-tailor page fill skipped: {e}")
 
     report = pt.build_report(jd, picks, used, tailored, bank, base_json, call)
-    report["scores"] = await _score_base_and_tailored(job, jd, base_json, tailored)
+    # the scorer reads only the id, company and title, so a stand-in does for a copy without a job
+    report["scores"] = await _score_base_and_tailored(
+        job if job is not None else SimpleNamespace(id=None, company=company, title=title), jd, base_json, tailored)
     tailored["_tailor_report"] = report
-    job_name = f"{job.company} — {job.title}" if job.company else job.title or ""
-    copy = Resume(name=f"{base.name} → {job_name}", is_base=False, parent_id=base.id, job_id=job.id,
+    if context:
+        tailored["_tailor_context"] = context
+    copy = Resume(name=f"{base.name} → {label}", is_base=False, parent_id=base.id,
+                  job_id=job.id if job is not None else None,
                   template=base.template, page_format=base.page_format, json_data=tailored)
     db.add(copy)
     db.commit()
     db.refresh(copy)
-    return {**_resume_to_dict(copy, include_json_data=True), "report": report,
-            "report_markdown": pt.report_markdown(report, job_name)}
+    return copy, report
 
 
 def _persist_job_description(job_id, description: str) -> None:
@@ -1260,7 +1298,8 @@ def export_tex(resume_id: str, format: Optional[str] = None, db: Session = Depen
 def _resume_download_name(db: Session, resume: "Resume") -> str:
     """A download's filename without the extension, shared by /pdf and /docx:
     {Name}_{Type}_Resume for a base résumé (Type is its name), {Name}_Resume_{Company} for a
-    copy tailored to a job ({Name}_Resume when the job has no company), {Name}_Resume for a
+    copy tailored to a job ({Name}_Resume when the job has no company) or to a hiring post
+    (its company, else the poster's name: the label in _tailor_context), {Name}_Resume for a
     base résumé called General. No job number and no base name on a copy: the file goes to
     an employer, and a numbered or "General" file says it is one of many."""
     header_name = (_header_name(resume.json_data) or "Resume").replace(" ", "")
@@ -1268,7 +1307,9 @@ def _resume_download_name(db: Session, resume: "Resume") -> str:
     is_copy = not resume.is_base and (resume.job_id or " → " in (resume.name or ""))
     if is_copy:
         job = db.get(Job, resume.job_id) if resume.job_id else None
-        company = "".join(w[:1].upper() + w[1:] for w in re.findall(r"\w+", (job.company if job else "") or ""))
+        made_for = (resume.json_data or {}).get("_tailor_context") or {}
+        label = job.company if job else ("" if resume.job_id else made_for.get("label"))
+        company = "".join(w[:1].upper() + w[1:] for w in re.findall(r"\w+", label or ""))
         name = f"{header_name}_Resume_{company}" if company else f"{header_name}_Resume"
     elif base_name.lower() in _PLAIN_RESUME_NAMES:
         name = f"{header_name}_Resume"

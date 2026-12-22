@@ -87,6 +87,8 @@ PARAM_MODELS = {
     "contact_id": "contact",
     "post_id": "hiring_post",
     "action_id": "action_item",
+    "thread_id": "email_thread",
+    "quarantine_id": "quarantine",
 }
 PLURAL_PARAMS = {"job_ids": "job", "resume_ids": "resume", "company_ids": "company",
                  "search_ids": "search", "app_ids": "application",
@@ -103,7 +105,7 @@ TOOL_ROUTES = {("GET", "/api/connector/tools/{name}"): False,
                ("POST", "/api/connector/tools/{name}"): True}
 # Tool argument name -> the B row whose id it receives (beyond PARAM_MODELS).
 TOOL_ARG_MODELS = {"lead_id": "contact", "ask_id": "action_item", "task_id": "action_item",
-                   "resume": "resume"}
+                   "reply_to_ask": "action_item", "resume": "resume", "thread_id": "email_thread"}
 TOOL_PLURAL_ARGS = {"lead_ids": "contact"}
 # Optional arguments a write tool gets so an unscoped write on B's row actually changes it.
 TOOL_WRITES = {
@@ -112,6 +114,9 @@ TOOL_WRITES = {
     "update_hiring_post": {"summary": WRITE_TEXT},
     "resolve_ask": {"action": "done", "note": WRITE_TEXT},
     "complete_outreach": {"note": WRITE_TEXT},
+    "complete_task": {"note": WRITE_TEXT},
+    "update_draft": {"subject": WRITE_TEXT},
+    "log_email": {"summary": WRITE_TEXT},
     "upsert_story": {"title": WRITE_TEXT},
 }
 
@@ -205,7 +210,7 @@ def _ids():
     return {k: uuid.uuid4() for k in (
         "search", "company", "job", "job_new", "application", "interview", "resume", "tailored",
         "cover_letter", "tracer_link", "click", "tracer_link_cl", "click_cl", "activity", "llm", "job_run", "scrape_log",
-        "location", "contact", "hiring_post", "action_item")}
+        "location", "contact", "hiring_post", "action_item", "email_thread", "quarantine")}
 
 
 def _seed(db, account_id, ids, text, token, persona_id):
@@ -278,6 +283,12 @@ def _seed(db, account_id, ids, text, token, persona_id):
                          summary=text, author_name=text, company=text, email=f"{token}@example.com"),
             m.ActionItem(id=ids["action_item"], owner="varad", kind="other", status="open", text=text,
                          job_id=ids["job"], link=f"https://{token}.example/thread/{text}", agent=text),
+            m.EmailThread(id=ids["email_thread"], gmail_thread_id=f"gm-{text}", gmail_message_id=f"gmm-{text}",
+                          message_id=f"<{token}@example.com>", subject=text, from_name=text,
+                          from_email=f"{token}@example.com", summary=text, next_step=text, state="needs_reply",
+                          lead_id=ids["contact"], agent=text, last_at=now),
+            m.QuarantinedProfile(id=ids["quarantine"], slug=f"q-{text}".lower(), name=text, company=text,
+                                 linkedin_url=f"https://{token}.example/in/q-{text}", reason=text, evidence=text),
             m.CompanyPeople(id=uuid.uuid4(), company_key=text.lower(), li_url=f"https://{token}.example/in/{text}",
                             kind="recruiter", signals={"name": text}, found_on=now.date()),
             m.ScrapeLog(id=ids["scrape_log"], search_id=ids["search"], company_id=ids["company"],

@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-from backend.models.db import ActionItem, Application, Contact, Job, Resume
+from backend.models.db import ActionItem, Application, Contact, HiringPost, Job, Resume
 
 logger = logging.getLogger("jobnavigator.curator.mailer")
 
@@ -73,21 +73,30 @@ PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
 FILLABLE = {"resume_link"}
 
 
+def _resume_of(db, item: ActionItem):
+    """The résumé the ask's email carries (curator/post_resume.for_ask). Raises MailError while it is being made."""
+    from backend.curator import post_resume
+    found = post_resume.for_ask(db, item)
+    if found.state == post_resume.MAKING:
+        raise MailError("The résumé is still being made: try again in a minute.")
+    if found.resume is None:
+        raise MailError("There is no résumé to send yet: add a base résumé first.")
+    return found
+
+
 def fill_placeholders(db, item: ActionItem) -> dict:
-    """The ask's draft with {resume_link} replaced by the public link of the résumé its job should get
-    (public_links.for_job: the tailored copy, else the lane's base), made once and reused. Saved back on the
-    ask so Today and the log show what went out. Raises MailError when a link is asked for but the ask has no
-    job. Any other {name} left is refused by `sendable`."""
+    """The ask's draft with {resume_link} replaced by the public link of the résumé it should carry: the one
+    picked for the ask, else its job's (the tailored copy, else the lane's base), else the one made for its
+    hiring post, else the base of the lane the email reads as. The link is made once and reused. Saved back on
+    the ask so Today and the log show what went out. Raises MailError while that résumé is still being made.
+    Any other {name} left is refused by `sendable`."""
     draft = dict(item.draft or {})
     if not any("{resume_link}" in (draft.get(k) or "") for k in ("subject", "body")):
         return draft
-    job = db.query(Job).filter(Job.id == item.job_id).first() if item.job_id else None
-    if job is None:
-        raise MailError("This draft asks for {resume_link} but the ask has no job: paste the résumé link on "
-                        "Today, then send.")
+    found = _resume_of(db, item)
     from backend import public_links
     try:
-        link, _ = public_links.for_job(db, job, purpose=job.company or None)
+        link, _ = public_links.for_resume(db, found.resume, job=found.job, purpose=found.label)
     except public_links.LinkError as e:
         raise MailError(f"Could not make the résumé link: {e}")
     url = public_links.url_of(db, link)
@@ -122,6 +131,9 @@ def build_message(cfg: dict, draft: dict, files: list) -> EmailMessage:
     msg["Subject"] = draft["subject"]
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=(cfg["from"].split("@")[-1] or None))
+    if draft.get("in_reply_to"):        # a reply: these two make mail clients keep it in the thread
+        msg["In-Reply-To"] = draft["in_reply_to"]
+        msg["References"] = draft.get("references") or draft["in_reply_to"]
     msg.set_content(draft["body"])
     for name, data in files:
         msg.add_attachment(data, maintype="application", subtype="pdf", filename=name)
@@ -189,6 +201,20 @@ def _log(db, item: ActionItem, draft: dict, files: list) -> str:
     return line
 
 
+def _mark_sent(db, item: ActionItem, draft: dict) -> None:
+    """What else a sent email moves: its hiring post is emailed, its thread waits for them, the history has it."""
+    from backend.curator import email_threads, history
+    post = db.query(HiringPost).filter(HiringPost.id == item.hiring_post_id).first() if item.hiring_post_id else None
+    if post is not None:
+        post.status = "emailed"
+    email_threads.mark_sent(db, item)
+    job = db.query(Job).filter(Job.id == item.job_id).first() if item.job_id else None
+    history.log_event(db, "email_sent", f"Sent to {', '.join(draft['to'])}: {draft['subject']}", history.EMAIL,
+                      agent=item.agent, company=(job.company if job is not None else post.company if post is not None
+                                                 else None),
+                      ask_id=item.id, lead_id=item.lead_id, post_id=item.hiring_post_id, thread_id=item.email_thread_id)
+
+
 async def send_ask(db, item: ActionItem, to=None) -> dict:
     """Send the ask's draft, then mark the ask done with what was sent and log it on the application / lead.
     `to` (addresses) fills or replaces the draft's recipients first (a draft raised without one, like an
@@ -204,10 +230,16 @@ async def send_ask(db, item: ActionItem, to=None) -> dict:
             raise MailError(str(e))
         item.draft = {**item.draft, "to": addresses}
     if item.kind == "send_email" and item.draft and item.status != "done":
+        from backend.curator import email_threads
+        await email_threads.ensure_headers(db, item)
         fill_placeholders(db, item)
     sendable(item)
     draft = dict(item.draft)
-    files = [await _attachment(db, rid) for rid in draft.get("attachments") or []]
+    attached = list(draft.get("attachments") or [])
+    if draft.get("attach_resume"):
+        picked = str(_resume_of(db, item).resume.id)
+        attached += [picked] if picked not in attached else []
+    files = [await _attachment(db, rid) for rid in attached]
     cfg = settings()
     msg = build_message(cfg, draft, files)
     from backend import public_links
@@ -218,9 +250,12 @@ async def send_ask(db, item: ActionItem, to=None) -> dict:
         logger.warning(f"send of ask {item.id} failed: {type(e).__name__}")
         raise MailError(f"The email was not sent: {type(e).__name__}: {e}"[:300])
     copy = await save_sent_copy(msg)
+    # the sent Message-ID, so a later follow-up threads under this email
+    item.draft = {**draft, "attachments": attached, "message_id": msg["Message-ID"]}
     line = _log(db, item, draft, files)
+    _mark_sent(db, item, draft)
     note = "Sent: " + line + ("" if copy["saved"] else f" (no copy in {copy['folder']}: {copy['error']})")
-    actions.resolve(db, item, "done", note=note[:actions.MAX_TEXT])
+    actions.resolve(db, item, "done", note=note[:actions.MAX_TEXT], log=False)
     db.commit()
     return {"sent": True, "to": draft["to"], "cc": draft.get("cc") or [], "subject": draft["subject"],
             "attachments": [n for n, _ in files], "sent_copy": copy}

@@ -9,13 +9,15 @@ from sqlalchemy.orm import Session
 
 from backend.accounts.auth import require_owner
 from backend.curator import audience as audience_mod
-from backend.curator import followups, invites
+from backend.curator import followups, history, invites
+from backend.curator.routes_desk import router as desk_router
 from backend.models.db import Contact, Job, Resume, get_db
 from backend.tz import APP_TZ_NAME, local_today
 
 logger = logging.getLogger("jobnavigator.curator.api")
 
 router = APIRouter(tags=["curator"])
+router.include_router(desk_router)
 
 
 def _job_out(j: Job, resume_ids: dict | None = None, resumes: dict | None = None, general_id: str | None = None,
@@ -174,9 +176,9 @@ def list_asks(status: str = "open", limit: int = Query(50, ge=1, le=200), db: Se
 
 
 @router.get("/muse/queue", summary="Muse's work queue (the connector's muse_queue over REST)")
-def muse_queue_rest(limit: int = Query(20, ge=1, le=50), db: Session = Depends(get_db)):
+def muse_queue_rest(limit: int = Query(6, ge=1, le=50), guide: bool = False, db: Session = Depends(get_db)):
     from backend.connector import tools
-    return tools.muse_queue(db, {"limit": limit})
+    return tools.muse_queue(db, {"limit": limit, "guide": guide})
 
 
 class OutreachDone(BaseModel):
@@ -234,7 +236,7 @@ def edit_draft(action_id: str, body: DraftEdit, db: Session = Depends(get_db)):
     if item.kind != "send_email" or not item.draft or item.status == "done":
         raise HTTPException(422, "Only an open send_email ask with a draft can be edited.")
     try:
-        item.draft = actions.clean_draft(db, {**item.draft, **body.model_dump(exclude_none=True)})
+        actions.edit_draft(db, item, body.model_dump(exclude_none=True))
     except actions.ActionError as e:
         raise HTTPException(422, str(e))
     db.commit()
@@ -266,7 +268,7 @@ async def send_action(action_id: str, body: Optional[SendIn] = None, db: Session
     except mailer.MailError as e:
         db.rollback()
         unsendable = ("no email draft", "already done", "no recipient", "not an email address", "is required",
-                      "[FILL:", "placeholder", "{resume_link}")
+                      "[FILL:", "placeholder", "being made", "no résumé to send")
         raise HTTPException(422 if any(k in str(e) for k in unsendable) else 502, str(e))
     return {**actions.row(db, item), **sent}
 
@@ -287,6 +289,7 @@ def patch_contact(contact_id: str, body: ContactPatch, db: Session = Depends(get
     from backend.accounts.owned import get_owned_or_404
     from backend.models.db import utcnow
     c = get_owned_or_404(db, Contact, contact_id, "Contact not found")
+    before = history.lead_state(c)
     data = body.model_dump(exclude_unset=True)
     follow_up_sent = bool(data.pop("follow_up_sent", False))
     if data.get("status") == "contacted":
@@ -314,6 +317,7 @@ def patch_contact(contact_id: str, body: ContactPatch, db: Session = Depends(get
             raise HTTPException(409, str(e))
     if data.get("note"):        # a note written by hand answers the flag
         c.note_manual, c.note_issue = False, None
+    history.log_lead_change(db, c, before)
     db.commit()
     return {**_contact_out(c, **_ctx(db, [c])), "invites": invites.state(db)}
 

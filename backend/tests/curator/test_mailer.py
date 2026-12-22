@@ -101,7 +101,7 @@ def _ask(db, job, lead, copy, **draft):
     d = {"to": ["asha@acme.example"], "subject": "Backend Engineer referral", "body": "Hi Asha,\nThanks!",
          "attachments": [str(copy.id)], **draft}
     item = actions.create_ask(db, {"kind": "send_email", "text": "Email Asha the résumé", "job": job,
-                                   "lead_id": str(lead.id), "draft": d, "agent": "muse"})
+                                   "lead_id": str(lead.id), "draft": d, "agent": "muse" if d["to"] else None})
     db.commit()
     return item
 

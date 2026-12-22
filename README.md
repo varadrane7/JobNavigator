@@ -73,7 +73,7 @@ On top of upstream (counts from `git log upstream/main..origin/main`):
 
 - Pick-only résumé tailoring from a persona point bank, with a coverage report and AI-tone flags.
 - Deterministic keyword coverage per job, blended with fit into the daily apply list.
-- The MCP server moved to `/api/mcp` with OAuth for claude.ai, 50+ tools, per-account feature switches and setup tools.
+- The MCP server moved to `/api/mcp` with OAuth for claude.ai: two tools, `read` and `execute`, that run batches of about 50 operations.
 - Telegram daily plan, scorecard, sign-in alerts and a queue of questions for the owner.
 - Outreach tracking: staged sequences, people plan per company, hiring-post leads, public résumé links with open notices.
 - LinkedIn page budget, proxy rotation with retry, and a nightly open check for closed postings.

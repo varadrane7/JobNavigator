@@ -160,6 +160,10 @@ docs/*
 !docs/CLI-RUNNERS.md
 !docs/RUNNER-MANAGEMENT-PLAN.md
 !docs/MCP.md
+!docs/HIRING_POSTS.md
+!docs/agents/
+docs/agents/*
+!docs/agents/SKILL.md
 docker-compose.test.yml
 .agents
 agent

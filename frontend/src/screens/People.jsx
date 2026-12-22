@@ -1,14 +1,17 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import React, { useState, useEffect, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import api from '../api'
 import { useToasts, ToastStack } from '../Toast'
-import { Button, Card, HeaderRow, Helper, Link, Mono, PageTitle, Select, Tag, Heading, Notice, Spinner, scoreTone } from '../ui'
-import { agoShort } from '../time'
+import { Button, Card, HeaderRow, Helper, Link, Mono, PageTitle, SearchInput, Select, Tag, scoreTone } from '../ui'
+import { useLoad, ListState, Tabs, History, NeedsYou, useApprovals, listOf, copyText as copy } from '../outreach'
+import { PostCard } from '../PostCard'
+import { agoShort, tzDateKey } from '../time'
 import '../theme.css'
 
-// People: the lead pipeline. Muse finds people (muse_queue, add_lead over the connector); older leads came
-// from the removed lead scout and curator. Each lead moves new → requested → connected →
-// messaged → replied → referral, and comes back as "Due" when a step has waited too long.
+// People (Muse owns it): everyone to contact, contacted or talking, the hiring posts, and the profiles
+// kept out. Muse finds people (muse_queue, add_lead over the connector); older leads came from the removed
+// lead scout and curator. Each lead moves new → requested → connected → messaged → replied → referral,
+// and comes back as "due" when a step has waited too long.
 
 const KIND = {
   hiring_post: ['Hiring post', 'accent'], project_fit: ['Project fit', 'accent'], alumni: ['Alumni', 'good'],
@@ -19,8 +22,11 @@ const STATUS = [['new', 'New'], ['requested', 'Requested'], ['connected', 'Conne
   ['replied', 'Replied'], ['referral', 'Referral'], ['snoozed', 'Snoozed'], ['skip', 'Skip']]
 const NEXT = { new: ['requested', 'Sent request'], requested: ['connected', 'Accepted'], connected: ['messaged', 'Messaged'],
   messaged: ['replied', 'Replied'], replied: ['referral', 'Got referral'] }
-const TABS = [['due', 'Due today'], ['new', 'New leads (not contacted)'], ['pipeline', 'In progress'], ['all', 'Everyone']]
-const PIPELINE = new Set(['requested', 'connected', 'messaged', 'replied', 'referral'])
+// which tab each lead status shows on ("contacted" is the old name of "requested")
+const GROUP = { new: 'new', requested: 'contacted', contacted: 'contacted', connected: 'contacted', messaged: 'contacted',
+  replied: 'talking', referral: 'talking', skip: 'closed', snoozed: 'closed' }
+// one request per group, so a long list of one kind never pushes another past the API's row limit
+const FETCH = ['new', 'requested,contacted,connected,messaged', 'replied,referral', 'skip,snoozed']
 const DEGREE = { 1: '1st', 2: '2nd', 3: '3rd+' }
 // Who the person is to you, from evidence only (backend/curator/audience.py), in the order the lists use.
 export const AUDIENCE = { alum: ['Alum', 'good'], ex_colleague: ['Ex-colleague', 'good'], engineer: ['Engineer', 'accent'],
@@ -29,11 +35,6 @@ const AUDIENCE_RANK = { alum: 0, ex_colleague: 1, engineer: 2, recruiter: 3, pos
 const audienceRank = (c) => AUDIENCE_RANK[c.audience] ?? 6
 // E-Verify is shown, never used: yes / no / unknown, unknown drawn neutral and quiet.
 export const EVERIFY = { yes: ['E-Verify: yes', 'good'], no: ['E-Verify: no', 'warn'], unknown: ['E-Verify: unknown', 'neutral'] }
-
-const copy = async (text, push, what) => {
-  try { await navigator.clipboard.writeText(text); push({ kind: 'success', msg: `${what} copied` }) }
-  catch { push({ kind: 'error', msg: 'Clipboard unavailable' }) }
-}
 
 function SessionChip({ which, s, onRefresh }) {
   if (!s) return null
@@ -74,54 +75,91 @@ function dueReason(c) {
   return null
 }
 
-function LeadCard({ c, onStatus, onFollowUp, onDraft, canDraft, push, showDue }) {
+function LeadCard({ c, onStatus, onFollowUp, onDraft, canDraft, push }) {
   const [open, setOpen] = useState(false)
   const [label, tone] = KIND[c.lead_kind] || [c.lead_kind || 'Lead', 'neutral']
   const next = NEXT[c.status]
   const done = c.status === 'skip' || c.status === 'referral'
+  const followDue = c.follow_up?.due && !c.follow_up.closed
+  const statusLabel = STATUS.find(([k]) => k === (c.status === 'contacted' ? 'requested' : c.status))?.[1] || c.status
+  const lastStep = c.last_action_at ? `${statusLabel} ${agoShort(c.last_action_at)} ago` : c.found_on ? `found ${agoShort(c.found_on)} ago` : ''
+  const overdue = c.next_action_at && c.next_action_at.slice(0, 10) <= tzDateKey()
   return (
-    <Card style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 14px', opacity: done ? 0.6 : 1 }}>
+    <Card style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 14px', opacity: done ? 0.6 : 1 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
-        <div style={{ minWidth: 0, flex: '1 1 220px', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ minWidth: 0, flex: '1 1 260px', display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' }}>
           <Link href={c.linkedin_url} target="_blank" rel="noreferrer">{c.name}</Link>
-          <Helper size="xs" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={c.title || ''}>
-            {c.title || ''}{c.company ? ` · ${c.company}` : ''}{c.location ? ` · ${c.location}` : ''}
-          </Helper>
+          <Helper size="xs" title={c.title || ''}>{[c.title, c.company].filter(Boolean).join(' · ')}</Helper>
         </div>
-        {c.score != null && <Tag tone={scoreTone(c.score)} title="How worth your time (curator model)">{c.score}</Tag>}
-        <Tag tone={tone}>{label}</Tag>
-        {AUDIENCE[c.audience] ? <Tag tone={AUDIENCE[c.audience][1]} title="Who this person is to you, from their card">{AUDIENCE[c.audience][0]}</Tag> : null}
-        {ROLE[c.kind] ? <Tag tone="neutral">{ROLE[c.kind]}</Tag> : null}
-        {c.follow_up && !c.follow_up.closed ? <Tag tone={c.follow_up.due ? 'warn' : 'neutral'} title="Follow-ups go out at set days after your first contact, then the lead is closed">{c.follow_up.label}</Tag> : null}
-        {c.everify ? <Tag tone={EVERIFY[c.everify]?.[1] || 'neutral'} title="Whether the company says it uses E-Verify. Shown only; it changes no score or order.">{(EVERIFY[c.everify] || EVERIFY.unknown)[0]}</Tag> : null}
-        {c.send_today ? <Tag tone="good" title="Within today's invite cap">Send today</Tag> : null}
-        {c.note_manual ? <Tag tone="warn" title={c.note_issue || 'No usable note could be drafted'}>Write note by hand</Tag> : null}
-        {c.degree ? <Tag tone={c.degree === 2 ? 'good' : 'neutral'} title="Distance in your own network">{DEGREE[c.degree]}</Tag> : null}
-        {next && <Button size="xs" variant="primary" onClick={() => onStatus(c, next[0])}>{next[1]}</Button>}
-        {c.follow_up?.due && !c.follow_up.closed && <Button size="xs" variant="primary" onClick={() => onFollowUp(c)} title="Records that you sent follow-up text; it does not count as an invite">Follow-up sent</Button>}
-        {canDraft && (c.status === 'connected' || (c.follow_up?.due && !c.follow_up.closed)) && <Button size="xs" variant="ghost" onClick={() => onDraft(c, c.status === 'connected' ? 'after_acceptance' : 'follow_up')} title="Draft the text for you to send">Draft message</Button>}
-        {(c.status === 'requested' || c.status === 'messaged') && <Button size="xs" variant="ghost" onClick={() => onStatus(c, 'skip')} title="They never answered: take them off your list">No reply, drop</Button>}
-        <Select value={c.status === 'contacted' ? 'requested' : c.status} options={STATUS} onPick={(v) => onStatus(c, v)} width="120px" ariaLabel="Lead status" />
-      </div>
-      {showDue && dueReason(c) && <Helper size="xs" style={{ color: 'var(--warn)' }}>{dueReason(c)}</Helper>}
-      {c.why && <Helper size="xs">{c.why}</Helper>}
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-        {c.note && <Button size="xs" variant="ghost" onClick={() => copy(c.note, push, 'Connection note')}>Copy note</Button>}
-        {c.message_draft && <Button size="xs" variant="ghost" onClick={() => copy(c.message_draft, push, 'Message')}>Copy message</Button>}
-        {c.email_draft && <Button size="xs" variant="ghost" onClick={() => copy(c.email_draft, push, 'Email draft')}>Copy email draft</Button>}
-        {c.project_ref && <Helper size="xs">Show: <Mono size="xs">{c.project_ref}</Mono></Helper>}
-        {(c.talking_points?.length || c.evidence) ? <Button size="xs" variant="ghost" onClick={() => setOpen((v) => !v)} ariaLabel="Talking points">{open ? 'Less ▴' : 'Talking points ▾'}</Button> : null}
-        <Helper size="xs" style={{ marginLeft: 'auto' }}>
-          {c.next_action_at ? `due ${c.next_action_at}` : ''}{c.found_on ? ` · found ${agoShort(c.found_on)} ago` : ''} · via {String(c.source || '').replace('_', ' ')}
+        <Helper size="xs" style={overdue || followDue ? { color: 'var(--warn)' } : undefined}>
+          {[lastStep, c.next_action_at && `next ${c.next_action_at.slice(0, 10)}`].filter(Boolean).join(' · ')}
         </Helper>
+        {c.follow_up && !c.follow_up.closed ? <Tag tone={c.follow_up.due ? 'warn' : 'neutral'} title="Follow-ups go out at set days after your first contact, then the lead is closed">{c.follow_up.label}</Tag> : null}
+        {c.send_today ? <Tag tone="good" title="Within today's invite cap">Send today</Tag> : null}
+        {next && <Button size="xs" variant="primary" onClick={() => onStatus(c, next[0])}>{next[1]}</Button>}
+        {followDue && <Button size="xs" variant="primary" onClick={() => onFollowUp(c)} title="Records that you sent follow-up text; it does not count as an invite">Follow-up sent</Button>}
+        <Select value={c.status === 'contacted' ? 'requested' : c.status} options={STATUS} onPick={(v) => onStatus(c, v)} width="120px" ariaLabel="Lead status" />
+        <Button size="xs" variant="ghost" onClick={() => setOpen((v) => !v)} ariaLabel={`Details of ${c.name}`}>{open ? 'Less ▴' : 'Details ▾'}</Button>
       </div>
       {open && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, paddingLeft: 4 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, overflowWrap: 'anywhere' }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            {c.score != null && <Tag tone={scoreTone(c.score)} title="How worth your time (curator model)">{c.score}</Tag>}
+            <Tag tone={tone}>{label}</Tag>
+            {AUDIENCE[c.audience] ? <Tag tone={AUDIENCE[c.audience][1]} title="Who this person is to you, from their card">{AUDIENCE[c.audience][0]}</Tag> : null}
+            {ROLE[c.kind] ? <Tag tone="neutral">{ROLE[c.kind]}</Tag> : null}
+            {c.everify ? <Tag tone={EVERIFY[c.everify]?.[1] || 'neutral'} title="Whether the company says it uses E-Verify. Shown only; it changes no score or order.">{(EVERIFY[c.everify] || EVERIFY.unknown)[0]}</Tag> : null}
+            {c.note_manual ? <Tag tone="warn" title={c.note_issue || 'No usable note could be drafted'}>Write note by hand</Tag> : null}
+            {c.degree ? <Tag tone={c.degree === 2 ? 'good' : 'neutral'} title="Distance in your own network">{DEGREE[c.degree]}</Tag> : null}
+            <Helper size="xs">{[c.location, c.found_on && `found ${agoShort(c.found_on)} ago`, c.source && `via ${c.source.replace('_', ' ')}`].filter(Boolean).join(' · ')}</Helper>
+          </div>
+          {dueReason(c) && (overdue || followDue) && <Helper size="xs" style={{ color: 'var(--warn)' }}>{dueReason(c)}</Helper>}
+          {c.why && <Helper size="xs">{c.why}</Helper>}
+          {c.email && <Helper size="xs" mono>{c.email}</Helper>}
           {(c.talking_points || []).map((t, i) => <Helper key={i} size="xs">• {t}</Helper>)}
           {c.note && <Helper size="xs" style={{ whiteSpace: 'pre-wrap' }}><b>Note:</b> {c.note}</Helper>}
+          {c.message_draft && <Helper size="xs" style={{ whiteSpace: 'pre-wrap' }}><b>Message:</b> {c.message_draft}</Helper>}
+          {c.email_draft && <Helper size="xs" style={{ whiteSpace: 'pre-wrap' }}><b>Email draft:</b> {c.email_draft}</Helper>}
           {c.evidence && <Helper size="xs" style={{ whiteSpace: 'pre-wrap', opacity: 0.8 }}><b>Found from:</b> {c.evidence}</Helper>}
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            {c.note && <Button size="xs" variant="ghost" onClick={() => copy(c.note, push, 'Connection note')}>Copy note</Button>}
+            {c.message_draft && <Button size="xs" variant="ghost" onClick={() => copy(c.message_draft, push, 'Message')}>Copy message</Button>}
+            {c.email_draft && <Button size="xs" variant="ghost" onClick={() => copy(c.email_draft, push, 'Email draft')}>Copy email draft</Button>}
+            {canDraft && (c.status === 'connected' || followDue) && <Button size="xs" variant="ghost" onClick={() => onDraft(c, c.status === 'connected' ? 'after_acceptance' : 'follow_up')} title="Draft the text for you to send">Draft message</Button>}
+            {(c.status === 'requested' || c.status === 'messaged') && <Button size="xs" variant="ghost" onClick={() => onStatus(c, 'skip')} title="They never answered: take them off your list">No reply, drop</Button>}
+            {c.project_ref && <Helper size="xs">Show: <Mono size="xs">{c.project_ref}</Mono></Helper>}
+          </div>
         </div>
       )}
+    </Card>
+  )
+}
+
+const QUARANTINE = { suspect: ['Suspect', 'warn'], quarantined: ['Quarantined', 'bad'] }
+
+function QuarantineRow({ q, onSet }) {
+  const [confirm, setConfirm] = useState(false)
+  const [label, tone] = QUARANTINE[q.state] || [q.state, 'neutral']
+  const url = q.linkedin_url || (q.slug ? `https://www.linkedin.com/in/${q.slug}` : null)
+  return (
+    <Card style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 14px', minWidth: 0, overflowWrap: 'anywhere' }}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <div style={{ flex: '1 1 220px', minWidth: 0 }}>
+          {url ? <Link href={url} target="_blank" rel="noreferrer">{q.name || q.slug}</Link> : q.name}
+          <Helper size="xs">{[q.headline, q.company].filter(Boolean).join(' · ')}</Helper>
+        </div>
+        <Tag tone={tone}>{label}</Tag>
+        <Button size="xs" variant="primary" onClick={() => onSet(q, { state: 'cleared' })}>Clear</Button>
+        {q.state !== 'quarantined' && (confirm
+          ? <>
+              <Button size="xs" variant="ghost" onClick={() => { setConfirm(false); onSet(q, { state: 'quarantined', reason: q.reason || 'Quarantined by me' }) }}>Yes, quarantine {q.name || q.slug}</Button>
+              <Button size="xs" variant="ghost" onClick={() => setConfirm(false)}>Cancel</Button>
+            </>
+          : <Button size="xs" variant="ghost" onClick={() => setConfirm(true)} title="Skips their leads and posts; clearing later does not restore them">Quarantine</Button>)}
+      </div>
+      {q.reason && <Helper size="xs"><b>Reason:</b> {q.reason}</Helper>}
+      {q.evidence && <Helper size="xs" style={{ whiteSpace: 'pre-wrap' }}><b>Evidence:</b> {q.evidence}</Helper>}
+      {q.related_to && <Helper size="xs">{q.relation || 'related'}: {q.related_to}</Helper>}
     </Card>
   )
 }
@@ -129,27 +167,29 @@ function LeadCard({ c, onStatus, onFollowUp, onDraft, canDraft, push, showDue })
 export default function People() {
   const navigate = useNavigate()
   const { toasts, push, dismiss } = useToasts()
-  const [tab, setTab] = useState('due')
+  const [picked, setPicked] = useState(null)
   const [kind, setKind] = useState('')
+  const [query, setQuery] = useState('')
   const [rows, setRows] = useState(null)
   const [err, setErr] = useState(null)
   const [usage, setUsage] = useState(null)
   const [invites, setInvites] = useState(null)
+  const posts = useLoad('/hiring-posts', { limit: 200 }, 'Could not load posts')
+  const quarantine = useLoad('/quarantine', null, 'Could not load the quarantine')
+  const approvals = useApprovals(push)
 
-  const load = useCallback(() => {
-    const params = { limit: 500 }
-    if (tab === 'due') params.due = true
-    if (tab === 'new') params.status = 'new'
-    if (tab === 'pipeline') params.status = [...PIPELINE].join(',')
-    if (kind) params.kind = kind
-    api.get('/contacts', { params })
-      .then(({ data }) => { setRows(data || []); setErr(null) })
+  useEffect(() => {
+    Promise.all(FETCH.map((status) => api.get('/contacts', { params: { status, limit: 500 } })))
+      .then((res) => {
+        setRows([...new Map(res.flatMap(({ data }) => data || []).map((c) => [c.id, c])).values()])
+        setErr(null)
+      })
       .catch((e) => setErr(e?.response?.data?.detail || 'Could not load people'))
     api.get('/linkedin/usage').then(({ data }) => setUsage(data)).catch(() => setUsage(null))
     api.get('/contacts/invites').then(({ data }) => setInvites(data)).catch(() => setInvites(null))
-  }, [tab, kind])
-  useEffect(() => { load() }, [load])
+  }, [])
 
+  const patchRow = (data) => setRows((rs) => rs.map((x) => (x.id === data.id ? { ...x, ...data } : x)))
   const setStatus = async (c, status) => {
     try {
       const { data } = await api.patch(`/contacts/${c.id}`, { status })
@@ -158,42 +198,81 @@ export default function People() {
         setInvites((cur) => ({ ...(cur || {}), ...data.invites }))
         if (data.invites.over_cap_by > 0) push({ kind: 'error', msg: `Recorded, but you are over the daily invite cap by ${data.invites.over_cap_by}` })
       }
-      setRows((rs) => (tab === 'due' && !data.next_action_at ? rs.filter((x) => x.id !== c.id) : rs.map((x) => (x.id === c.id ? data : x))))
+      patchRow(data)
     } catch { push({ kind: 'error', msg: 'Could not update' }) }
   }
-
-  const patchRow = (data) => setRows((rs) => rs.map((x) => (x.id === data.id ? data : x)))
   const followUpSent = async (c) => {
     try {
       const { data } = await api.patch(`/contacts/${c.id}`, { follow_up_sent: true })
-      setRows((rs) => (tab === 'due' ? rs.filter((x) => x.id !== c.id) : rs.map((x) => (x.id === c.id ? data : x))))
+      patchRow(data)
     } catch (e) { push({ kind: 'error', msg: e?.response?.data?.detail || 'Could not record the follow-up' }) }
   }
   const draftMessage = async (c, stage) => {
     try {
       const { data } = await api.post(`/contacts/${c.id}/draft`, { stage })
       patchRow(data)
-      push({ kind: 'success', msg: 'Draft ready: Copy message' })
+      push({ kind: 'success', msg: 'Draft ready: open Details' })
     } catch (e) { push({ kind: 'error', msg: e?.response?.data?.detail || 'Could not draft' }) }
   }
 
-  const sorted = useMemo(() => {
-    const list = [...(rows || [])]
-    if (tab === 'due') return list
-    return list.sort((a, b) => audienceRank(a) - audienceRank(b) || (b.score ?? -1) - (a.score ?? -1) || String(b.found_on || '').localeCompare(String(a.found_on || '')))
-  }, [rows, tab])
-  const counts = useMemo(() => {
-    const out = {}
-    for (const c of rows || []) out[c.status] = (out[c.status] || 0) + 1
+  const setPostStatus = async (p, status) => {
+    try {
+      const { data: row } = await api.patch(`/hiring-posts/${p.id}`, { status })
+      posts.setData((d) => ({ ...d, posts: d.posts.map((x) => (x.id === p.id ? row : x)) }))
+    } catch { push({ kind: 'error', msg: 'Could not update' }) }
+  }
+  const removePost = async (p) => {
+    try {
+      await api.delete(`/hiring-posts/${p.id}`)
+      posts.setData((d) => ({ ...d, posts: d.posts.filter((x) => x.id !== p.id) }))
+    } catch { push({ kind: 'error', msg: 'Could not delete' }) }
+  }
+  const setQuarantine = async (q, body) => {
+    try {
+      await api.patch(`/quarantine/${q.id}`, body)
+      quarantine.reload()
+      push({ kind: 'success', msg: body.state === 'cleared' ? 'Cleared' : 'Quarantined' })
+    } catch (e) { push({ kind: 'error', msg: e?.response?.data?.detail || 'Could not update' }) }
+  }
+
+  const needle = query.trim().toLowerCase()
+  const match = (...vals) => !needle || vals.some((v) => String(v || '').toLowerCase().includes(needle))
+  const groups = useMemo(() => {
+    const out = { new: [], contacted: [], talking: [], closed: [] }
+    const due = (c) => (c.follow_up?.due && !c.follow_up.closed) || c.send_today ? 0 : 1
+    const list = (rows || []).filter((c) => !kind || c.lead_kind === kind || c.purpose === kind)
+      .sort((a, b) => due(a) - due(b) || audienceRank(a) - audienceRank(b) || (b.score ?? -1) - (a.score ?? -1) || String(b.found_on || '').localeCompare(String(a.found_on || '')))
+    for (const c of list) out[GROUP[c.status] || 'new'].push(c)
+    // someone already contacted: whoever moved last is on top
+    const last = (c) => String(c.last_action_at || c.found_on || '')
+    for (const k of ['contacted', 'talking', 'closed']) out[k].sort((a, b) => last(b).localeCompare(last(a)))
     return out
-  }, [rows])
+  }, [rows, kind])
+  const shown = Object.fromEntries(Object.entries(groups).map(([k, l]) => [k, l.filter((c) => match(c.name, c.company))]))
+  const postRows = (posts.data?.posts || []).filter((x) => match(x.author_name, x.company))
+    .sort((a, b) => (a.status === 'new' ? 0 : 1) - (b.status === 'new' ? 0 : 1) || String(b.added_at || '').localeCompare(String(a.added_at || '')))
+  const held = listOf(quarantine.data, 'quarantine', 'profiles').filter((q) => q.state !== 'cleared' && match(q.name, q.company))
+    .sort((a, b) => (a.state === 'suspect' ? 0 : 1) - (b.state === 'suspect' ? 0 : 1))
+
+  const tab = picked || (groups.talking.length ? 'talking' : 'new')
+  const n = (loaded, count) => (loaded == null ? null : count)
+  const tabs = [
+    ['new', 'To contact', n(rows, shown.new.length)],
+    ['contacted', 'Contacted', n(rows, shown.contacted.length)],
+    ['talking', 'Talking', n(rows, shown.talking.length)],
+    ['posts', 'Hiring posts', n(posts.data, postRows.filter((x) => x.status === 'new').length)],
+    ['quarantine', 'Quarantine', n(quarantine.data, held.length)],
+    ['closed', 'Closed', n(rows, shown.closed.length)],
+    ['history', 'History'],
+  ]
+  const leads = shown[tab]
 
   return (
     <div style={{ position: 'relative', flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <HeaderRow as="header" variant="screen" align="flex-end" style={{ gap: 18, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
           <PageTitle>People</PageTitle>
-          <Helper>People who can hire, refer or vouch for you. Work "Due today" top to bottom every day.</Helper>
+          <Helper>People who can hire, refer or vouch for you. Muse finds and tracks them.</Helper>
         </div>
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <InviteChip inv={invites} />
@@ -201,19 +280,30 @@ export default function People() {
           <SessionChip which="main" s={usage?.main} onRefresh={() => navigate('/settings#linkedin')} />
         </div>
       </HeaderRow>
-      <div style={{ display: 'flex', gap: 12, alignItems: 'center', padding: '10px 30px 0', flexWrap: 'wrap' }}>
-        <Select value={tab} options={TABS} onPick={setTab} width="190px" ariaLabel="Which people" />
-        <Select value={kind} options={[['', 'Every source'], ...Object.entries(KIND).map(([k, [l]]) => [k, l])]} onPick={setKind} width="170px" ariaLabel="Lead source" />
-        {tab === 'all' && rows && <Helper size="xs">{STATUS.filter(([k]) => counts[k]).map(([k, l]) => `${l} ${counts[k]}`).join(' · ')}</Helper>}
-      </div>
-      <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '12px 30px 40px', display: 'flex', flexDirection: 'column', gap: 8, maxWidth: 1100 }}>
-        {err && <Notice tone="bad">{err}</Notice>}
-        {!rows && !err && <Spinner />}
-        {rows && rows.length === 0 && (
-          <Helper>{tab === 'due' ? 'Nothing due today.' : 'Nobody here yet.'}</Helper>
-        )}
-        {tab === 'due' && rows?.length > 0 && <Heading strong={600} size={16}>Do these today · {rows.length}</Heading>}
-        {sorted.map((c) => <LeadCard key={c.id} c={c} onStatus={setStatus} onFollowUp={followUpSent} onDraft={draftMessage} canDraft={invites?.drafts_enabled !== false} push={push} showDue={tab === 'due'} />)}
+      <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '12px clamp(12px, 4vw, 30px) 40px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxWidth: 1100 }}>
+          <NeedsYou group="people" approvals={approvals} push={push} />
+          <Tabs tabs={tabs} value={tab} onChange={setPicked} ariaLabel="Which people" />
+          {tab !== 'history' && (
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+              <SearchInput value={query} onChange={setQuery} placeholder="Search name or company" />
+              {leads && <Select value={kind} options={[['', 'Every source'], ...Object.entries(KIND).map(([k, [l]]) => [k, l])]} onPick={setKind} width="170px" ariaLabel="Lead source" />}
+            </div>
+          )}
+          {leads && <>
+            <ListState data={rows} error={err} count={leads.length} empty={needle || kind ? 'No match.' : 'Nobody here yet.'} />
+            {leads.map((c) => <LeadCard key={c.id} c={c} onStatus={setStatus} onFollowUp={followUpSent} onDraft={draftMessage} canDraft={invites?.drafts_enabled !== false} push={push} />)}
+          </>}
+          {tab === 'posts' && <>
+            <ListState data={posts.data} error={posts.error} count={postRows.length} empty="No posts here yet." />
+            {postRows.map((x) => <PostCard key={x.id} p={x} limits={posts.data?.limits} onStatus={setPostStatus} onDelete={removePost} push={push} />)}
+          </>}
+          {tab === 'quarantine' && <>
+            <ListState data={quarantine.data} error={quarantine.error} count={held.length} empty="Nobody is flagged." />
+            {held.map((q) => <QuarantineRow key={q.id} q={q} onSet={setQuarantine} />)}
+          </>}
+          {tab === 'history' && <History lane="people" />}
+        </div>
       </div>
       <ToastStack toasts={toasts} onClose={dismiss} />
     </div>

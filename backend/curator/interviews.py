@@ -169,6 +169,9 @@ def _new(db, app: Application, job: Job, kind: str, key: str, text: str, draft: 
                       resume_name=(app.cv_version_used or None) if kind == PREP else None)
     db.add(item)
     db.flush()          # the session does not autoflush: later _exists checks must see it
+    if draft:
+        from backend.curator.actions import log_drafted
+        log_drafted(db, item, company=job.company)
     return item
 
 
@@ -260,7 +263,7 @@ def raise_interview_asks(db, now: Optional[datetime] = None) -> list:
 # researches the company and the interviewers, and writes the interview docs. Settings can replace the
 # prompt (`interview_prompt_template`, with the {placeholders} of prompt_fields).
 
-DEFAULT_PROMPT = """Prepare me (Varad) for a job interview. JobNavigator is connected as an MCP server: use its tools first.
+DEFAULT_PROMPT = """Prepare me (Varad) for a job interview. JobNavigator is connected as an MCP server with two tools, read and execute: use them first.
 
 Interview
 - {company} · {title}
@@ -269,7 +272,7 @@ Interview
 - Résumé sent: {resume}
 - Interviewers / people logged: {interviewers}
 
-1. JobNavigator first: get_application {application_id} (status, notes, interviews, JD snapshot at apply); get_job {job_id} (full posting); get_resume "{resume}" (the exact résumé sent); get_profile (persona, career story, agreed answers); get_interview_prep {application_id} if that tool is there (it lists my best-matching STAR stories and the themes with none); list_stories and get_story for my STAR story bank; list_leads query "{company}" and get_lead for people at the company.
+1. JobNavigator first, these as ops of its read tool (batch them): get_application {application_id} (status, notes, interviews, JD snapshot at apply); get_job {job_id} (full posting); get_resume "{resume}" (the exact résumé sent); get_profile (persona, career story, agreed answers); get_interview_prep {application_id} (it lists my best-matching STAR stories and the themes with none); list_stories and get_story for my STAR story bank; list_leads query "{company}" and get_lead for people at the company.
 2. Web research: the company's product, customers, recent news (6 months), engineering blog, tech stack, values; the team behind this role; each interviewer (LinkedIn, talks, posts, what they built).
 3. Write the interview docs:
  a) One-page cheat sheet: the role in 3 lines, my 3 strongest matches, 3 stories to land, numbers to remember, my questions.
@@ -280,7 +283,7 @@ Interview
  f) Logistics + day-of checklist: time in {timezone}, link or place, what to have open, a 30-minute warm-up.
 
 Rules: never invent experience, employers, dates, titles or numbers. Anything missing or unsure goes under "Confirm with Varad", not a guess. Cite sources for company facts.
-4. Finish: update_application {application_id} with append_note (a 3-5 line summary of the docs and open questions), then log_note (topic interview) with the same summary."""
+4. Finish, as ops of its execute tool: update_application {application_id} with append_note (a 3-5 line summary of the docs and open questions), then log_note (topic interview) with the same summary."""
 
 
 class _Keep(dict):

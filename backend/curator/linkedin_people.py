@@ -140,14 +140,15 @@ def people_url(keywords: str = "", *, current_company=None, past_company=None, s
     return url
 
 
-def posts_url(keywords: str = "", *, author_company=None) -> str:
-    """The content-search URL: past week, newest first, optionally only posts by people at one company."""
+def posts_url(keywords: str = "", *, author_company=None, date_posted: str = "past-week") -> str:
+    """The content-search URL: past week (or `date_posted`, e.g. past-24h), newest first, optionally only posts by
+    people at one company."""
     url = "https://www.linkedin.com/search/results/content/?"
     if keywords:
         url += "keywords=" + quote(keywords) + "&"
     if author_company:
         url += "authorCompany=" + _ids([author_company]) + "&"
-    return (url + "datePosted=" + quote('"past-week"') + "&sortBy=" + quote('"date_posted"')
+    return (url + "datePosted=" + quote(f'"{date_posted}"') + "&sortBy=" + quote('"date_posted"')
             + "&origin=FACETED_SEARCH")
 
 

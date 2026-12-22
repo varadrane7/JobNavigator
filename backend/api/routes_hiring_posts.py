@@ -38,7 +38,9 @@ class HiringPostIn(BaseModel):
     author_name: Optional[str] = Field(None, description=F["author_name"])
     author_title: Optional[str] = Field(None, description=F["author_title"])
     author_url: Optional[str] = Field(None, description=F["author_url"])
+    author_degree: Optional[int] = Field(None, description=F["author_degree"])
     company: Optional[str] = Field(None, description=F["company"])
+    job_id: Optional[Union[str, int]] = Field(None, description=F["job_id"])
     email: Optional[str] = Field(None, description=F["email"])
     roles: Optional[Union[List[str], str]] = Field(None, description=F["roles"])
     location: Optional[str] = Field(None, description=F["location"])
@@ -95,10 +97,12 @@ def list_posts(status: Optional[str] = Query(None, description="new, emailed, sk
     except hp.PostError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     from sqlalchemy import func
+    from backend.curator import post_resume
+    failed = post_resume.failed_keys(db)
     counts = dict(db.query(HiringPost.status, func.count(HiringPost.id)).group_by(HiringPost.status).all())
     return {"total": query.count(), "counts": {s: counts.get(s, 0) for s in hp.STATUSES},
             "limits": {"max_age_hours": hp.MAX_AGE_HOURS, "max_likes": hp.MAX_LIKES},
-            "posts": [hp.to_dict(p) for p in query.offset(offset).limit(limit).all()]}
+            "posts": [hp.to_dict(p, failed) for p in query.offset(offset).limit(limit).all()]}
 
 
 @router.post("/hiring-posts", summary="Add a hiring post (or update it, matched by post_url)")

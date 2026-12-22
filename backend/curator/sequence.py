@@ -16,7 +16,7 @@ So every lead is at one of three stages:
 Hiring-post lane, comment-then-DM (hiring-manager play): comment on the post with a
 short pitch, then DM exactly 24 hours later (about 150 words: 2-3 quantified achievements, one specific reason,
 résumé and portfolio links, a 15-minute ask). A commented lead keeps status new with message_stage "commented"
-and last_action_at the time of the comment; it leaves the invite plan and comes back in muse_queue as dm_due once
+and last_action_at the time of the comment; it leaves the invite plan and comes back in muse_queue's follow_ups_due once
 24 hours have passed. Setting `hiring_post_comment_dm` (default on) turns the play off.
 
 Who to look for per company: alumni of the owner's schools, people who worked
@@ -53,7 +53,7 @@ STAGES = {
     "comment_dm": ("Hiring-post play, step 2: send the DM exactly 24 hours after the comment (dm_due_at). About 150 "
                    "words: refer to the comment and the post, one specific reason for this role, 2-3 quantified "
                    "achievements (proof_points), résumé link (resume_link with the job, or a base résumé) and "
-                   "portfolio link, and a 15-minute ask. Use dm_draft and fill its [FILL] parts. If they are not a "
+                   "portfolio link, and a 15-minute ask. Use dm_draft (get_lead) and fill its [FILL] parts. If they are not a "
                    "connection, send it as InMail; with no InMail credit, send a connection request whose note "
                    "points to the comment and send the DM on acceptance. Then update_lead status messaged (or "
                    "requested) with message_draft set to the text sent."),
@@ -62,11 +62,11 @@ WAITING = {"requested": "1 hook sent, not accepted yet", "messaged": "2 proof se
            REFERRAL_ASKED: "3 referral asked, no answer yet"}
 
 COMMENT_PLAY_TEXT = (
-    "Comment-then-DM on hiring posts (the course's hiring-manager play). For each lead in to_comment: open the post "
+    "Comment-then-DM on hiring posts (the course's hiring-manager play). For each lead in new_leads with post: open the post "
     "and comment a short pitch (1-2 sentences: who Varad is and one quantified achievement from proof_points that "
     "fits the post; no flattery, no visa talk). Then update_lead commented=true with comment_text (the comment as "
     "posted) and, if you like, message_draft (the DM you will send). Do not send a connection request at the same "
-    "time. Leads in dm_due were commented on 24 hours ago or more: send the DM (see sequence.comment_dm).")
+    "time. A commented lead comes back in follow_ups_due 24 hours later: send the DM (see sequence.comment_dm).")
 
 
 def stage_of(c: Contact, now: Optional[datetime] = None) -> Optional[dict]:

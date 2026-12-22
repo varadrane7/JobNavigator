@@ -295,7 +295,10 @@ def mark_due(db, today: Optional[date] = None, commit: bool = True) -> int:
         if i is None or i.get("waiting"):
             continue
         if i.get("closed"):
+            from backend.curator import history
+            before = history.lead_state(c)
             close(c)
+            history.log_lead_change(db, c, before)
             continue
         if i["due"]:
             n += 1

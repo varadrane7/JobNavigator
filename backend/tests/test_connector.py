@@ -119,20 +119,17 @@ def test_initialize_has_the_connector_instructions(browser, test_db, owner):
                                                   "clientInfo": {"name": "t", "version": "1"}}).json()["result"]
     assert init["serverInfo"]["name"] == "JobNavigator" and "tools" in init["capabilities"]
     assert init["instructions"].startswith("JobNavigator holds one person's job search")
-    assert "muse_queue" in init["instructions"] and "get_settings" in init["instructions"]
+    assert "muse_queue" in init["instructions"]
 
 
 def test_a_read_token_cannot_call_the_write_tools(browser, test_db, owner):
     ids = _seed(test_db, owner.id)
     read, write = _bearer(test_db, owner), _bearer(test_db, owner, "write")
     listed = {t["name"]: t for t in _rpc(browser, read, "tools/list").json()["result"]["tools"]}
-    connector_writes = {"update_lead", "add_lead", "update_application", "log_note", "set_everify",
-                        "add_hiring_post", "update_hiring_post", "ask_varad", "resolve_ask", "complete_outreach",
-                        "resume_link"}
-    for name in {"overview", "muse_queue", "get_lead", "today"} | connector_writes:
-        tool = listed[name]
+    assert set(listed) == {"read", "execute"}
+    for name, tool in listed.items():
         assert tool["inputSchema"]["type"] == "object" and tool["description"]
-        assert tool["annotations"]["readOnlyHint"] == (name not in connector_writes), name
+        assert tool["annotations"]["readOnlyHint"] == (name == "read"), name
     text, failed = _call(browser, read, "update_lead", {"lead_id": ids["lead"], "status": "requested"})
     assert failed and "only read" in text
     with use_account(owner.id):
@@ -248,7 +245,7 @@ def test_settings_token_is_for_the_callers_own_account(browser, test_db, owner):
     assert made["scope"] == "write" and made["url"] == f"{BASE}/api/mcp"
     headers = {"Authorization": "Bearer " + made["token"]}
     assert [a["company"] for a in _call(browser, headers, "list_applications")[0]["applications"]] == ["Co-b"]
-    assert "add_lead" in {t["name"] for t in _rpc(browser, headers, "tools/list").json()["result"]["tools"]}
+    assert "execute" in {t["name"] for t in _rpc(browser, headers, "tools/list").json()["result"]["tools"]}
     assert browser.post("/api/connector/token", json={"scope": "admin"}).status_code == 422
     # revoking is per account: the owner's token survives the member's revoke
     owner_headers = _bearer(test_db, owner)
@@ -314,7 +311,7 @@ def test_oauth_sign_in_end_to_end(browser, test_db, owner):
 
     browser.cookies.clear()
     headers = {"Authorization": "Bearer " + tok["access_token"]}
-    assert "update_lead" in {t["name"] for t in _rpc(browser, headers, "tools/list").json()["result"]["tools"]}
+    assert "execute" in {t["name"] for t in _rpc(browser, headers, "tools/list").json()["result"]["tools"]}
     assert _call(browser, headers, "overview")[0]["applications"]["total"] == 1
     assert _rpc(browser, {"Authorization": "Bearer " + tok["refresh_token"]}, "ping").status_code == 401
 

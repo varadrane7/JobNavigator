@@ -446,7 +446,8 @@ def _delete_plan():
     from backend.models import db as m
     return [
         ("tracer_clicks", m.TracerClickEvent), ("tracer_links", m.TracerLink),
-        ("action_items", m.ActionItem), ("interviews", m.Interview), ("applications", m.Application),
+        ("action_items", m.ActionItem), ("email_threads", m.EmailThread), ("quarantine", m.QuarantinedProfile),
+        ("interviews", m.Interview), ("applications", m.Application),
         ("cover_letters", m.CoverLetter), ("resumes", m.Resume),
         ("job_locations", m.JobLocation), ("llm_calls", m.LlmCallLog),
         ("job_runs", m.JobRun), ("scrape_log", m.ScrapeLog), ("activity_log", m.ActivityLog),

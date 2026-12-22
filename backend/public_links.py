@@ -112,7 +112,13 @@ def resume_for_job(db, job: Job) -> Resume:
             .order_by(Resume.created_at.desc()).first())
     if copy is not None:
         return copy
-    name = plan.base_resumes_by_lane(db).get(plan.lane(job))
+    return base_for_lane(db, plan.lane(job))
+
+
+def base_for_lane(db, lane: str) -> Resume:
+    """The base résumé whose name says the lane (curator/plan.py), else the oldest base."""
+    from backend.curator import plan
+    name = plan.base_resumes_by_lane(db).get(lane)
     base = db.query(Resume).filter(Resume.is_base.is_(True), Resume.name == name).first() if name else None
     if base is None:
         base = db.query(Resume).filter(Resume.is_base.is_(True)).order_by(Resume.created_at).first()
