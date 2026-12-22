@@ -5,6 +5,7 @@ import '../theme.css'
 import { useToasts, ToastStack } from '../Toast'
 import { useFlashToast, useSettled, useWarm, NBSP, DASH } from '../hooks'
 import { EMPTY } from './ResumeSections'
+import { copyResumeLink } from '../resumeLink'
 import { ArchiveBand, Band, Button, Card, Chip, Heading, HeaderRow, Helper, Input, Label, Link, ModalPanel, Mono, NavLink, PageTitle, Pill, SearchInput, ShowMore, Spinner } from '../ui'
 
 const timeAgo = (s) => {
@@ -228,12 +229,15 @@ export default function V2Resumes() {
                           </Chip>
                         ))}
                         {(expanded.has('persona') ? (persona.copies || []) : (persona.copies || []).slice(0, 6)).map((c) => (
-                          <Chip key={c.id} onClick={(e) => { e.stopPropagation(); openResume(c.id) }} title={chipTitle(c, 'Persona', persona.avg_fit)} style={{ maxWidth: 250 }}>
+                          <React.Fragment key={c.id}>
+                          <Chip onClick={(e) => { e.stopPropagation(); openResume(c.id) }} title={chipTitle(c, 'Persona', persona.avg_fit)} style={{ maxWidth: 250 }}>
                             <span style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{copyLabel(c)}</span>
                             {c.score != null && <Mono size="sm" style={{ flex: '0 0 auto', color: scoreColor(c.score) }}>{c.score}</Mono>}
                             {/* ui: keep — 6px "unreviewed" dot, not a control */}
                             {c.fresh && <span title="Has tailoring changes you haven't reviewed" style={{ flex: '0 0 auto', width: 6, height: 6, borderRadius: 'var(--radius-control)', background: 'var(--warn)' }} />}
                           </Chip>
+                          <Link title="Copy a public link to this copy" onClick={(e) => { e.stopPropagation(); copyResumeLink(c.id, c.job_id, pushToast) }}>copy link</Link>
+                          </React.Fragment>
                         ))}
                         {(persona.copies?.length || 0) > 6 && (
                           <Link onClick={(e) => { e.stopPropagation(); toggleExpand('persona') }}>
@@ -260,6 +264,7 @@ export default function V2Resumes() {
                           {b.avg_fit}<span style={{ fontFamily: 'var(--sans)', fontSize: 10, lineHeight: 1, color: 'var(--muted)' }}> avg fit</span>
                         </span>
                       )}
+                      <Button variant="secondary" size="sm" title="Copy a public link to this résumé" onClick={(e) => { e.stopPropagation(); copyResumeLink(b.id, null, pushToast) }} style={b.avg_fit != null ? undefined : { marginLeft: 'auto' }}>Copy public link</Button>
                     </div>
                     {(copies.length > 0 || baseInflight.length > 0) && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -271,13 +276,16 @@ export default function V2Resumes() {
                           </Chip>
                         ))}
                         {(expanded.has(b.id) ? copies : copies.slice(0, 6)).map((c) => (
-                          <Chip key={c.id} onClick={(e) => { e.stopPropagation(); openResume(c.id) }} title={chipTitle(c, b.name, b.avg_fit)}
+                          <React.Fragment key={c.id}>
+                          <Chip onClick={(e) => { e.stopPropagation(); openResume(c.id) }} title={chipTitle(c, b.name, b.avg_fit)}
                             style={{ maxWidth: 250 }}>
                             <span style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{copyLabel(c)}</span>
                             {c.score != null && <Mono size="sm" style={{ flex: '0 0 auto', color: scoreColor(c.score) }}>{c.score}</Mono>}
                             {/* ui: keep — 6px "unreviewed" dot, not a control */}
                             {c.fresh && <span title="Has tailoring changes you haven't reviewed" style={{ flex: '0 0 auto', width: 6, height: 6, borderRadius: 'var(--radius-control)', background: 'var(--warn)' }} />}
                           </Chip>
+                          <Link title="Copy a public link to this copy" onClick={(e) => { e.stopPropagation(); copyResumeLink(c.id, c.job_id, pushToast) }}>copy link</Link>
+                          </React.Fragment>
                         ))}
                         {copies.length > 6 && (
                           <Link onClick={(e) => { e.stopPropagation(); toggleExpand(b.id) }}>

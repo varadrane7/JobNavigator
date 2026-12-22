@@ -18,6 +18,7 @@ import {
   SectionShell, SectionEditor, BandRule,
 } from './ResumeSections'
 import ResumeName from './ResumeName'
+import { copyResumeLink } from '../resumeLink'
 import { Band, Button, Check, ChoiceCard, ChoiceModal, ChoiceRow, FooterRow, Heading, HeaderRow, Helper, IconButton, Input, Label, Menu, MenuHead, MenuItem, ModalPanel, Mono, NavLink, Pill, Rule, ScoreRing, Spinner, Surface, Textarea, ToolbarTrigger } from '../ui'
 
 // contiguous prefix/suffix word diff → { before, removed, added, after }
@@ -576,6 +577,7 @@ export default function ResumeEditor() {
                   </Menu>
               )}
             </div>}
+            <Button variant="secondary" size="sm" title="Copy a public link to this résumé" onClick={() => copyResumeLink(id, doc?.is_base ? null : doc?.job_id, pushToast)}>Copy public link</Button>
             <DownloadMenu id={id} template={template} format={format} beforeDownload={flushSave} onError={(msg) => pushToast({ kind: 'error', msg })} />
           </HeaderRow>
           <Surface radius="none" style={{ flex: 1, minHeight: 0, position: 'relative' }}>
