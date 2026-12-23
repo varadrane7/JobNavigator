@@ -844,3 +844,26 @@ def test_page_limit_defaults_and_caps():
     assert lp._page_limit(2) == 2
     assert lp._page_limit(50) == lp.MAX_PAGES_CAP
     assert lp._page_limit("x") == lp.DEFAULT_MAX_PAGES
+
+
+class _EmptyStatePage:
+    async def evaluate(self, script):
+        return "No matching jobs found.\nSome other text"
+
+
+class _NonEmptyPage:
+    async def evaluate(self, script):
+        return "4 results"
+
+
+class _BrokenPage:
+    async def evaluate(self, script):
+        raise RuntimeError("page closed")
+
+
+@pytest.mark.asyncio
+async def test_says_no_matching_jobs_reads_linkedins_empty_state():
+    from backend.scraper.sources import linkedin_personal as lp
+    assert await lp._says_no_matching_jobs(_EmptyStatePage()) is True
+    assert await lp._says_no_matching_jobs(_NonEmptyPage()) is False
+    assert await lp._says_no_matching_jobs(_BrokenPage()) is False

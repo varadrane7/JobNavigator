@@ -1,7 +1,7 @@
 """Hiring Cafe extension capture: result parsing and POST /api/jobs/hiring-cafe-import."""
 import pytest
 
-from backend.scraper.sources import hiring_cafe as hc
+from backend.scraper.sources import hiring_cafe_extension as hc
 
 
 def _result(i="r1", **v5):
@@ -43,7 +43,7 @@ def test_parse_batch_dedups_by_id():
 
 def _hc_search(db, **kw):
     from backend.models.db import Search
-    s = Search(name="Hiring Cafe", search_mode="hiring_cafe", active=True, auto_scoring_depth="off", **kw)
+    s = Search(name="Hiring Cafe", search_mode="hiring_cafe_extension", active=True, auto_scoring_depth="off", **kw)
     db.add(s)
     db.commit()
     return s
@@ -81,3 +81,20 @@ def test_import_refuses_bad_bodies_and_paused_search(api_client, test_db, no_h1b
     test_db.commit()
     r = api_client.post("/api/jobs/hiring-cafe-import", json={"jobs": [_result()]})
     assert r.status_code == 200 and r.json()["new_jobs"] == 0
+
+
+def test_captured_searches_move_to_the_extension_mode_once(test_db):
+    from backend.models.db import Search
+    from backend.seed import migrate_hiring_cafe_extension
+    link = "https://hiring.cafe/?searchState=%7B%7D"
+    test_db.add_all([Search(name="Capture", search_mode="hiring_cafe"),
+                     Search(name="Link", search_mode="hiring_cafe", direct_url=link)])
+    test_db.commit()
+    assert migrate_hiring_cafe_extension(test_db) == 1
+    assert {s.name: s.search_mode for s in test_db.query(Search).all()} == {
+        "Capture": "hiring_cafe_extension", "Link": "hiring_cafe"}
+    # a link search saved later without its link stays what the user chose
+    test_db.add(Search(name="Draft", search_mode="hiring_cafe"))
+    test_db.commit()
+    assert migrate_hiring_cafe_extension(test_db) == 0
+    assert test_db.query(Search).filter(Search.name == "Draft").one().search_mode == "hiring_cafe"

@@ -788,6 +788,15 @@ async def _scrape_card_page(page, seen_ids: set, collection_name: str) -> list[d
     return jobs
 
 
+async def _says_no_matching_jobs(page) -> bool:
+    """True when LinkedIn rendered its empty state on a collection page."""
+    try:
+        text = await page.evaluate("() => document.body ? document.body.innerText : ''")
+    except Exception:
+        return False
+    return "no matching jobs found" in (text or "").lower()
+
+
 async def _scrape_page_with_clicks(page, seen_ids: set, collection_name: str) -> list[dict]:
     """Extract all cards on the page by clicking each to load its detail panel for salary + description, returning fully enriched job dicts."""
     if await page.query_selector(CARD_SELECTOR):
@@ -796,6 +805,8 @@ async def _scrape_page_with_clicks(page, seen_ids: set, collection_name: str) ->
     await _scroll_job_list(page)
 
     job_links = await page.query_selector_all('a[href*="/jobs/view/"]')
+    if not job_links:
+        return []
     # Build ordered unique list
     ordered = []
     for link in job_links:
@@ -997,6 +1008,10 @@ async def _scrape_collection(page, url: str, collection_name: str,
         logger.info(f"Page {page_num + 1}: {len(page_jobs)} new jobs")
 
         if not page_jobs:
+            if not all_jobs and await _says_no_matching_jobs(page):
+                logger.warning(
+                    f"LinkedIn: the '{collection_name}' collection has no matching jobs for this "
+                    "account (LinkedIn says: No matching jobs found)")
             logger.info(f"No new jobs on page {page_num + 1}, stopping pagination")
             break
 

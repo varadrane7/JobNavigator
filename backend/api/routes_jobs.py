@@ -94,9 +94,9 @@ async def hiring_cafe_import(request: Request, db: Session = Depends(get_db)):
 
     Body: {"jobs": [<result>, ...]}, the results as the page received them. They go through
     the account's Hiring Cafe search: its title and company filters, the body-exclusion scan
-    and inline analysis, then its auto-scoring depth (sources/hiring_cafe.py)."""
+    and inline analysis, then its auto-scoring depth (sources/hiring_cafe_extension.py)."""
     from backend.models.db import Search
-    from backend.scraper.sources.hiring_cafe import MAX_BATCH, import_jobs
+    from backend.scraper.sources.hiring_cafe_extension import MAX_BATCH, import_jobs
     try:
         data = await request.json()
     except Exception:
@@ -104,7 +104,7 @@ async def hiring_cafe_import(request: Request, db: Session = Depends(get_db)):
     if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
         raise HTTPException(status_code=422, detail="jobs must be a list of Hiring Cafe results")
     raw = [j for j in data["jobs"] if isinstance(j, dict)][:MAX_BATCH]
-    search = db.query(Search).filter(Search.search_mode == "hiring_cafe").first()
+    search = db.query(Search).filter(Search.search_mode == "hiring_cafe_extension").first()
     if search is None:
         raise HTTPException(status_code=409, detail="This account has no Hiring Cafe search; restart the backend to seed it")
     if not search.active:
