@@ -696,6 +696,7 @@ export default function Settings() {
         B('Nag · applications/day', 'The daily application target the nag counts against.', 'nag_apply_target', { mono: true, int: true, w: '135px' }),
         B('Nag · requests/day', 'The daily connection-request target the nag counts against.', 'nag_request_target', { mono: true, int: true, w: '135px' }),
         B('Invites per day', 'Connection requests a day: People shows only this many new leads as Due, the rest wait for tomorrow, and the nag stops asking at the cap. Above 12 counts as 12; 0 counts as 8.', 'invites_daily_cap', { mono: true, int: true, w: '135px' }),
+        B('Outreach jobs per day', 'Applied jobs a day that Muse looks for people at, best fit first. Staffing agencies are left out. The rest get only the application follow-up. 0 = no limit; default 10.', 'outreach_jobs_per_day', { mono: true, int: true, w: '135px' }),
         B('Follow-ups per lead', 'How many follow-ups a lead gets when nobody answers, then it is closed as no reply. 0 turns them off; invalid counts as 2; at most 5.', 'followup_max', { mono: true, int: true, w: '135px' }),
         B('Follow-up days', 'Days after the request or message when each follow-up is due, rising and comma-separated (default 4,9).', 'followup_days', { mono: true, w: '135px' }),
         BT('Nag me now', 'Sends today’s nag to Telegram.', 'Send', async () => { const { data } = await api.post('/nag/send'); flash(data.sent ? 'Sent' : 'Telegram is off or not linked') }),

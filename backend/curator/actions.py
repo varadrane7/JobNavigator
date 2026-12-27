@@ -9,7 +9,8 @@ Three queues in one table (`ActionItem`):
 * Muse's (LinkedIn and outreach): an `outreach` task per application that moves to applied
   (`queue_outreach_for_flush`, from a before_flush listener in models/db.py, so every path counts:
   dashboard, extension, connector, Telegram), and an `app_follow_up` on an application with no reply after
-  5-7 business days, and again after 14. Muse finds the person; Varad is never asked to. Muse lists them
+  5-7 business days, and again after 14. Outreach is kept to the best-fit jobs of each day and leaves out
+  agencies (`split_outreach`). Muse finds the person; Varad is never asked to. Muse lists them
   with `muse_queue` and closes them with `complete_task`, linking the leads it created.
 * Duet's (email and scheduling): mostly worked out from the threads (curator/email_threads.py); what is
   stored here is a `handoff`, a task one agent leaves for the other.
@@ -36,6 +37,8 @@ HANDOFF = "handoff"
 VARAD, MUSE, DUET = "varad", "muse", "duet"
 AGENTS = (MUSE, DUET)
 TASK_KINDS = (OUTREACH, APP_FOLLOW_UP, HANDOFF)      # what an agent closes with complete_task
+DEFAULT_OUTREACH_PER_DAY = 10
+NOT_QUEUED = "Not queued: "      # how the result of an outreach task the app closed itself starts
 MAX_TEXT = 2000
 # Business days after applying when a follow-up is due (a standard cadence): the first between
 # 5 and 7, the second from 14 (only after a first). Applications already past a window when it is first
@@ -70,6 +73,79 @@ def open_items(db, owner: str, today: Optional[date] = None, kinds=None) -> list
     if kinds:
         q = q.filter(ActionItem.kind.in_(kinds))
     return q.order_by(ActionItem.created_at).all()
+
+
+# A posting written by an agency for somebody else: nobody at the named company is hiring for the role.
+_CLIENT_POST = re.compile(r"\b(?:our|my) client(?:,| is | has | seeks | needs )|\b(?:for|on behalf of) (?:our|my) client\b(?!['’\s-]*(?:s\b|"
+                          r"facing|engagement|team|service|success|base|project|deliver|portfolio|relationship))", re.I)
+_UNNAMED = re.compile(r"^\W*(?:(?:a |an )?(?:stealth|confidential|undisclosed|unnamed|anonymous)\b.*|unknown|n/?a)?\W*$", re.I)
+
+
+def no_direct_employer(job: Optional[Job]) -> Optional[str]:
+    """Why there is nobody to look for at the job's company: a staffing agency, or no company named. Else None. Pure."""
+    from backend.curator.plan import AGENCY_RE
+    from backend.curator.scoring import DEFAULT_COMPANY_EXCLUDE, company_excluded
+    if job is None:
+        return None
+    if _UNNAMED.match(job.company or ""):
+        return "no company named"
+    if AGENCY_RE.search(job.company or "") or company_excluded(job.company or "", DEFAULT_COMPANY_EXCLUDE):
+        return "staffing agency"
+    if _CLIENT_POST.search(job.description or ""):
+        return "agency posting for an unnamed client"
+    return None
+
+
+def outreach_per_day(db) -> int:
+    """Setting outreach_jobs_per_day. 0 = no limit; invalid or negative -> 10."""
+    from backend.accounts.settings import get_setting
+    try:
+        value = int(str(get_setting(db, "outreach_jobs_per_day")).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_OUTREACH_PER_DAY
+    return value if value >= 0 else DEFAULT_OUTREACH_PER_DAY
+
+
+def split_outreach(db, today: Optional[date] = None) -> tuple[list, list]:
+    """(tasks to work, best fit first; [(task, why)] to close). Closed are agencies and unnamed companies, and
+    what falls outside the best outreach_jobs_per_day of the day it was queued. Tasks Muse already closed use up that
+    day's places. Reads only: trim_outreach does the closing, so a queue read is right between two runs."""
+    from backend.curator.followups import local_date
+    items = open_items(db, MUSE, today, kinds=(OUTREACH,))
+    if not items:
+        return [], []
+    jobs = {j.id: j for j in db.query(Job).filter(Job.id.in_({i.job_id for i in items if i.job_id})).all()}
+    limit = outreach_per_day(db)
+    used: dict = {}
+    since = min(i.created_at for i in items) - timedelta(days=1)
+    for created, result in db.query(ActionItem.created_at, ActionItem.result).filter(
+            ActionItem.kind == OUTREACH, ActionItem.status == "done", ActionItem.created_at >= since).all():
+        if not (result or "").startswith(NOT_QUEUED):
+            used[local_date(created)] = used.get(local_date(created), 0) + 1
+
+    def fit(item):
+        job = jobs.get(item.job_id)
+        return -(job.best_cv_score or 0) if job is not None else 0
+    keep, drop = [], []
+    for item in sorted(items, key=fit):         # stable: the older one first at the same fit
+        why = no_direct_employer(jobs.get(item.job_id))
+        day = local_date(item.created_at)
+        if why is None and limit and used.get(day, 0) >= limit:
+            why = f"outside the best {limit} jobs of the day"
+        if why:
+            drop.append((item, why))
+        else:
+            used[day] = used.get(day, 0) + 1
+            keep.append(item)
+    return keep, drop
+
+
+def trim_outreach(db, today: Optional[date] = None) -> int:
+    """Close the outreach tasks split_outreach drops, with the reason as result. Does not commit."""
+    _, drop = split_outreach(db, today)
+    for item, why in drop:
+        item.status, item.done_at, item.snoozed_until, item.result = "done", utcnow(), None, NOT_QUEUED + why
+    return len(drop)
 
 
 def get_item(db, ref) -> ActionItem:
@@ -612,7 +688,7 @@ def raise_app_follow_ups(db, today: Optional[date] = None) -> list:
     new = []
     for app, job in rows:
         applied_on = local_date(app.applied_at)
-        if applied_on is None or job.id in unstarted:
+        if applied_on is None or job.id in unstarted or no_direct_employer(job):
             continue
         age = business_days(applied_on, today)
         for n, low, high in FOLLOW_UP_WINDOWS:

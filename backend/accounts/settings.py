@@ -133,7 +133,7 @@ _SECTIONS = [
     # when it runs, the search service and the embedding model are the install's.
     ("curator", "Daily curator", POLICY, OWN, ["curator"], [
         "curate_countries", "outreach_drafts_enabled", "hiring_post_comment_dm", "linkedin_mock_daily_cap", "linkedin_main_daily_cap", "linkedin_cooldown_hours",
-        "nag_apply_target", "nag_request_target", "invites_daily_cap", "people_company_cap", "followup_max", "followup_days", "followup_close_after_days", "followup_daily_limit", "due_ageing_days", "nag_calendar"]),
+        "nag_apply_target", "nag_request_target", "invites_daily_cap", "outreach_jobs_per_day", "people_company_cap", "followup_max", "followup_days", "followup_close_after_days", "followup_daily_limit", "due_ageing_days", "nag_calendar"]),
     ("curator_llm", "Curator model", POLICY, INHERIT, ["curator"], [
         "curator_llm_provider", "curator_llm_model", "curator_llm_api_key", "curator_llm_effort",
         "curator_fallback_llm_provider", "curator_fallback_llm_model", "curator_fallback_llm_api_key",

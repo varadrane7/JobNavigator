@@ -65,6 +65,40 @@ def test_muse_queue_shows_the_task_with_hints_and_complete_outreach_links_leads(
     assert _call(test_db, "muse_queue")["totals"]["outreach"] == 0
 
 
+def test_outreach_leaves_out_agencies_and_unnamed_companies(test_db):
+    from backend.curator.actions import no_direct_employer
+    why = lambda company, text="": no_direct_employer(Job(company=company, description=text))
+    assert why("Acme Staffing") and why("Kforce Inc") and why("Stealth Startup") and why("")
+    assert why("Wilson Brown", "Our client is a Series A startup") and why("Cloud Reboot", "A role for our client, a US fintech")
+    assert why("Acme", "You build tools for our client-facing teams and our clients") is None
+    assert why("NA-KD") is None and why("Stripe", "Join the Payments team") is None
+
+
+def test_outreach_keeps_the_best_fit_of_each_day_and_closes_the_rest_in_the_upkeep(test_db):
+    from backend.curator import plan
+    put_setting(test_db, "outreach_jobs_per_day", "2")
+    for name, fit in (("Low", 70), ("Best", 95), ("Mid", 85), ("Worked", 60)):
+        j = _job(test_db, company=name, best_cv_score=fit)
+        test_db.add(Application(job_id=j.id, status="applied"))
+        test_db.commit()
+    agency = _job(test_db, company="Acme Staffing", best_cv_score=99)
+    test_db.add(Application(job_id=agency.id, status="applied"))
+    test_db.commit()
+    names = lambda: [t["company"] for t in _call(test_db, "muse_queue")["outreach"]]
+    assert names() == ["Best", "Mid"]
+    assert test_db.query(ActionItem).filter(ActionItem.status == "open").count() == 5      # a read closes nothing
+    worked = test_db.query(ActionItem).join(Job, Job.id == ActionItem.job_id).filter(Job.company == "Worked").one()
+    _call(test_db, "complete_outreach", {"task_id": str(worked.id), "skip": True})
+    assert names() == ["Best"]                                       # a task Muse did takes one of the day's places
+    assert plan.scorecard_numbers(test_db)["outreach_waiting"] == 1
+    assert plan.daily_upkeep(test_db)["outreach_trimmed"] == 3
+    assert names() == ["Best"] and plan.daily_upkeep(test_db)["outreach_trimmed"] == 0
+    results = {r for (r,) in test_db.query(ActionItem.result).filter(ActionItem.result.like("Not queued: %"))}
+    assert results == {"Not queued: staffing agency", "Not queued: outside the best 2 jobs of the day"}
+    put_setting(test_db, "outreach_jobs_per_day", "0")
+    assert names() == ["Best"]
+
+
 # ── Ask Varad ───────────────────────────────────────────────────────────────
 
 def test_ask_varad_list_snooze_and_done(test_db):

@@ -107,6 +107,7 @@ DEFAULT_SETTINGS = {
     "followup_daily_limit": ("8", "Most follow-ups the Due list shows in one day, so leads that were open before the schedule existed come up over several days (default 8)"),
     "followup_days": ("4,9", "Days after the connection request or message when each follow-up is due, comma-separated and rising (default 4,9; invalid counts as default)"),
     "invites_daily_cap": ("8", "Connection requests a day (People screen and nag). Above 12 counts as 12; 0 or invalid counts as 8"),
+    "outreach_jobs_per_day": ("10", "Applied jobs a day that get an outreach task for Muse, best fit first; the rest get only the application follow-up. 0 = no limit; invalid counts as 10"),
     "people_company_cap": ("5", "Companies a day the US job lane searches for people (each costs 2-3 LinkedIn loads of the run's share; a company searched in the last 30 days is not searched again). At most 10"),
     "nag_calendar": ("{}", "JSON {\"YYYY-MM-DD\": \"task\"}: the day's planned post or task, added to the nag"),
     "llm_local_api_key": ("", "Token of the local model server (LM Studio: Developer › Server settings › Require API key). Empty = none"),

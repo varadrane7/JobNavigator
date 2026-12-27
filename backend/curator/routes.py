@@ -122,7 +122,7 @@ def plan_today(more: int = 0, db: Session = Depends(get_db)):
                      "sponsor": plan.sponsor_flag(j), "lane": ln, "base_resume": resumes.get(ln),
                      **({"older": True} if older else {})})
     return {"apply": jobs, "target": target, "applied_today": done, "asks": [actions.row(db, a) for a in actions.open_items(db, actions.VARAD)],
-            "outreach": [actions.row(db, o) for o in actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))],
+            "outreach": [actions.row(db, o) for o in actions.split_outreach(db)[0]],
             "sent": actions.sent_emails(db, today_only=True)}
 
 

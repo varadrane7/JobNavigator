@@ -131,7 +131,7 @@ def muse_queue(db, limit: int = DEFAULT_TASKS, guide: bool = False) -> dict:
     referrals = [c for c in db.query(Contact).filter(Contact.status == "replied", Contact.job_id.isnot(None),
                                                      Contact.last_action_at >= since)
                  .order_by(Contact.last_action_at.desc()).all() if c.message_stage != sequence.REFERRAL_ASKED]
-    tasks = actions.open_items(db, actions.MUSE, kinds=(actions.OUTREACH,))
+    tasks, _ = actions.split_outreach(db)
     company = actions.open_items(db, actions.MUSE, kinds=(actions.APP_FOLLOW_UP,))
     asks = [i for i in actions.open_items(db, actions.VARAD) if _is(i.agent, "muse")]
     handoffs = _handoffs(db, actions.MUSE)
