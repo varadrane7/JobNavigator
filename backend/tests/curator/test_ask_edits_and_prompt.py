@@ -116,6 +116,20 @@ def test_resolving_from_the_web_edits_the_message_and_drops_the_buttons(test_db,
     assert "reply_markup" not in edit["json"]
 
 
+def test_applying_to_the_job_edits_the_message_of_its_apply_ask(test_db, bot):
+    from backend.models.db import ActivityLog
+    job = _job(test_db)
+    item = _ask(test_db, kind="apply", job_id=job.id, dedupe_key=f"apply:{job.id}", tg_chat_id="42", tg_message_id=7)
+    test_db.add(Application(job_id=job.id, status="applied"))
+    test_db.commit()
+    (edit,) = bot
+    assert edit["json"]["message_id"] == 7 and "<i>applied</i>" in edit["json"]["text"]
+    test_db.refresh(item)
+    assert item.status == "done"
+    logged = [r for r in test_db.query(ActivityLog).all() if (r.details or {}).get("ask_id") == str(item.id)]
+    assert len(logged) == 1 and logged[0].account_id == item.account_id
+
+
 def test_a_rolled_back_resolve_edits_nothing_and_an_ask_without_a_message_neither(test_db, bot):
     from backend.curator import actions
     item = _ask(test_db, tg_chat_id="42", tg_message_id=7)

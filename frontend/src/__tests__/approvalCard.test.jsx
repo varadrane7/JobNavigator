@@ -39,4 +39,19 @@ describe('ApprovalCard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     expect(screen.getByRole('button', { name: 'Yes, send' })).toBeTruthy()
   })
+
+  it('an apply ask has the posting link and Applied / Skip / Snooze, no Done', () => {
+    const onJob = vi.fn()
+    const onResolve = vi.fn()
+    const a = { id: 'a2', kind: 'apply', text: 'Fresh', job_id: 'j1', title: 'Engineer', company: 'Acme', job_url: 'https://example.com/j' }
+    render(<ApprovalCard a={a} onResolve={onResolve} onJob={onJob} />)
+    expect(screen.getByText('Apply now')).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Open posting' }).getAttribute('href')).toBe('https://example.com/j')
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Applied' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Skip' }))
+    expect(onJob.mock.calls.map((c) => c[1])).toEqual(['applied', 'skip'])
+    fireEvent.click(screen.getByRole('button', { name: 'Snooze 1 day' }))
+    expect(onResolve).toHaveBeenCalledWith(a, 'snooze')
+  })
 })

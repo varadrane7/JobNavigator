@@ -272,7 +272,7 @@ def morning_plan(db, today: Optional[date] = None, now: Optional[datetime] = Non
             label = actions.KIND_LABEL.get(a.kind, a.kind)
             lines.append(f"{i}. <i>{html.escape(label)}</i>: {actions.ask_line(r)}")
             if i <= MAX_ASK_BUTTONS:
-                kb_rows.append([{"text": f"✅ {i}", "callback_data": actions.CB_DONE + r["id"]},
+                kb_rows.append([{"text": f"✅ {i}", "callback_data": actions.done_callback(r)},
                                 {"text": f"💤 {i}", "callback_data": actions.CB_SNOOZE + r["id"]}])
         if len(asks) > MAX_ASK_BUTTONS:
             lines.append(f"<i>Buttons for 1-{MAX_ASK_BUTTONS}; the rest on Today.</i>")

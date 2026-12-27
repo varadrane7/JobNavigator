@@ -769,7 +769,7 @@ def ask_varad(db, args):
     except actions.ActionError as exc:
         raise ToolError(str(exc))
     db.commit()
-    pushed = actions.push_ask_sync(db, item)
+    pushed = not item.tg_message_id and actions.push_ask_sync(db, item)      # a reused apply ask is not sent twice
     return {**actions.row(db, item), "sent_to_telegram": pushed}
 
 
@@ -1284,13 +1284,14 @@ TOOLS: tuple[Tool, ...] = (
                  ["application_id"]), update_application, write=True, title="Update an application"),
     Tool("ask_varad", "Ask Varad to do something only he can do, and push it to his Telegram at once with Done and "
          "Snooze buttons: kind send_resume (send a résumé to someone on LinkedIn), send_email (an email, with "
-         "attachments), reply_decision (a reply needs his decision), other. text says exactly what to do and why. "
+         "attachments), reply_decision (a reply needs his decision), apply (apply to this job now: needs job_id; his Applied "
+         "or Skip tap updates the job), other. text says exactly what to do and why. "
          "Give lead_id or job_id when it is about one, resume (the résumé's name) and attachments (file names) when "
          "files are involved, link (the LinkedIn thread or profile), and agent (your name). Never send files yourself. "
          "For an email prefer draft_email. send_email needs a ready draft: {to, cc, subject, body (plain text), attachments (résumé ids "
          "from list_resumes: the tailored copy or a base)}; Varad reviews it and sends it from the app with one "
          "confirmed tap (the PDF goes out as <Name>_Resume_<Company>.pdf). Nothing is sent without him.",
-         _schema({"kind": {"type": "string", "enum": ["send_resume", "send_email", "reply_decision", "other"]},
+         _schema({"kind": {"type": "string", "enum": ["send_resume", "send_email", "reply_decision", "apply", "other"]},
                   "text": {"type": "string", "maxLength": 2000}, "lead_id": {"type": "string"},
                   "job_id": {"type": "string", "description": "A job's id or number"},
                   "resume": {"type": "string", "description": "The résumé to send, by name"},
@@ -1312,7 +1313,8 @@ TOOLS: tuple[Tool, ...] = (
          _schema({"status": {"type": "string", "enum": ["open", "snoozed", "done", "all"]}, "limit": _LIMIT}),
          list_asks, title="List asks"),
     Tool("resolve_ask", "Close an ask (action done) or put it off (action snooze, days 1-30, default 1); note says "
-         "what happened. Only when Varad really did it or asked you to snooze it.",
+         "what happened. Only when Varad really did it or asked you to snooze it. done on an apply ask only closes it: the job is not "
+         "marked applied.",
          _schema({"ask_id": {"type": "string"}, "action": {"type": "string", "enum": ["done", "snooze"]},
                   "days": {"type": "integer", "minimum": 1, "maximum": 30}, "note": {"type": "string"}, "agent": _AGENT},
                  ["ask_id", "action"]), resolve_ask, write=True, title="Resolve an ask"),

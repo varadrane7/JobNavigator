@@ -129,7 +129,7 @@ def plan_today(more: int = 0, db: Session = Depends(get_db)):
 class AskIn(BaseModel):
     """An ask for Varad: the same fields as the connector's ask_varad."""
     model_config = {"extra": "forbid"}
-    kind: str                          # send_resume | send_email | reply_decision | other
+    kind: str                          # send_resume | send_email | reply_decision | apply | other
     text: str
     lead_id: Optional[str] = None
     job_id: Optional[str] = None       # a job's id or its number
@@ -155,7 +155,7 @@ def create_ask(body: AskIn, db: Session = Depends(get_db)):
     except actions.ActionError as e:
         raise HTTPException(404 if "no such" in str(e) else 422, str(e))
     db.commit()
-    pushed = actions.push_ask_sync(db, item)
+    pushed = not item.tg_message_id and actions.push_ask_sync(db, item)      # a reused apply ask is not sent twice
     return {**actions.row(db, item), "sent_to_telegram": pushed}
 
 

@@ -154,6 +154,86 @@ def test_an_ask_message_has_done_and_snooze_buttons(test_db):
     assert [b["callback_data"][:8] for b in kb["inline_keyboard"][0]] == ["askdone_", "asksnz_" + str(item.id)[0]]
 
 
+def _apply_ask(db, job, **kw):
+    return _call(db, "ask_varad", {"kind": "apply", "text": "Fresh and a strong fit", "job_id": str(job.id), **kw})
+
+
+def test_an_apply_ask_needs_an_unapplied_job_and_is_not_duplicated(test_db):
+    from backend.connector import tools
+    with pytest.raises(tools.ToolError, match="needs a job_id"):
+        tools.call(test_db, "ask_varad", {"kind": "apply", "text": "x"}, True)
+    j = _job(test_db)
+    assert _apply_ask(test_db, j)["id"] == _apply_ask(test_db, j)["id"]
+    assert test_db.query(ActionItem).filter(ActionItem.kind == "apply").count() == 1
+    marked, has_app = _job(test_db, company="B", status="applied"), _job(test_db, company="C")
+    test_db.add(Application(job_id=has_app.id, status="rejected"))
+    test_db.commit()
+    for job in (marked, has_app):
+        with pytest.raises(tools.ToolError, match="already has an application"):
+            _apply_ask(test_db, job)
+
+
+def test_a_reused_apply_ask_is_not_sent_to_telegram_twice(test_db, monkeypatch):
+    from backend.curator import actions
+    pushed = []
+
+    def push(db, item):
+        pushed.append(item.id)
+        item.tg_chat_id, item.tg_message_id = "42", 7
+        db.commit()
+        return True
+    monkeypatch.setattr(actions, "push_ask_sync", push)
+    j = _job(test_db)
+    assert _apply_ask(test_db, j)["sent_to_telegram"] is True
+    assert _apply_ask(test_db, j)["sent_to_telegram"] is False
+    assert len(pushed) == 1
+
+
+def test_an_apply_ask_message_has_applied_skip_and_snooze(test_db):
+    from backend.curator import actions
+    j = _job(test_db, apply_url="https://acme.example/apply/1")
+    r = _apply_ask(test_db, j)
+    text, kb = actions.ask_message(r)
+    assert "Apply now" in text and "Acme · Software Engineer" in text and "https://acme.example/apply/1" in text
+    (buttons,) = kb["inline_keyboard"]
+    assert [b["callback_data"] for b in buttons] == [f"applied_{j.id}", f"skip_{j.id}", actions.CB_SNOOZE + r["id"]]
+    assert all(len(b["callback_data"].encode()) <= 64 for b in buttons)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("button, status, result, apps", [("applied_", "applied", "applied", 1), ("skip_", "skip", "skipped", 0)])
+async def test_the_apply_ask_buttons_change_the_job_and_close_the_ask(test_db, button, status, result, apps):
+    from backend.notifier import telegram as tg
+    j = _job(test_db, status="skip")            # closes even when the status was that already
+    ask_id = _apply_ask(test_db, j)["id"]
+    for _ in range(2):                          # a second tap changes nothing
+        await tg.handle_callback(f"{button}{j.id}")
+    test_db.expire_all()
+    item = test_db.query(ActionItem).filter(ActionItem.kind == "apply").one()
+    assert (str(item.id), item.status, item.result) == (ask_id, "done", result)
+    assert test_db.get(Job, j.id).status == status
+    assert test_db.query(Application).filter(Application.job_id == j.id).count() == apps
+
+
+def test_applying_by_another_route_closes_a_snoozed_apply_ask(api_client, test_db):
+    j, other = _job(test_db), _job(test_db, company="Other")
+    ask = _apply_ask(test_db, j)
+    _apply_ask(test_db, other)
+    _call(test_db, "resolve_ask", {"ask_id": ask["id"], "action": "snooze"})
+    assert api_client.patch(f"/api/jobs/{j.id}", json={"status": "applied"}).status_code == 200
+    test_db.expire_all()
+    left = test_db.query(ActionItem).filter(ActionItem.kind == "apply", ActionItem.status != "done").all()
+    assert [i.job_id for i in left] == [other.id]
+
+
+def test_an_agent_closing_an_apply_ask_does_not_mark_the_job_applied(test_db):
+    j = _job(test_db)
+    done = _call(test_db, "resolve_ask", {"ask_id": _apply_ask(test_db, j)["id"], "action": "done", "agent": "muse"})
+    test_db.expire_all()
+    assert done["status"] == "done" and test_db.get(Job, j.id).status == "new"
+    assert test_db.query(Application).count() == 0
+
+
 # ── application follow-ups ──────────────────────────────────────────────────
 
 def test_business_days():

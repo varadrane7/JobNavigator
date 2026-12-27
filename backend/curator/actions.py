@@ -4,7 +4,8 @@ Three queues in one table (`ActionItem`):
 
 * Varad's ("Ask Varad"): steps only the user can take. An agent raises them through the connector
   (`ask_varad`, `draft_email`): send a résumé to someone, approve an email, decide how to answer a reply, or
-  anything else. The app raises the interview ones itself (curator/interviews.py). Each new ask is
+  anything else. An `apply` ask ("apply to this job now") closes when the job is applied to or skipped, by any
+  path (`close_apply_asks_for_flush`). The app raises the interview ones itself (curator/interviews.py). Each new ask is
   pushed to Telegram with Done / Snooze 1 day buttons; open asks show on Today and in the morning plan.
 * Muse's (LinkedIn and outreach): an `outreach` task per application that moves to applied
   (`queue_outreach_for_flush`, from a before_flush listener in models/db.py, so every path counts:
@@ -30,7 +31,8 @@ from backend.tz import local_today
 
 logger = logging.getLogger("jobnavigator.curator.actions")
 
-ASK_KINDS = ("send_resume", "send_email", "reply_decision", "other")
+APPLY = "apply"
+ASK_KINDS = ("send_resume", "send_email", "reply_decision", APPLY, "other")
 APP_FOLLOW_UP = "app_follow_up"
 OUTREACH = "outreach"
 HANDOFF = "handoff"
@@ -356,7 +358,8 @@ def _same_email(db, draft: dict, job_id, post_id, thread_id) -> Optional[ActionI
 def create_ask(db, data: dict) -> ActionItem:
     """A new ask for Varad from an agent. Keys: kind, text, lead_id, job_id (a Job), resume, attachments,
     link, agent, and for kind send_email a `draft` (clean_draft) that Varad can send from the app: an agent's
-    (agent named, or from_agent set) must have a recipient, and must not repeat an open one. draft_email adds post, resume_row and thread (rows),
+    (agent named, or from_agent set) must have a recipient, and must not repeat an open one. Kind apply needs a job
+    not applied to yet; an ask still waiting for that job is returned instead of a second one. draft_email adds post, resume_row and thread (rows),
     application_id, and draft_extra (what the app keeps on the draft). Does not commit."""
     kind = str(data.get("kind") or "").strip()
     if kind not in ASK_KINDS:
@@ -369,6 +372,16 @@ def create_ask(db, data: dict) -> ActionItem:
     if data.get("lead_id"):
         lead_id = get_lead_id(db, data["lead_id"])
     job: Optional[Job] = data.get("job")
+    dedupe_key = None
+    if kind == APPLY:
+        if job is None:
+            raise ActionError("an apply ask needs a job_id")
+        if job.status == "applied" or db.query(Application.id).filter(Application.job_id == job.id).first() is not None:
+            raise ActionError("this job already has an application")
+        dedupe_key = f"{APPLY}:{job.id}"
+        waiting = (db.query(ActionItem).filter(ActionItem.dedupe_key == dedupe_key, ActionItem.status != "done").first())
+        if waiting is not None:
+            return waiting
     draft = data.get("draft")
     if draft is not None and kind != "send_email":
         raise ActionError("a draft goes only with kind send_email")
@@ -394,7 +407,7 @@ def create_ask(db, data: dict) -> ActionItem:
                       resume_name=_short_text(data.get("resume"), "resume"),
                       attachments=[a.strip() for a in attachments if a.strip()] if attachments else None,
                       link=_short_text(data.get("link"), "link"),
-                      agent=agent, draft=draft)
+                      agent=agent, draft=draft, dedupe_key=dedupe_key)
     db.add(item)
     if draft:
         log_drafted(db, item, company=job.company if job is not None else None)
@@ -632,6 +645,23 @@ def queue_outreach_for_flush(session) -> None:
             logger.warning(f"could not queue outreach for application {getattr(app, 'id', None)}: {e}")
 
 
+def close_apply_asks_for_flush(session) -> None:
+    """before_flush: a job that got an application, or whose status was set to applied or skip (even when it was
+    that already), has its apply ask closed. Every path counts, as for the outreach task."""
+    results = {o.job_id: "applied" for o in session.new if isinstance(o, Application) and o.job_id is not None}
+    for o in session.dirty:
+        if isinstance(o, Job) and "status" in sa_inspect(o).committed_state and o.status in ("applied", "skip"):
+            results[o.id] = "applied" if o.status == "applied" else "skipped"
+    for job_id, result in results.items():
+        try:
+            with session.no_autoflush:
+                for item in session.query(ActionItem).filter(ActionItem.dedupe_key == f"{APPLY}:{job_id}",
+                                                             ActionItem.status != "done").all():
+                    resolve(session, item, "done", note=result)
+        except Exception as e:      # never block the write itself
+            logger.warning(f"could not close the apply ask of job {job_id}: {e}")
+
+
 def _drop_outreach_of_deleted(session) -> None:
     """An application deleted (the dashboard's Undo of Applied, a delete) takes back the outreach task it
     queued, while Muse has not started it (still open, no leads linked) and no other application is left."""
@@ -719,7 +749,7 @@ def raise_app_follow_ups(db, today: Optional[date] = None) -> list:
 # ── Telegram ─────────────────────────────────────────────────────────────────
 
 KIND_LABEL = {"send_resume": "Send résumé", "send_email": "Send email", "reply_decision": "Reply needs a decision",
-              "other": "Ask", APP_FOLLOW_UP: "Application follow-up", OUTREACH: "Outreach", HANDOFF: "Handoff",
+              APPLY: "Apply now", "other": "Ask", APP_FOLLOW_UP: "Application follow-up", OUTREACH: "Outreach", HANDOFF: "Handoff",
               "interview_prep": "Interview prep", "interview_docs": "Interview prep prompt"}
 
 
@@ -746,6 +776,11 @@ def ask_line(r: dict, html_mode: bool = True) -> str:
     return " · ".join(parts)
 
 
+def done_callback(r: dict) -> str:
+    """The callback of an ask's ✅ button. An apply ask has no plain Done: it is the job's own Applied button."""
+    return f"applied_{r['job_id']}" if r["kind"] == APPLY and r.get("job_id") else CB_DONE + r["id"]
+
+
 def ask_message(r: dict) -> tuple[str, dict]:
     """(HTML text, inline keyboard) for one ask."""
     import html as _h
@@ -753,6 +788,8 @@ def ask_message(r: dict) -> tuple[str, dict]:
     if r.get("company") and r["kind"] != APP_FOLLOW_UP:
         lines.append(f"Job: {_h.escape(r['company'])} · {_h.escape(r.get('title') or '')}")
     link = r.get("link") or (r.get("job_url") if r["kind"] in (APP_FOLLOW_UP, "interview_prep") else None)
+    if r["kind"] == APPLY:
+        link = r.get("job_url") or link
     if link:
         lines.append(_h.escape(link, quote=False))
     d = r.get("draft")
@@ -769,8 +806,11 @@ def ask_message(r: dict) -> tuple[str, dict]:
         lines.append(f"<pre>{_h.escape(r['prompt'], quote=False)}</pre>")
     if r.get("agent"):
         lines.append(f"<i>from {_h.escape(r['agent'])}</i>")
-    buttons = [{"text": "✅ Done", "callback_data": CB_DONE + r["id"]},
+    apply = r["kind"] == APPLY and r.get("job_id")
+    buttons = [{"text": "✅ Applied" if apply else "✅ Done", "callback_data": done_callback(r)},
                {"text": "💤 Snooze 1 day", "callback_data": CB_SNOOZE + r["id"]}]
+    if apply:
+        buttons.insert(1, {"text": "❌ Skip", "callback_data": f"skip_{r['job_id']}"})
     if draft_ready(d):
         buttons.insert(0, {"text": "📧 Send", "callback_data": CB_SEND + r["id"]})
     return "\n".join(lines), {"inline_keyboard": [buttons]}
