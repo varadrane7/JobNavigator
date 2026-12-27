@@ -14,6 +14,8 @@ MAX_ROWS = 500
 
 
 def _group(item: ActionItem) -> str:
+    if item.kind == "apply":
+        return "other"
     if item.kind == "send_email":
         return "emails"
     if item.kind in ("send_resume", "reply_decision") or item.lead_id or "linkedin.com" in (item.link or "").lower():

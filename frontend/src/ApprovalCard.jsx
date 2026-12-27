@@ -6,7 +6,7 @@ import { Button, Card, Helper, Input, Label, Link, Tag, Textarea } from './ui'
 // linked, what it is about, and for a send_email ask the draft with Send behind a confirm that names the
 // recipient. Nothing is sent without that second tap.
 
-export const ASK_LABEL = { send_resume: 'Send résumé', send_email: 'Send email', reply_decision: 'Reply needs a decision', other: 'Ask', app_follow_up: 'Application follow-up', interview_prep: 'Interview prep', interview_docs: 'Interview prep prompt' }
+export const ASK_LABEL = { send_resume: 'Send résumé', send_email: 'Send email', reply_decision: 'Reply needs a decision', apply: 'Apply now', other: 'Ask', app_follow_up: 'Application follow-up', interview_prep: 'Interview prep', interview_docs: 'Interview prep prompt' }
 
 const splitAddrs = (t) => String(t || '').split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean)
 
@@ -87,11 +87,12 @@ function ResumeLine({ resume }) {
 const replySubject = (a) => a.thread?.subject || a.thread_subject
   || (a.draft?.in_reply_to || /^re:/i.test(a.draft?.subject || '') ? String(a.draft.subject || '').replace(/^(re:\s*)+/i, '') : null)
 
-export default function ApprovalCard({ a, onSend, onResolve, onSaved, onCopy }) {
+export default function ApprovalCard({ a, onSend, onResolve, onSaved, onCopy, onJob }) {
   const who = a.lead || a.post?.author || (a.draft?.to || []).join(', ')
   const job = [a.title, a.company].filter(Boolean).join(' · ')
   const jobUrl = a.job_url
-  const link = a.link || (job ? null : jobUrl)
+  const apply = a.kind === 'apply' && a.job_id && onJob     // Applied / Skip change the job, which closes the ask
+  const link = apply ? jobUrl || a.link : a.link || (job ? null : jobUrl)
   const thread = replySubject(a)
   return (
     <Card style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 14px', minWidth: 0 }}>
@@ -105,9 +106,10 @@ export default function ApprovalCard({ a, onSend, onResolve, onSaved, onCopy }) 
       {a.attachments && <Helper size="xs">Attach: {a.attachments.join(', ')}</Helper>}
       {a.kind === 'send_email' && a.draft && <DraftPreview a={a} making={a.resume?.state === 'making'} onSend={onSend} onSaved={onSaved} />}
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-        {link && <Link href={link} target="_blank" rel="noreferrer">Open</Link>}
+        {link && <Link href={link} target="_blank" rel="noreferrer">{apply ? 'Open posting' : 'Open'}</Link>}
         {a.prompt && <Button size="xs" variant="ai" title="Paste into Claude desktop (JobNavigator MCP) to build the interview docs" onClick={() => onCopy(a.prompt, 'Prompt')}>Copy prompt</Button>}
-        <Button size="xs" variant="primary" style={{ marginLeft: 'auto' }} onClick={() => onResolve(a, 'done')}>Done</Button>
+        <Button size="xs" variant="primary" style={{ marginLeft: 'auto' }} onClick={() => (apply ? onJob(a, 'applied') : onResolve(a, 'done'))}>{apply ? 'Applied' : 'Done'}</Button>
+        {apply && <Button size="xs" variant="ghost" onClick={() => onJob(a, 'skip')}>Skip</Button>}
         <Button size="xs" variant="ghost" onClick={() => onResolve(a, 'snooze')}>Snooze 1 day</Button>
       </div>
     </Card>

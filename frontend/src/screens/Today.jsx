@@ -94,6 +94,7 @@ export default function Today() {
     try {
       const { data: res } = await api.patch(`/jobs/${j.id}`, { status: 'applied' })
       dropFromPlan(j)
+      approvals.reload()     // its apply ask closed with it
       setPlan((p) => (p ? { ...p, applied_today: (p.applied_today || 0) + 1 } : p))
       window.dispatchEvent(new CustomEvent('jn:counts-changed'))
       planUndo(j, `Applied to "${j.title}"`, { appId: res?.created_application_id || null, coId: res?.created_company_id || null })
@@ -103,9 +104,12 @@ export default function Today() {
     try {
       await api.patch(`/jobs/${j.id}`, { status: 'skip', saved: false })
       dropFromPlan(j)
+      approvals.reload()
       planUndo(j, `Skipped "${j.title}"`)
     } catch { push({ kind: 'error', msg: `Couldn't update "${j.title}"` }) }
   }
+
+  const onAskJob = (a, action) => (action === 'applied' ? applyPlanJob : skipPlanJob)({ id: a.job_id, title: a.title })
 
   const waiting = APPROVAL_GROUPS.reduce((sum, [g]) => sum + approvals.groups[g].length, 0)
   const counts = [plan && `${(plan.apply || []).length} to apply`, approvals.data && `${waiting} waiting for your approval`].filter(Boolean).join(' · ')
@@ -135,7 +139,7 @@ export default function Today() {
           {APPROVAL_GROUPS.filter(([g]) => approvals.groups[g].length).map(([g, label]) => (
             <div key={g} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <Helper>{label} · {approvals.groups[g].length}</Helper>
-              <ApprovalList rows={approvals.groups[g]} approvals={approvals} push={push} />
+              <ApprovalList rows={approvals.groups[g]} approvals={approvals} push={push} onJob={onAskJob} />
             </div>
           ))}
         </section>

@@ -99,9 +99,9 @@ export function useApprovals(push, onChanged) {
   return { data, error, reload, groups, resolve, send, saved }
 }
 
-export function ApprovalList({ rows, approvals, push }) {
+export function ApprovalList({ rows, approvals, push, onJob }) {
   return rows.map((a) => (
-    <ApprovalCard key={a.id} a={a} onSend={approvals.send} onResolve={approvals.resolve} onSaved={approvals.saved}
+    <ApprovalCard key={a.id} a={a} onSend={approvals.send} onResolve={approvals.resolve} onSaved={approvals.saved} onJob={onJob}
       onCopy={(text, what) => copyText(text, push, what)} />
   ))
 }

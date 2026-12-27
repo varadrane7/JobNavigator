@@ -780,7 +780,7 @@ class ActionItem(AccountScoped, Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     owner = Column(String(16), nullable=False, default="varad")      # varad | muse | duet
-    kind = Column(String(32), nullable=False)       # send_resume | send_email | reply_decision | other | app_follow_up | outreach | handoff | interview_*
+    kind = Column(String(32), nullable=False)       # send_resume | send_email | reply_decision | apply | other | app_follow_up | outreach | handoff | interview_*
     status = Column(String(16), nullable=False, default="open", index=True)   # open | snoozed | done
     text = Column(Text, nullable=True)
     lead_id = Column(UUID(as_uuid=True), ForeignKey("contacts.id", ondelete="SET NULL"), nullable=True)
@@ -791,7 +791,7 @@ class ActionItem(AccountScoped, Base):
     draft = Column(JSON, nullable=True)             # send_email: {to, cc, subject, body, attachments: [résumé ids]} (curator/mailer.py)
     link = Column(String, nullable=True)            # LinkedIn thread or profile
     agent = Column(String(40), nullable=True)       # who raised it (muse), None = the app
-    dedupe_key = Column(String, nullable=True, index=True)   # outreach:<job id>, app_follow_up:<application id>:<n>
+    dedupe_key = Column(String, nullable=True, index=True)   # outreach:<job id>, apply:<job id>, app_follow_up:<application id>:<n>
     lead_ids = Column(JSON, nullable=True)          # leads an outreach task produced
     result = Column(Text, nullable=True)            # what was done (a note from whoever closed it)
     snoozed_until = Column(Date, nullable=True)
@@ -1228,9 +1228,10 @@ from sqlalchemy.orm import Session as _ActionsSession  # noqa: E402
 
 @event.listens_for(_ActionsSession, "before_flush")
 def _queue_outreach_on_applied(session, flush_context, instances):
-    from backend.curator.actions import queue_outreach_for_flush, snapshot_jd_for_flush
+    from backend.curator.actions import close_apply_asks_for_flush, queue_outreach_for_flush, snapshot_jd_for_flush
     snapshot_jd_for_flush(session)
     queue_outreach_for_flush(session)
+    close_apply_asks_for_flush(session)
 
 
 # A resolved ask's Telegram message is edited (✅ Done, buttons dropped) once its resolve is committed

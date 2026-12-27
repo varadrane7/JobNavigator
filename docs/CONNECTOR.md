@@ -183,7 +183,9 @@ The app raises two things itself. When an application moves to **applied** (from
 the extension, a Telegram button or `update_application`), an **outreach task** for its job goes on
 `muse_queue`, with the company, title, the team and keywords from the posting, and `find`: ready
 LinkedIn searches for alumni, former colleagues, an engineer on the team and the recruiter. Log each
-person with `add_lead` and `job_id`, then `complete_task`. When an application has had no reply for
+person with `add_lead` and `job_id`, then `complete_task`. The queue lists the best fit first and keeps
+the best `outreach_jobs_per_day` (10) jobs of each day; the others, staffing agencies and postings with no
+named company are closed by the app. When an application has had no reply for
 5-7 business days, and again at 14, a company follow-up goes on the same queue (once the job's
 outreach task is closed) with the people already known there. The agent finds the person; the user is
 never asked to.

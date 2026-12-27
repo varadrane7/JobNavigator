@@ -219,7 +219,7 @@ def _counts(db, today: date) -> dict:
     from backend.curator import actions, followups
     muse_due = len(followups.due_leads(db, today))
     asks = actions.open_items(db, actions.VARAD, today)
-    outreach = actions.open_items(db, actions.MUSE, today, kinds=(actions.OUTREACH,))
+    outreach, _ = actions.split_outreach(db, today)
     return {"muse_due": muse_due, "asks": asks, "outreach": outreach,
             "app_fu": actions.open_items(db, actions.MUSE, today, kinds=(actions.APP_FOLLOW_UP,))}
 
@@ -272,7 +272,7 @@ def morning_plan(db, today: Optional[date] = None, now: Optional[datetime] = Non
             label = actions.KIND_LABEL.get(a.kind, a.kind)
             lines.append(f"{i}. <i>{html.escape(label)}</i>: {actions.ask_line(r)}")
             if i <= MAX_ASK_BUTTONS:
-                kb_rows.append([{"text": f"✅ {i}", "callback_data": actions.CB_DONE + r["id"]},
+                kb_rows.append([{"text": f"✅ {i}", "callback_data": actions.done_callback(r)},
                                 {"text": f"💤 {i}", "callback_data": actions.CB_SNOOZE + r["id"]}])
         if len(asks) > MAX_ASK_BUTTONS:
             lines.append(f"<i>Buttons for 1-{MAX_ASK_BUTTONS}; the rest on Today.</i>")
@@ -315,7 +315,7 @@ def scorecard_numbers(db, today: Optional[date] = None) -> dict:
     return {"applied": applied, "requests": requests, "requests_muse": requests_muse, "messages": messages,
             "messages_muse": messages_muse, "follow_ups": follow_ups, "replies": replies, "emails": emails,
             "open_asks": len(asks), "overdue_app_follow_ups": len(overdue_apps), "overdue_lead_follow_ups": overdue_leads,
-            "outreach_waiting": len(actions.open_items(db, actions.MUSE, today, kinds=(actions.OUTREACH,)))}
+            "outreach_waiting": len(actions.split_outreach(db, today)[0])}
 
 
 def scorecard(db, today: Optional[date] = None) -> str:
@@ -338,10 +338,12 @@ def scorecard(db, today: Optional[date] = None) -> str:
 
 def daily_upkeep(db, today: Optional[date] = None) -> dict:
     """What the lead scout used to do each morning plus the application follow-ups: close leads that ran out of
-    follow-ups, put due ones on today's list, raise Muse's application follow-ups. Commits."""
+    follow-ups, put due ones on today's list, trim Muse's outreach, raise its application follow-ups. Commits."""
     from backend.curator import actions, followups
     today = today or local_today()
     due = followups.mark_due(db, today, commit=False)
+    trimmed = actions.trim_outreach(db, today)
+    db.flush()          # a job whose outreach was just closed is free for its application follow-up
     new = actions.raise_app_follow_ups(db, today)
     db.commit()
-    return {"lead_follow_ups_due": due, "app_follow_ups_raised": len(new)}
+    return {"lead_follow_ups_due": due, "app_follow_ups_raised": len(new), "outreach_trimmed": trimmed}

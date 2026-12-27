@@ -4,12 +4,14 @@ Three queues in one table (`ActionItem`):
 
 * Varad's ("Ask Varad"): steps only the user can take. An agent raises them through the connector
   (`ask_varad`, `draft_email`): send a résumé to someone, approve an email, decide how to answer a reply, or
-  anything else. The app raises the interview ones itself (curator/interviews.py). Each new ask is
+  anything else. An `apply` ask ("apply to this job now") closes when the job is applied to or skipped, by any
+  path (`close_apply_asks_for_flush`). The app raises the interview ones itself (curator/interviews.py). Each new ask is
   pushed to Telegram with Done / Snooze 1 day buttons; open asks show on Today and in the morning plan.
 * Muse's (LinkedIn and outreach): an `outreach` task per application that moves to applied
   (`queue_outreach_for_flush`, from a before_flush listener in models/db.py, so every path counts:
   dashboard, extension, connector, Telegram), and an `app_follow_up` on an application with no reply after
-  5-7 business days, and again after 14. Muse finds the person; Varad is never asked to. Muse lists them
+  5-7 business days, and again after 14. Outreach is kept to the best-fit jobs of each day and leaves out
+  agencies (`split_outreach`). Muse finds the person; Varad is never asked to. Muse lists them
   with `muse_queue` and closes them with `complete_task`, linking the leads it created.
 * Duet's (email and scheduling): mostly worked out from the threads (curator/email_threads.py); what is
   stored here is a `handoff`, a task one agent leaves for the other.
@@ -29,13 +31,16 @@ from backend.tz import local_today
 
 logger = logging.getLogger("jobnavigator.curator.actions")
 
-ASK_KINDS = ("send_resume", "send_email", "reply_decision", "other")
+APPLY = "apply"
+ASK_KINDS = ("send_resume", "send_email", "reply_decision", APPLY, "other")
 APP_FOLLOW_UP = "app_follow_up"
 OUTREACH = "outreach"
 HANDOFF = "handoff"
 VARAD, MUSE, DUET = "varad", "muse", "duet"
 AGENTS = (MUSE, DUET)
 TASK_KINDS = (OUTREACH, APP_FOLLOW_UP, HANDOFF)      # what an agent closes with complete_task
+DEFAULT_OUTREACH_PER_DAY = 10
+NOT_QUEUED = "Not queued: "      # how the result of an outreach task the app closed itself starts
 MAX_TEXT = 2000
 # Business days after applying when a follow-up is due (a standard cadence): the first between
 # 5 and 7, the second from 14 (only after a first). Applications already past a window when it is first
@@ -70,6 +75,79 @@ def open_items(db, owner: str, today: Optional[date] = None, kinds=None) -> list
     if kinds:
         q = q.filter(ActionItem.kind.in_(kinds))
     return q.order_by(ActionItem.created_at).all()
+
+
+# A posting written by an agency for somebody else: nobody at the named company is hiring for the role.
+_CLIENT_POST = re.compile(r"\b(?:our|my) client(?:,| is | has | seeks | needs )|\b(?:for|on behalf of) (?:our|my) client\b(?!['’\s-]*(?:s\b|"
+                          r"facing|engagement|team|service|success|base|project|deliver|portfolio|relationship))", re.I)
+_UNNAMED = re.compile(r"^\W*(?:(?:a |an )?(?:stealth|confidential|undisclosed|unnamed|anonymous)\b.*|unknown|n/?a)?\W*$", re.I)
+
+
+def no_direct_employer(job: Optional[Job]) -> Optional[str]:
+    """Why there is nobody to look for at the job's company: a staffing agency, or no company named. Else None. Pure."""
+    from backend.curator.plan import AGENCY_RE
+    from backend.curator.scoring import DEFAULT_COMPANY_EXCLUDE, company_excluded
+    if job is None:
+        return None
+    if _UNNAMED.match(job.company or ""):
+        return "no company named"
+    if AGENCY_RE.search(job.company or "") or company_excluded(job.company or "", DEFAULT_COMPANY_EXCLUDE):
+        return "staffing agency"
+    if _CLIENT_POST.search(job.description or ""):
+        return "agency posting for an unnamed client"
+    return None
+
+
+def outreach_per_day(db) -> int:
+    """Setting outreach_jobs_per_day. 0 = no limit; invalid or negative -> 10."""
+    from backend.accounts.settings import get_setting
+    try:
+        value = int(str(get_setting(db, "outreach_jobs_per_day")).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_OUTREACH_PER_DAY
+    return value if value >= 0 else DEFAULT_OUTREACH_PER_DAY
+
+
+def split_outreach(db, today: Optional[date] = None) -> tuple[list, list]:
+    """(tasks to work, best fit first; [(task, why)] to close). Closed are agencies and unnamed companies, and
+    what falls outside the best outreach_jobs_per_day of the day it was queued. Tasks Muse already closed use up that
+    day's places. Reads only: trim_outreach does the closing, so a queue read is right between two runs."""
+    from backend.curator.followups import local_date
+    items = open_items(db, MUSE, today, kinds=(OUTREACH,))
+    if not items:
+        return [], []
+    jobs = {j.id: j for j in db.query(Job).filter(Job.id.in_({i.job_id for i in items if i.job_id})).all()}
+    limit = outreach_per_day(db)
+    used: dict = {}
+    since = min(i.created_at for i in items) - timedelta(days=1)
+    for created, result in db.query(ActionItem.created_at, ActionItem.result).filter(
+            ActionItem.kind == OUTREACH, ActionItem.status == "done", ActionItem.created_at >= since).all():
+        if not (result or "").startswith(NOT_QUEUED):
+            used[local_date(created)] = used.get(local_date(created), 0) + 1
+
+    def fit(item):
+        job = jobs.get(item.job_id)
+        return -(job.best_cv_score or 0) if job is not None else 0
+    keep, drop = [], []
+    for item in sorted(items, key=fit):         # stable: the older one first at the same fit
+        why = no_direct_employer(jobs.get(item.job_id))
+        day = local_date(item.created_at)
+        if why is None and limit and used.get(day, 0) >= limit:
+            why = f"outside the best {limit} jobs of the day"
+        if why:
+            drop.append((item, why))
+        else:
+            used[day] = used.get(day, 0) + 1
+            keep.append(item)
+    return keep, drop
+
+
+def trim_outreach(db, today: Optional[date] = None) -> int:
+    """Close the outreach tasks split_outreach drops, with the reason as result. Does not commit."""
+    _, drop = split_outreach(db, today)
+    for item, why in drop:
+        item.status, item.done_at, item.snoozed_until, item.result = "done", utcnow(), None, NOT_QUEUED + why
+    return len(drop)
 
 
 def get_item(db, ref) -> ActionItem:
@@ -280,7 +358,8 @@ def _same_email(db, draft: dict, job_id, post_id, thread_id) -> Optional[ActionI
 def create_ask(db, data: dict) -> ActionItem:
     """A new ask for Varad from an agent. Keys: kind, text, lead_id, job_id (a Job), resume, attachments,
     link, agent, and for kind send_email a `draft` (clean_draft) that Varad can send from the app: an agent's
-    (agent named, or from_agent set) must have a recipient, and must not repeat an open one. draft_email adds post, resume_row and thread (rows),
+    (agent named, or from_agent set) must have a recipient, and must not repeat an open one. Kind apply needs a job
+    not applied to yet; an ask still waiting for that job is returned instead of a second one. draft_email adds post, resume_row and thread (rows),
     application_id, and draft_extra (what the app keeps on the draft). Does not commit."""
     kind = str(data.get("kind") or "").strip()
     if kind not in ASK_KINDS:
@@ -293,6 +372,16 @@ def create_ask(db, data: dict) -> ActionItem:
     if data.get("lead_id"):
         lead_id = get_lead_id(db, data["lead_id"])
     job: Optional[Job] = data.get("job")
+    dedupe_key = None
+    if kind == APPLY:
+        if job is None:
+            raise ActionError("an apply ask needs a job_id")
+        if job.status == "applied" or db.query(Application.id).filter(Application.job_id == job.id).first() is not None:
+            raise ActionError("this job already has an application")
+        dedupe_key = f"{APPLY}:{job.id}"
+        waiting = (db.query(ActionItem).filter(ActionItem.dedupe_key == dedupe_key, ActionItem.status != "done").first())
+        if waiting is not None:
+            return waiting
     draft = data.get("draft")
     if draft is not None and kind != "send_email":
         raise ActionError("a draft goes only with kind send_email")
@@ -318,7 +407,7 @@ def create_ask(db, data: dict) -> ActionItem:
                       resume_name=_short_text(data.get("resume"), "resume"),
                       attachments=[a.strip() for a in attachments if a.strip()] if attachments else None,
                       link=_short_text(data.get("link"), "link"),
-                      agent=agent, draft=draft)
+                      agent=agent, draft=draft, dedupe_key=dedupe_key)
     db.add(item)
     if draft:
         log_drafted(db, item, company=job.company if job is not None else None)
@@ -556,6 +645,23 @@ def queue_outreach_for_flush(session) -> None:
             logger.warning(f"could not queue outreach for application {getattr(app, 'id', None)}: {e}")
 
 
+def close_apply_asks_for_flush(session) -> None:
+    """before_flush: a job that got an application, or whose status was set to applied or skip (even when it was
+    that already), has its apply ask closed. Every path counts, as for the outreach task."""
+    results = {o.job_id: "applied" for o in session.new if isinstance(o, Application) and o.job_id is not None}
+    for o in session.dirty:
+        if isinstance(o, Job) and "status" in sa_inspect(o).committed_state and o.status in ("applied", "skip"):
+            results[o.id] = "applied" if o.status == "applied" else "skipped"
+    for job_id, result in results.items():
+        try:
+            with session.no_autoflush:
+                for item in session.query(ActionItem).filter(ActionItem.dedupe_key == f"{APPLY}:{job_id}",
+                                                             ActionItem.status != "done").all():
+                    resolve(session, item, "done", note=result)
+        except Exception as e:      # never block the write itself
+            logger.warning(f"could not close the apply ask of job {job_id}: {e}")
+
+
 def _drop_outreach_of_deleted(session) -> None:
     """An application deleted (the dashboard's Undo of Applied, a delete) takes back the outreach task it
     queued, while Muse has not started it (still open, no leads linked) and no other application is left."""
@@ -612,7 +718,7 @@ def raise_app_follow_ups(db, today: Optional[date] = None) -> list:
     new = []
     for app, job in rows:
         applied_on = local_date(app.applied_at)
-        if applied_on is None or job.id in unstarted:
+        if applied_on is None or job.id in unstarted or no_direct_employer(job):
             continue
         age = business_days(applied_on, today)
         for n, low, high in FOLLOW_UP_WINDOWS:
@@ -643,7 +749,7 @@ def raise_app_follow_ups(db, today: Optional[date] = None) -> list:
 # ── Telegram ─────────────────────────────────────────────────────────────────
 
 KIND_LABEL = {"send_resume": "Send résumé", "send_email": "Send email", "reply_decision": "Reply needs a decision",
-              "other": "Ask", APP_FOLLOW_UP: "Application follow-up", OUTREACH: "Outreach", HANDOFF: "Handoff",
+              APPLY: "Apply now", "other": "Ask", APP_FOLLOW_UP: "Application follow-up", OUTREACH: "Outreach", HANDOFF: "Handoff",
               "interview_prep": "Interview prep", "interview_docs": "Interview prep prompt"}
 
 
@@ -670,6 +776,11 @@ def ask_line(r: dict, html_mode: bool = True) -> str:
     return " · ".join(parts)
 
 
+def done_callback(r: dict) -> str:
+    """The callback of an ask's ✅ button. An apply ask has no plain Done: it is the job's own Applied button."""
+    return f"applied_{r['job_id']}" if r["kind"] == APPLY and r.get("job_id") else CB_DONE + r["id"]
+
+
 def ask_message(r: dict) -> tuple[str, dict]:
     """(HTML text, inline keyboard) for one ask."""
     import html as _h
@@ -677,6 +788,8 @@ def ask_message(r: dict) -> tuple[str, dict]:
     if r.get("company") and r["kind"] != APP_FOLLOW_UP:
         lines.append(f"Job: {_h.escape(r['company'])} · {_h.escape(r.get('title') or '')}")
     link = r.get("link") or (r.get("job_url") if r["kind"] in (APP_FOLLOW_UP, "interview_prep") else None)
+    if r["kind"] == APPLY:
+        link = r.get("job_url") or link
     if link:
         lines.append(_h.escape(link, quote=False))
     d = r.get("draft")
@@ -693,8 +806,11 @@ def ask_message(r: dict) -> tuple[str, dict]:
         lines.append(f"<pre>{_h.escape(r['prompt'], quote=False)}</pre>")
     if r.get("agent"):
         lines.append(f"<i>from {_h.escape(r['agent'])}</i>")
-    buttons = [{"text": "✅ Done", "callback_data": CB_DONE + r["id"]},
+    apply = r["kind"] == APPLY and r.get("job_id")
+    buttons = [{"text": "✅ Applied" if apply else "✅ Done", "callback_data": done_callback(r)},
                {"text": "💤 Snooze 1 day", "callback_data": CB_SNOOZE + r["id"]}]
+    if apply:
+        buttons.insert(1, {"text": "❌ Skip", "callback_data": f"skip_{r['job_id']}"})
     if draft_ready(d):
         buttons.insert(0, {"text": "📧 Send", "callback_data": CB_SEND + r["id"]})
     return "\n".join(lines), {"inline_keyboard": [buttons]}
