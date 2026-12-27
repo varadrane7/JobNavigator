@@ -230,8 +230,41 @@ def _set_linkedin_page_delay() -> None:
         logger.debug(f"Could not set jobspy's LinkedIn page delay: {e}")
 
 
+def _merge_calls(calls: list):
+    """One frame from several scrape_jobs() results: rows deduplicated by job URL, board errors and warnings joined."""
+    import pandas as pd
+    errors, warnings = {}, {}
+    for df in calls:
+        attrs = getattr(df, "attrs", None) or {}
+        errors.update(attrs.get("errors") or {})
+        warnings.update(attrs.get("warnings") or {})
+    parts = [f for f in calls if f is not None and not f.empty]
+    merged = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    if "job_url" in merged.columns:
+        merged = merged.drop_duplicates(subset=["job_url"], keep="first").reset_index(drop=True)
+    merged.attrs = {"errors": errors, "warnings": warnings}
+    return merged
+
+
+def _scrape_with_worker(kwargs: dict, ticket, pause: float):
+    """LinkedIn from a scrape worker (worker_queue.py), the other boards from here meanwhile.
+    LinkedIn is fetched here after all only when no worker took the task."""
+    from backend.scraper import worker_queue
+    others = [s for s in kwargs["site_name"] if s != "linkedin"]
+    try:
+        calls = [scrape_boards({**kwargs, "site_name": others}, pause)] if others else []
+    except Exception:
+        worker_queue.cancel(ticket)
+        raise
+    linkedin = worker_queue.wait(ticket)
+    if linkedin is None:
+        linkedin = _scrape_with_proxy_retry({**kwargs, "site_name": ["linkedin"]})
+    return _merge_calls([linkedin] + calls)
+
+
 def scrape_boards(kwargs: dict, pause: float = ZIP_RETRY_PAUSE):
-    """scrape_jobs(**kwargs), with ZipRecruiter asked on its own:
+    """scrape_jobs(**kwargs), with LinkedIn left to a scrape worker when the owner runs one
+    (`scrape_workers_enabled`), and ZipRecruiter asked on its own:
 
     - once per plain term (zip_terms): a boolean term matches nothing there, while the
       other boards still get the whole term in one call;
@@ -241,12 +274,15 @@ def scrape_boards(kwargs: dict, pause: float = ZIP_RETRY_PAUSE):
 
     Rows are merged, deduplicated by job URL. Board errors stay in `attrs["errors"]` as
     scrape_jobs reports them; ZipRecruiter's is kept only when no term returned a row."""
-    import pandas as pd
     from jobspy import scrape_jobs
 
     sites = list(kwargs.get("site_name") or [])
     if "linkedin" in sites:
         _set_linkedin_page_delay()
+        from backend.scraper import worker_queue
+        ticket = worker_queue.submit(kwargs)
+        if ticket is not None:
+            return _scrape_with_worker(kwargs, ticket, pause)
     if "zip_recruiter" not in sites:
         return _scrape_with_proxy_retry(kwargs)
     _patch_zip_bigints()
@@ -264,18 +300,9 @@ def scrape_boards(kwargs: dict, pause: float = ZIP_RETRY_PAUSE):
     calls = [_scrape_with_proxy_retry({**kwargs, "site_name": others})] if others else []
     calls += [zip_call(term) for term in zip_terms(kwargs.get("search_term") or "")]
 
-    errors, warnings = {}, {}
-    for df in calls:
-        attrs = getattr(df, "attrs", None) or {}
-        errors.update(attrs.get("errors") or {})
-        warnings.update(attrs.get("warnings") or {})
-    parts = [f for f in calls if f is not None and not f.empty]
-    merged = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-    if "job_url" in merged.columns:
-        merged = merged.drop_duplicates(subset=["job_url"], keep="first").reset_index(drop=True)
+    merged = _merge_calls(calls)
     if _zip_rows(merged):
-        errors.pop("zip_recruiter", None)
-    merged.attrs = {"errors": errors, "warnings": warnings}
+        merged.attrs["errors"].pop("zip_recruiter", None)
     return merged
 
 

@@ -34,6 +34,7 @@ from backend.api.routes_accounts import router as accounts_router
 from backend.api.routes_gmail import router as gmail_router
 from backend.api.routes_hiring_posts import router as hiring_posts_router
 from backend.api.routes_generate_batch import router as generate_batch_router
+from backend.api.routes_scrape_workers import router as scrape_workers_router
 from backend.scraper._shared.link_kinds import job_link
 
 logging.basicConfig(level=logging.INFO)
@@ -296,6 +297,33 @@ async def _connector_bearer_auth(request: Request, call_next, token: str, intern
     return resp
 
 
+# ── Scrape worker tokens on /api/worker/* ────────────────────────────────────
+# A worker (scraper/worker_queue.py) sends its token as `Authorization: Bearer`. The token opens
+# these paths only, and nothing else opens them: no install key, account or signed link.
+_WORKER_API = "/api/worker/"
+
+
+def _worker_access_sync(token: str):
+    from backend.scraper import worker_queue
+    db = SessionLocal()
+    try:
+        return worker_queue.authenticate(db, token)
+    except _PoolTimeout:
+        return "busy"
+    finally:
+        db.close()
+
+
+async def _worker_auth(request: Request, call_next):
+    worker_id = await run_in_threadpool(_worker_access_sync, _connector_bearer(request))
+    if worker_id == "busy":
+        return _pool_busy_response()
+    if worker_id is None:
+        return JSONResponse(status_code=401, content={"detail": "The worker token is wrong or was revoked"})
+    request.state.scrape_worker_id = worker_id
+    return await _as_owner(request, call_next)
+
+
 async def _as_owner(request: Request, call_next):
     with owner_context():
         return await call_next(request)
@@ -317,6 +345,8 @@ async def _api_key_auth(request: Request, call_next):
     # Param-style tracer links (?cv=token on root) are public, same as /cv/{token}.
     if path == "/" and request.query_params.get("cv"):
         return await _as_owner(request, call_next)
+    if path.startswith(_WORKER_API):
+        return await _worker_auth(request, call_next)
     # A signed link (`?link=`) opens one method and path as one account, with no key.
     link = request.query_params.get(acct_auth.LINK_PARAM)
     if link:
@@ -883,6 +913,7 @@ from backend.connector.oauth import router as connector_oauth_router
 app.include_router(connector_router)
 app.include_router(connector_oauth_router)
 app.include_router(generate_batch_router, prefix="/api")
+app.include_router(scrape_workers_router, prefix="/api")
 
 # MCP server (read tools) for MCP clients; behind the same auth middleware as the API.
 try:

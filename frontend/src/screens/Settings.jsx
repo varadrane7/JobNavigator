@@ -17,6 +17,7 @@ import {
 import '../theme.css'
 import RunnerStatus from './RunnerStatus'
 import ConnectorRow from './ConnectorRow'
+import ScrapeWorkersRow from './ScrapeWorkersRow'
 import { loadDemo } from '../demoHooks'
 
 // QA F7 / R6-06: a locked row stays in the accessibility tree (read-only, aria-disabled);
@@ -823,6 +824,13 @@ export default function Settings() {
         B('Mock account password', 'Stored locally only.', 'linkedin_mock_password', { secret: true, w: '260px' }),
         { kind: 'linkedin', which: 'mock', lockKey: 'linkedin_email', label: 'Mock session', help: 'Signed in with the mock account. The extension import uses it, and after every scrape it finds the direct apply link.' },
       ]],
+      ['workers', '', 'Scrape workers', 'LinkedIn searches from your other machines', [
+        SW('Use scrape workers', 'LinkedIn keyword searches run on a connected worker, from its own network. The other boards stay here.', 'Off — every search runs from this server.', 'scrape_workers_enabled',
+          { info: 'A worker is a small container on your own Mac or server that asks JobNavigator for work; nothing connects to it. It runs one search at a time with the page delay and search gap from Scheduler, and rests 30 minutes to 6 hours after LinkedIn refuses it. While every connected worker rests, LinkedIn is skipped; with none connected, the search runs here. LinkedIn’s User Agreement prohibits automated access: see docs/SCRAPE-WORKER.md.' }),
+        B('Stop at known pages', 'A worker ends a search after this many result pages in a row with only jobs already found. 0 = read every page.', 'scrape_worker_known_pages', { mono: true, int: true, w: '135px',
+          info: 'LinkedIn does not sort these results strictly by date, so a new job can sit behind a page of known ones: 1 saves the most requests and misses the most, 2 is the default.' }),
+        { kind: 'scrapeworkers', lockKey: 'scrape_workers_enabled', label: 'Workers', help: 'Each has its own token, which opens nothing but the worker’s own calls.' },
+      ]],
       ['advanced', 'System', 'Advanced', '', [
         B('Proxy URL', 'Used by scrapes that hit rate limits or geo-blocks. Empty = direct.', 'proxy_url', { mono: true, w: '340px', placeholder: 'socks5://127.0.0.1:9050' }),
         { kind: 'apikey', label: 'Dashboard API key', help: 'Saving refreshes the session cookie so iframes keep working.' },
@@ -1215,6 +1223,8 @@ function Row({ r, ctx }) {
         return <ApiKeyRow value={val('dashboard_api_key')} save={save} flash={flash} />
       case 'connector':
         return <ConnectorRow flash={flash} />
+      case 'scrapeworkers':
+        return <ScrapeWorkersRow flash={flash} />
       case 'telemetry':
         return <TelemetrySettingRow />
       case 'updates':

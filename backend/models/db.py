@@ -437,6 +437,46 @@ class LinkedinLookup(Base):
     checked_at = Column(DateTime(timezone=True), default=utcnow)
 
 
+# ── Scrape workers ───────────────────────────────────────────────────────────
+class ScrapeWorker(Base):
+    """A container on another machine of the owner that runs LinkedIn keyword searches
+    (scraper/worker_queue.py). Install-wide. Only the hash of its token is stored."""
+    __tablename__ = "scrape_workers"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name = Column(String(40), nullable=False)
+    token_hash = Column(String(64), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    last_seen_at = Column(DateTime(timezone=True), nullable=True)
+    ready_at = Column(DateTime(timezone=True), nullable=True)        # the gap between two searches
+    cooling_until = Column(DateTime(timezone=True), nullable=True)   # after LinkedIn refused it
+    strikes = Column(Integer, nullable=False, default=0)             # refusals in a row
+    last_result = Column(String(120), nullable=True)
+    last_result_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class ScrapeTask(Base):
+    """One LinkedIn search for a worker. Install-wide: a guest search has no account."""
+    __tablename__ = "scrape_tasks"
+    __table_args__ = (Index("ix_scrape_tasks_status_created", "status", "created_at"),)
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    status = Column(String(12), nullable=False, default="pending")   # pending | leased | done | failed | cancelled
+    params = Column(JSON, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    worker_id = Column(UUID(as_uuid=True), ForeignKey("scrape_workers.id", ondelete="SET NULL"), nullable=True)
+    lease_id = Column(String(64), nullable=True)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=True)
+    claim_by = Column(DateTime(timezone=True), nullable=False)       # not handed out after this
+    expires_at = Column(DateTime(timezone=True), nullable=False)     # nobody waits after this
+    result = Column(JSON, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    claimed_at = Column(DateTime(timezone=True), nullable=True)
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+
+
 # ── Jobs ─────────────────────────────────────────────────────────────────────
 class Job(AccountScoped, Base):
     __tablename__ = "jobs"

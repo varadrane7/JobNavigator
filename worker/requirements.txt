@@ -1,0 +1,23 @@
+# python-jobspy as in backend/requirements.txt; the rest is its full dependency tree, pinned.
+python-jobspy==1.4.1
+annotated-types==0.8.0
+beautifulsoup4==4.12.3
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+curl_cffi==0.17.1
+idna==3.21
+markdownify==1.2.4
+numpy==2.5.4
+pandas==3.0.6
+pycparser==3.12
+pydantic==2.12.5
+pydantic_core==2.41.5
+python-dateutil==4.0.0
+requests==2.34.2
+six==1.17.0
+soupsieve==4.1.4
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+tzdata==2026.6
+urllib3==2.8.0

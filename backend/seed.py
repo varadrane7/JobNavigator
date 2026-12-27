@@ -56,6 +56,8 @@ DEFAULT_SETTINGS = {
     "proxy_url": ("", "Optional rotating proxy for scraping"),
     "linkedin_page_delay_seconds": ("8,15", "Seconds (min,max) LinkedIn keyword searches wait between result pages, so LinkedIn does not answer 429"),
     "linkedin_search_cooldown_seconds": ("90", "Seconds between LinkedIn keyword searches in one scrape run (plus 0-20 s jitter), so LinkedIn does not answer 429"),
+    "scrape_workers_enabled": ("false", "Run LinkedIn keyword searches on the owner's scrape workers when one is connected"),
+    "scrape_worker_known_pages": ("2", "A scrape worker stops a LinkedIn search after this many result pages in a row hold only jobs already found (0 = never)"),
     "dashboard_api_key": ("", "Dashboard password — changeable from dashboard"),
     "default_resume_id": ("", "Default base Resume ID used for scoring when no company-level Resumes are configured"),
     "company_exclude_global": (json.dumps([]), "Global company ignore list — applies to all searches"),

@@ -66,6 +66,7 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("GET", "/api/scheduler/jobs"): "the one process-wide APScheduler",
     ("POST", "/api/db/backup"): "pg_dump of the whole install (owner/system)",
     ("POST", "/api/h1b/refresh"): "install-wide visa cache refresh",
+    ("DELETE", "/api/scrape-workers/{worker_id}"): "install-wide scrape workers, owner only (member 403); test_scrape_workers.py",
 
     # Public tracer redirects: resolve any account's token by design; MT-6 looks the
     # token up unscoped and records the click under the link's own account.

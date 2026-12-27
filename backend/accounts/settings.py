@@ -142,6 +142,8 @@ _SECTIONS = [
         "nag_cron", "open_check_cron", "curate_concurrency", "curate_embed_model", "llm_local_base_url", "llm_local_api_key",
         "linkedin_lookup_max_per_scrape", "linkedin_lookup_owner_only"]),
     ("advanced", "Advanced", OWNER_ONLY, INHERIT, ["advanced"], ["proxy_url", "dashboard_api_key"]),
+    # worker_queue.py: the workers run on the owner's machines and serve the whole install
+    ("workers", "Scrape workers", OWNER_ONLY, INHERIT, ["workers"], ["scrape_workers_enabled", "scrape_worker_known_pages"]),
     # OIDC single sign-on (MT-20): the provider the install trusts; env OIDC_* are the defaults.
     ("oidc", "Single sign-on (OIDC)", OWNER_ONLY, INHERIT, ["advanced"], [
         "oidc_discovery_url", "oidc_client_id", "oidc_client_secret", "oidc_scopes", "oidc_owner_email",

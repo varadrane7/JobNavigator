@@ -1,0 +1,25 @@
+# JN_SERVER_URL=https://jobs.example.com docker compose up -d --build
+# The token from Settings > Scrape workers goes in the file `token` beside this one.
+services:
+  worker:
+    build: .
+    image: jobnavigator-worker
+    restart: unless-stopped
+    stop_grace_period: 40s
+    environment:
+      JN_SERVER_URL: ${JN_SERVER_URL:?set it to the https address of JobNavigator}
+      JN_WORKER_TOKEN_FILE: /run/secrets/jn_worker_token
+    secrets:
+      - jn_worker_token
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+secrets:
+  jn_worker_token:
+    file: ./token
