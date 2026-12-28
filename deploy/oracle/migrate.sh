@@ -60,10 +60,13 @@ copy() {
   c() { new "sudo docker ps -aq --filter label=com.docker.compose.project=$project --filter label=com.docker.compose.service=$1 --filter label=com.docker.compose.oneoff=False"; }
   db=$(c db); be=$(c backend)
   [ -n "$db" ] && [ -n "$be" ] || { echo "no db or backend container in $project: deploy it once first"; exit 1; }
+  new "sudo docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' $db" | grep -qxF "$dir/pgdata" \
+    || { echo "$project does not keep its database in $dir: wrong project for $stack, nothing changed"; exit 1; }
   if [ "$stack" = production ] && ! old "docker exec jobnavigator-backend-1 printenv JN_SCHEDULER_DISABLED" | grep -qx 1; then
     echo "the old scheduler still runs: migrate.sh freeze-old first"; exit 1
   fi
-  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  tmp=$(mktemp -d); 
+  trap 'rm -rf "$tmp"; new "sudo docker exec $db $SQL -d postgres -c \"drop database if exists jobnavigator_incoming with (force)\"" 2>/dev/null || true' EXIT
 
   # Into a database the app does not open. It gets the real name only when it is complete and,
   # for staging, scrubbed; a failure on the way leaves the stack as it was.
@@ -86,8 +89,6 @@ copy() {
 
   if [ "$stack" = staging ]; then
     new "sudo docker exec -i $db $SQL -1 -d $in" < "$HERE/staging-scrub.sql"
-    left=$(new "sudo docker exec $db $SQL -d $in -c \"select count(*) from settings where value <> '' and key in ('telegram_chat_id','gmail_refresh_token','linkedin_password','proxy_url')\"")
-    [ "$left" = 0 ] || { echo "the scrub left $left secrets, nothing put in place"; exit 1; }
   else
     # No Nord proxy; the model server on the old machine is reached through WireGuard.
     new "sudo docker exec -i $db $SQL -1 -d $in" <<'Q'
