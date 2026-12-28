@@ -10,6 +10,8 @@ from=${FROM:-/home/ubuntu/docker/JobNavigator/production/backups}
 umask 077; mkdir -p "$to"
 name=$(ssh -T "$NEW" "sudo ls -1 '$from' | grep -E '^jobnavigator_[0-9_]+\.sql\$' | sort | tail -1")
 [ -n "$name" ] || { echo "no nightly dump in $from"; exit 1; }
+# The server makes one a day; an old newest dump means that it stopped.
+[ -n "$(ssh -T "$NEW" "sudo find '$from/$name' -mmin -1560")" ] || { echo "the newest dump is older than 26 hours: $name"; exit 1; }
 [ ! -s "$to/$name.gz" ] || { echo "already here: $name.gz"; exit 0; }
 ssh -T "$NEW" "sudo gzip -c '$from/$name'" > "$to/$name.gz.part"
 gzip -t "$to/$name.gz.part"
