@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compressed dump before each deploy; the newest 5 stay. Restore: pg_restore --clean --if-exists -d jobnavigator <file>
 set -eu
-export PGPASSWORD="$POSTGRES_PASSWORD"
+PGPASSWORD=$(cat "$POSTGRES_PASSWORD_FILE"); export PGPASSWORD
 if [ "$(psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "select to_regclass('public.settings') is null")" = t ]; then
   echo "empty database, nothing to back up"; exit 0
 fi

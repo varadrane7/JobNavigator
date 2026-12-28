@@ -29,12 +29,14 @@ One Compose service per stack: this repository, branch `main`, compose path
 | `JN_NAME` | `jn-prod` | `jn-staging` |
 | `JN_IMAGE_TAG` | `production` | `staging` |
 | `JN_DATA_DIR` | absolute folder | another absolute folder |
-| `POSTGRES_PASSWORD` | new, letters and digits | another one |
 | `JN_SCHEDULER_DISABLED` | `0` | `1` |
 | `JN_RUNNER_MANAGEMENT` | `1` | `0` |
-| Telegram, Gmail, SMTP, OIDC | from the old `.env` | leave out |
 
-`JN_DATA_DIR` holds `pgdata`, `backups/predeploy`, `linkedin_api`, `fonts/ats` and `fonts/clean`.
+`JN_DATA_DIR/secrets` holds `postgres_password` and `app.env`, both mode 600. `app.env` is read by a shell:
+`NAME='value'` lines, with `DATABASE_URL` and, in production only, the Telegram, Gmail, SMTP, OIDC and
+Claude values. For a script in the container, load it first: `sh -c 'set -a; . /run/jn/app.env; python ...'`.
+
+`JN_DATA_DIR` also holds `pgdata`, `backups/predeploy`, `linkedin_api`, `fonts/ats` and `fonts/clean`.
 The fonts are not in git; copy them, or the résumé PDFs change their look.
 
 ## GitHub

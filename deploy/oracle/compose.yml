@@ -25,12 +25,13 @@ services:
     logging: *logging
     environment: &db-env
       POSTGRES_USER: jobnavigator
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in the Environment tab}
+      POSTGRES_PASSWORD_FILE: /run/jn/postgres_password
       POSTGRES_DB: jobnavigator
       TZ: ${TZ:-America/New_York}
       PGTZ: ${TZ:-America/New_York}
     volumes:
       - ${JN_DATA_DIR:?set the absolute data folder}/pgdata:/var/lib/postgresql/data
+      - ${JN_DATA_DIR}/secrets/postgres_password:/run/jn/postgres_password:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U jobnavigator"]
       interval: 5s
@@ -50,6 +51,7 @@ services:
         condition: service_healthy
     volumes:
       - ${JN_DATA_DIR}/backups/predeploy:/dumps
+      - ${JN_DATA_DIR}/secrets/postgres_password:/run/jn/postgres_password:ro
       - ./predeploy-backup.sh:/predeploy-backup.sh:ro
     command: ["sh", "/predeploy-backup.sh"]
 
@@ -62,9 +64,10 @@ services:
       default:
         aliases: ["${JN_NAME:?jn-prod or jn-staging}-backend"]
       llm: {}
-    env_file: .env
+    # Secrets come from a file on the server, not from the Environment tab. Read here, because
+    # Dokploy runs Compose in its own container, where an env_file of the host does not exist.
+    command: ["sh", "-c", "set -a && . /run/jn/app.env && set +a && exec uvicorn backend.main:app --host 0.0.0.0 --port 8000"]
     environment:
-      DATABASE_URL: postgresql://jobnavigator:${POSTGRES_PASSWORD}@db:5432/jobnavigator
       TZ: ${TZ:-America/New_York}
       JN_RUNNER_MANAGEMENT: ${JN_RUNNER_MANAGEMENT:-1}
       JN_RUNNER_MANAGER_URL: http://runner-manager:8000
@@ -83,6 +86,7 @@ services:
       start_period: 180s
       retries: 6
     volumes:
+      - ${JN_DATA_DIR}/secrets/app.env:/run/jn/app.env:ro
       - ${JN_DATA_DIR}/backups:/app/backups
       - ${JN_DATA_DIR}/linkedin_api:/root/.linkedin_api
       # Fonts are not in git, so not in the image. Without them the résumé PDFs change their look.
