@@ -1,5 +1,6 @@
 """FastAPI entry point for JobNavigator."""
 import logging
+import os
 from contextlib import asynccontextmanager, nullcontext
 from typing import Annotated, Optional
 
@@ -963,6 +964,7 @@ def health_check():
     status = image_status()
     return {
         "status": "ok", "service": "JobNavigator", "version": APP_VERSION,
+        "commit": os.getenv("JN_COMMIT", ""),
         "image_outdated": status["image_outdated"],
         "image_message": status["image_message"],
         "image_details": status["image_details"],

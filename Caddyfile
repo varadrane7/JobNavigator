@@ -1,3 +1,14 @@
+# Both upstreams can be renamed, and requests can wait for a restarting container
+# (deploy/oracle/compose.yml sets these); without the variables nothing changes.
+(backend) {
+    reverse_proxy {$JN_BACKEND:backend:8000} {
+        lb_try_duration {$JN_RESTART_WAIT:0s}
+        transport http {
+            read_timeout {args[0]}
+        }
+    }
+}
+
 :80 {
     # Baseline response headers for everything this site serves — frontend and API
     # alike (R4-T5-08). No HSTS: this stack is plain http on localhost.
@@ -11,63 +22,61 @@
 
     # API routes to backend (8 min timeout for long-running scrape tests)
     handle /api/* {
-        reverse_proxy backend:8000 {
-            transport http {
-                read_timeout 480s
-            }
-        }
+        import backend 480s
     }
 
     # The OAuth sign-in of the MCP server at /api/mcp (backend/connector)
     handle /oauth/* {
-        reverse_proxy backend:8000
+        import backend 0
     }
     handle /.well-known/oauth-* {
-        reverse_proxy backend:8000
+        import backend 0
     }
 
     # Health check
     handle /health {
-        reverse_proxy backend:8000
+        import backend 0
     }
 
     # Telegram webhook
     handle /api/telegram/webhook {
-        reverse_proxy backend:8000
+        import backend 0
     }
 
     # Swagger UI, ReDoc, OpenAPI schema
     handle /docs {
-        reverse_proxy backend:8000
+        import backend 0
     }
     handle /docs/* {
-        reverse_proxy backend:8000
+        import backend 0
     }
     handle /redoc {
-        reverse_proxy backend:8000
+        import backend 0
     }
     handle /openapi.json {
-        reverse_proxy backend:8000
+        import backend 0
     }
 
     # Tracer link redirects — path style (/cv/{token})
     handle /cv/* {
-        reverse_proxy backend:8000
+        import backend 0
     }
 
     # Public résumé links (/r/{token}): the PDF itself, no sign-in (backend/public_links.py)
     handle /r/* {
-        reverse_proxy backend:8000
+        import backend 0
     }
 
     # Tracer link redirects — param style (/?cv={token}); bare / still goes to frontend
     @tracer_param query cv=*
     handle @tracer_param {
-        reverse_proxy backend:8000
+        import backend 0
     }
 
     # Everything else to frontend
     handle {
-        reverse_proxy frontend:80
+        reverse_proxy {$JN_FRONTEND:frontend:80} {
+            lb_try_duration {$JN_RESTART_WAIT:0s}
+        }
     }
 }

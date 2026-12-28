@@ -1,0 +1,167 @@
+# Production and staging on the Oracle server, deployed by Dokploy (deploy/oracle/README.md).
+# Everything runs from published images; no source folder is mounted. One file serves both stacks,
+# the Environment tab of each Dokploy service holds the difference.
+#
+# JN_DATA_DIR   absolute folder for this stack's data
+# JN_NAME       jn-prod or jn-staging. Unique names on purpose: Caddy also joins dokploy-network,
+#               where a bare "backend" can be answered by another app's container.
+# JN_IMAGE_TAG  production, staging, or sha-<commit> to pin one build
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-runner: &runner
+  restart: unless-stopped
+  init: true
+  networks: [llm]
+  logging: *logging
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment: &db-env
+      POSTGRES_USER: jobnavigator
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in the Environment tab}
+      POSTGRES_DB: jobnavigator
+      TZ: ${TZ:-America/New_York}
+      PGTZ: ${TZ:-America/New_York}
+    volumes:
+      - ${JN_DATA_DIR:?set the absolute data folder}/pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jobnavigator"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # Runs on every deploy, before the new backend can migrate the database. A failed dump stops the deploy.
+  predeploy-backup:
+    image: postgres:16-alpine
+    restart: "no"
+    logging: *logging
+    environment:
+      <<: *db-env
+      PGHOST: db
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ${JN_DATA_DIR}/backups/predeploy:/dumps
+      - ./predeploy-backup.sh:/predeploy-backup.sh:ro
+    command: ["sh", "/predeploy-backup.sh"]
+
+  backend:
+    image: ${JN_IMAGE_PREFIX:-ghcr.io/varadrane7/jobnavigator}-backend:${JN_IMAGE_TAG:?production or staging}
+    pull_policy: ${JN_PULL_POLICY:-always}
+    restart: unless-stopped
+    logging: *logging
+    networks:
+      default:
+        aliases: ["${JN_NAME:?jn-prod or jn-staging}-backend"]
+      llm: {}
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://jobnavigator:${POSTGRES_PASSWORD}@db:5432/jobnavigator
+      TZ: ${TZ:-America/New_York}
+      JN_RUNNER_MANAGEMENT: ${JN_RUNNER_MANAGEMENT:-1}
+      JN_RUNNER_MANAGER_URL: http://runner-manager:8000
+      JN_SCHEDULER_DISABLED: ${JN_SCHEDULER_DISABLED:-0}
+    depends_on:
+      db:
+        condition: service_healthy
+      predeploy-backup:
+        condition: service_completed_successfully
+      runner-manager:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 5s
+      timeout: 5s
+      start_period: 180s
+      retries: 6
+    volumes:
+      - ${JN_DATA_DIR}/backups:/app/backups
+      - ${JN_DATA_DIR}/linkedin_api:/root/.linkedin_api
+      # Fonts are not in git, so not in the image. Without them the résumé PDFs change their look.
+      - ${JN_DATA_DIR}/fonts/ats:/app/backend/resume_templates/ats/fonts:ro
+      - ${JN_DATA_DIR}/fonts/clean:/app/backend/resume_templates/clean/fonts:ro
+      - codex_auth:/root/.codex
+      - antigravity_auth:/root/.gemini
+      - claude_accounts:/root/.claude-accounts
+      - runner_control:/run/jobnavigator-runner
+
+  runner-manager:
+    image: ${JN_IMAGE_PREFIX:-ghcr.io/varadrane7/jobnavigator}-runner-manager:${JN_IMAGE_TAG}
+    pull_policy: ${JN_PULL_POLICY:-always}
+    restart: unless-stopped
+    init: true
+    networks: [llm]
+    logging: *logging
+    environment:
+      JN_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-}
+      JN_RUNNER_MANAGEMENT: ${JN_RUNNER_MANAGEMENT:-1}
+      JN_IMAGE_TAG: ${JN_IMAGE_TAG}
+      JN_RUNNER_IMAGE_PREFIX: ${JN_IMAGE_PREFIX:-ghcr.io/varadrane7/jobnavigator}
+      JN_RUNNER_MEMORY_MB: ${JN_RUNNER_MEMORY_MB:-0}
+      JN_RUNNER_IDLE_MINUTES: ${JN_RUNNER_IDLE_MINUTES:-10}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - runner_control:/run/jobnavigator-runner:ro
+
+  # Started by runner-manager, never by a deploy. Declared so --remove-orphans leaves them alone.
+  codex-runner:
+    <<: *runner
+    image: ${JN_IMAGE_PREFIX:-ghcr.io/varadrane7/jobnavigator}-codex-runner:${JN_IMAGE_TAG}
+    profiles: [llm]
+    volumes:
+      - codex_auth:/root/.codex
+      - runner_control:/run/jobnavigator-runner:ro
+  claude-runner:
+    <<: *runner
+    image: ${JN_IMAGE_PREFIX:-ghcr.io/varadrane7/jobnavigator}-claude-runner:${JN_IMAGE_TAG}
+    profiles: [llm]
+    volumes:
+      - claude_accounts:/root/.claude-accounts
+      - runner_control:/run/jobnavigator-runner:ro
+  antigravity-runner:
+    <<: *runner
+    image: ${JN_IMAGE_PREFIX:-ghcr.io/varadrane7/jobnavigator}-antigravity-runner:${JN_IMAGE_TAG}
+    profiles: [llm]
+    volumes:
+      - antigravity_auth:/root/.gemini
+      - runner_control:/run/jobnavigator-runner:ro
+
+  frontend:
+    image: ${JN_IMAGE_PREFIX:-ghcr.io/varadrane7/jobnavigator}-frontend:${JN_IMAGE_TAG}
+    pull_policy: ${JN_PULL_POLICY:-always}
+    restart: unless-stopped
+    logging: *logging
+    networks:
+      default:
+        aliases: ["${JN_NAME}-frontend"]
+
+  # No published port: the Dokploy domain points at this service, port 80.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      JN_BACKEND: ${JN_NAME}-backend:8000
+      JN_FRONTEND: ${JN_NAME}-frontend:80
+      # A deploy replaces the backend; requests wait for the new one instead of failing.
+      JN_RESTART_WAIT: 90s
+    volumes:
+      - ../../Caddyfile:/etc/caddy/Caddyfile:ro
+
+volumes:
+  codex_auth:
+  antigravity_auth:
+  claude_accounts:
+  runner_control:
+
+networks:
+  default:
+  llm:

@@ -35,6 +35,11 @@ RUN mkdir -p /opt/jobnavigator \
 ENV PYTHONPATH=/app
 ENV PYTHONUNBUFFERED=1
 
+# The commit the image was built from, shown on /health (empty in a local build). Late, so it
+# does not invalidate the layers above.
+ARG JN_COMMIT=
+ENV JN_COMMIT=$JN_COMMIT
+
 EXPOSE 8000
 
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]

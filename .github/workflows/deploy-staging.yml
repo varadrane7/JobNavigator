@@ -1,0 +1,75 @@
+name: Deploy staging
+
+# Every push to main that passes CI becomes images tagged sha-<commit> and :staging, and Dokploy
+# puts them on the staging site. Production is promote.yml.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: staging
+
+jobs:
+  images:
+    name: Build ${{ matrix.name }}
+    if: >-
+      vars.DEPLOY_ENABLED == 'true' && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+    # Native build for the server's processor; emulation would take the better part of an hour.
+    runs-on: ${{ vars.DEPLOY_ARCH == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      matrix:
+        include:
+          - { name: backend, dockerfile: Dockerfile.backend }
+          - { name: frontend, dockerfile: Dockerfile.frontend }
+          - { name: runner-manager, dockerfile: Dockerfile.runner-manager }
+          - { name: codex-runner, dockerfile: Dockerfile.runner, target: codex-runner }
+          - { name: claude-runner, dockerfile: Dockerfile.runner, target: claude-runner }
+          - { name: antigravity-runner, dockerfile: Dockerfile.runner, target: antigravity-runner }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          push: true
+          build-args: JN_COMMIT=${{ github.event.workflow_run.head_sha }}
+          tags: ghcr.io/${{ github.repository_owner }}/jobnavigator-${{ matrix.name }}:sha-${{ github.event.workflow_run.head_sha }}
+          cache-from: type=gha,scope=deploy-${{ matrix.name }}
+          cache-to: type=gha,scope=deploy-${{ matrix.name }},mode=max
+
+  staging:
+    name: Put it on staging
+    needs: images
+    runs-on: ubuntu-24.04
+    environment: staging
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      DOKPLOY_URL: ${{ vars.DOKPLOY_URL }}
+      DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: deploy/oracle/retag.sh "sha-$SHA" staging
+      - run: deploy/oracle/rollout.sh "${{ vars.STAGING_URL }}" "${{ vars.STAGING_COMPOSE_ID }}" "$SHA"

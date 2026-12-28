@@ -18,6 +18,12 @@ def test_api_client_fixture_returns_client(api_client):
     assert resp.status_code == 200
 
 
+def test_health_names_the_commit(api_client, monkeypatch):
+    """The deploy waits until /health answers with the commit it published."""
+    monkeypatch.setenv("JN_COMMIT", "abc123")
+    assert api_client.get("/health").json()["commit"] == "abc123"
+
+
 @pytest.mark.asyncio
 async def test_mock_httpx_fixture(mock_httpx):
     """mock_httpx yields a dict with 'client' and 'response' mocks."""

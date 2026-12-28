@@ -1,0 +1,51 @@
+name: Promote to production
+
+# A tag live-* on a commit that runs on staging puts the same images on the live site.
+# If the live site does not come up on that commit, the version before it goes back.
+on:
+  push:
+    tags: ["live-*"]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: production
+
+jobs:
+  production:
+    if: vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: production
+    env:
+      DOKPLOY_URL: ${{ vars.DOKPLOY_URL }}
+      DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+      SITE: ${{ vars.PRODUCTION_URL }}
+      COMPOSE: ${{ vars.PRODUCTION_COMPOSE_ID }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: This commit must be the one on staging
+        run: |
+          on_staging=$(curl -fsS -m 30 "${{ vars.STAGING_URL }}/health" | jq -r .commit)
+          [ "$on_staging" = "$GITHUB_SHA" ] || { echo "::error::staging runs $on_staging, not $GITHUB_SHA"; exit 1; }
+          deploy/oracle/smoke.sh "${{ vars.STAGING_URL }}"
+      - name: Remember the live version
+        id: before
+        run: echo "sha=$(curl -fsS -m 30 "$SITE/health" | jq -r '.commit // empty')" >> "$GITHUB_OUTPUT"
+      - name: Go live
+        run: |
+          deploy/oracle/retag.sh "sha-$GITHUB_SHA" production
+          deploy/oracle/rollout.sh "$SITE" "$COMPOSE" "$GITHUB_SHA"
+      - name: Put the version before it back
+        if: failure() && steps.before.outputs.sha != ''
+        env:
+          BEFORE: ${{ steps.before.outputs.sha }}
+        run: |
+          deploy/oracle/retag.sh "sha-$BEFORE" production
+          deploy/oracle/rollout.sh "$SITE" "$COMPOSE" "$BEFORE"
