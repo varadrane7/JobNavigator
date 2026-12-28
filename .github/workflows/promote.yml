@@ -42,6 +42,10 @@ jobs:
         run: |
           deploy/oracle/retag.sh "sha-$GITHUB_SHA" production
           deploy/oracle/rollout.sh "$SITE" "$APP" "$GITHUB_SHA"
+      # Repository variable ROLLBACK_DRILL=true: fail on purpose after going live, to prove the step below.
+      - name: Rollback drill
+        if: vars.ROLLBACK_DRILL == 'true'
+        run: echo "::error::rollback drill, the version before goes back"; exit 1
       - name: Put the version before it back
         if: failure() && steps.before.outputs.sha != ''
         env:

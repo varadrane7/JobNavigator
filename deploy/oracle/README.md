@@ -45,6 +45,9 @@ Variables: `DEPLOY_ENABLED` (`true` switches both workflows on), `DEPLOY_ARCH` (
 `DOKPLOY_URL`, `STAGING_URL`, `PRODUCTION_URL`, `STAGING_APP`, `PRODUCTION_APP` (the names Dokploy shows under the service titles).
 Secret: `DOKPLOY_API_KEY`.
 
+To prove the rollback, set the variable `ROLLBACK_DRILL` to `true`, tag a new commit, and delete the
+variable afterwards: the new version goes live, the run fails on purpose, and the old one comes back.
+
 ## Backups and going back
 
 - Each deploy first writes `backups/predeploy/predeploy_<time>.dump`; the newest 5 stay. The nightly
