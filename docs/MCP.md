@@ -98,6 +98,7 @@ The server lists two tools. An op is one thing to do, with a name and arguments;
 | `list_applications` | Applications, latest first |
 | `get_application` | One in full, with interviews |
 | `search_jobs` | Jobs, best fit first |
+| `apply_queue` | Jobs to apply to, with links |
 | `get_job` | One posting (id or number) |
 | `today` | Jobs picked to apply today |
 | `list_resumes` | Base résumés, or tailored copies |

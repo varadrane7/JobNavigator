@@ -273,6 +273,7 @@ _SHORT = {
     "list_applications": "applications, latest first",
     "get_application": "one in full, with interviews",
     "search_jobs": "jobs, best fit first",
+    "apply_queue": "jobs to apply to, with links",
     "get_job": "one posting (id or number)",
     "today": "jobs picked to apply today",
     "list_resumes": "base résumés, or tailored copies",

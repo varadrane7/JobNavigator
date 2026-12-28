@@ -52,13 +52,13 @@ variable afterwards: the new version goes live, the run fails on purpose, and th
 ## Backups and going back
 
 - Each deploy first writes `backups/predeploy/predeploy_<time>.dump`; the newest 5 stay. The nightly
-  dump of the app goes to `backups/`.
+  dump of the app goes to `backups/`; the newest 5 stay there too.
 - If that backup fails, the new backend does not start, and the old one is already gone: the site is
   down until the cause (usually a full disk) is fixed and the stack is deployed again.
 - An older version: `retag.sh sha-<commit> production`, then deploy in Dokploy. This changes the
   code only. A migration stays; restore the dump if the older code cannot read the database.
 
-Copies on another machine: `pull-backup.sh <folder>`, daily, from a machine with SSH to the server.
+All dumps are on this server only. There is no copy on another machine: a lost server disk loses them too.
 
 ## Refresh staging
 

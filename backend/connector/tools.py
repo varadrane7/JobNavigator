@@ -402,6 +402,24 @@ def search_jobs(db, args):
                                      .limit(_limit(args, 10)).all()]}
 
 
+def apply_queue(db, args):
+    """Jobs still to apply to, with what an apply run needs to choose and open them."""
+    q = db.query(Job).filter(Job.status.in_(("new", "saved")), Job.duplicate_of.is_(None),
+                             func.coalesce(Job.open_state, "") != "closed", ~Job.applications.any(),
+                             Job.best_cv_score >= float(args["min_fit"] if args.get("min_fit") is not None else 82))
+    total = q.count()
+    jobs = (q.order_by(Job.best_cv_score.desc(), Job.discovered_at.desc(), Job.id)
+            .offset(_offset(args)).limit(_limit(args, MAX_ROWS)).all())
+    names = {(j.company or "").lower() for j in jobs}
+    company = func.lower(Job.company)
+    applied = dict(db.query(company, func.count(Application.id)).join(Application, Application.job_id == Job.id)
+                   .filter(company.in_(names)).group_by(company).all()) if names else {}
+    return {"total": total, "jobs": [{
+        **_job_row(j), "url": j.apply_url or j.url, "ats": j.apply_ats, "link_kind": j.link_kind,
+        "needs_account": j.needs_account, "open": j.open_state, "found": _day(j.discovered_at),
+        "h1b_flag": j.h1b_jd_flag, "applied_at_company": applied.get((j.company or "").lower(), 0)} for j in jobs]}
+
+
 def get_job(db, args):
     job = _job(db, args.get("job_id"))
     report = job.scoring_report if isinstance(job.scoring_report, dict) else {}
@@ -1167,6 +1185,12 @@ TOOLS: tuple[Tool, ...] = (
                   "min_fit": {"type": "number", "minimum": 0, "maximum": 100}, "status": {"type": "string"},
                   "since_days": _SINCE, "sort": {"type": "string", "enum": ["fit", "newest"]}, "limit": _LIMIT}),
          search_jobs, title="Search jobs"),
+    Tool("apply_queue", "Jobs not applied to yet (new or saved, not closed, not a duplicate), best résumé fit first, "
+         "each with its apply link, applicant system, whether that needs an account, and applied_at_company: the "
+         "applications already sent to that company. min_fit is 82 by default. total counts every match; offset "
+         "pages through them.",
+         _schema({"min_fit": {"type": "number", "minimum": 0, "maximum": 100}, "limit": _LIMIT, "offset": _OFFSET}),
+         apply_queue, title="Jobs to apply to"),
     Tool("get_job", "One job in full, by id or by its dashboard number: the posting text, fit summary, visa note, "
          "keywords (bank skills it names, tech terms the bank lacks, and those in its requirements) "
          "and any application to it. Pass description=false to leave the posting text out.",

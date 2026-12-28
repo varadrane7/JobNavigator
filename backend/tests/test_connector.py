@@ -168,6 +168,44 @@ def test_tools_answer_for_the_tokens_account_only(browser, test_db, owner):
     assert _call(browser, headers, "get_job", {"job_id": mine["job"]})[0]["description"].startswith("Build things.")
 
 
+def test_apply_queue_holds_only_open_jobs_not_applied_to(browser, test_db, owner):
+    _seed(test_db, owner.id, "a")                                   # applied, at Co-a
+    member = _member(test_db, name="Other")
+    _seed(test_db, member.id, "b")
+
+    def add(account_id, tag, **kw):
+        fields = {"company": "Co-x", "status": "new", "best_cv_score": 90, **kw}
+        job = Job(external_id=f"q-{tag}", content_hash=f"q-{tag}", title=tag, url=f"https://x.example/{tag}",
+                  source="test", **fields)
+        test_db.add(job)
+        test_db.flush()
+        return job
+
+    with use_account(owner.id):
+        first = add(owner.id, "best", company="CO-A", best_cv_score=95, apply_url="https://jobs.ashbyhq.com/acme/1")
+        add(owner.id, "saved", status="saved", open_state="open")
+        add(owner.id, "low", best_cv_score=70)
+        add(owner.id, "closed", open_state="closed")
+        add(owner.id, "skipped", status="skip")
+        add(owner.id, "copy", duplicate_of=first.id)
+        sent = add(owner.id, "sent")
+        test_db.add(Application(job_id=sent.id, status="applied"))
+        test_db.commit()
+    with use_account(member.id):
+        add(member.id, "theirs", best_cv_score=99)
+        test_db.commit()
+
+    headers = _bearer(test_db, owner)
+    out, _ = _call(browser, headers, "apply_queue")
+    assert out["total"] == 2 and [j["title"] for j in out["jobs"]] == ["best", "saved"]
+    best, saved = out["jobs"]
+    assert best["url"] == "https://jobs.ashbyhq.com/acme/1" and best["ats"] == "ashby" and best["applied_at_company"] == 1
+    assert saved["url"] == "https://x.example/saved" and saved["applied_at_company"] == 1
+    page, _ = _call(browser, headers, "apply_queue", {"limit": 1, "offset": 1})
+    assert page["total"] == 2 and [j["title"] for j in page["jobs"]] == ["saved"]
+    assert _call(browser, headers, "apply_queue", {"min_fit": 60})[0]["total"] == 3
+
+
 def test_get_resume_text_and_lean_rows(browser, test_db, owner):
     ids = _seed(test_db, owner.id)
     headers = _bearer(test_db, owner)

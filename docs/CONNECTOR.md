@@ -41,7 +41,7 @@ install password and account token of [MCP.md](MCP.md#authentication). A token i
 | `insights` | What works: outcomes by source, role lane, résumé, posting age, sponsor record, apply link and week; outreach by kind of person; the last curator and scout runs with their errors |
 | `journal` | Dated notes on what was changed, decided or found |
 | `list_applications`, `get_application` | Applications as short rows; one in full with notes, history, interviews |
-| `search_jobs`, `get_job`, `today` | Jobs by text, fit, status or age; one posting in full (by id or number); the curator's list for a day |
+| `search_jobs`, `apply_queue`, `get_job`, `today` | Jobs by text, fit, status or age; jobs not applied to yet, with apply links; one posting in full (by id or number); the curator's list for a day |
 | `list_resumes`, `get_resume` | Résumé names (base, tailored, one job's copies); one résumé as text or JSON |
 | `get_profile` | Contact, work authorization, preferences, networking profile; projects and saved answers on request |
 | `list_leads`, `get_lead` | People to reach out to; one in full with talking points and drafts |
