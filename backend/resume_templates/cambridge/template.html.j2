@@ -90,7 +90,7 @@ html, body {
 
 /* --- Entry list: level-1 filled bullet per job/degree/project, like \itemize --- */
 ul.entry-list {
-  list-style: disc;
+  list-style-type: "\2022\00a0\00a0";  /* typed, not drawn: parsers read the PDF text */
   margin: 0 0 0 13pt;
 }
 
@@ -130,7 +130,7 @@ ul.entry-list > li.edu-entry {
 
 /* Level-2 hollow-circle bullets for accomplishment lines, like \labelitemii */
 ul.bullets {
-  list-style: circle;
+  list-style-type: "\25e6\00a0\00a0";  /* typed, not drawn: parsers read the PDF text */
   margin: 1pt 0 0 13pt;
 }
 

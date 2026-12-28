@@ -153,14 +153,10 @@ ul.bullets li {
 
 ul.bullets li::before {
   display: inline-block;
-  content: "";
-  width: 3pt;
-  height: 3pt;
-  margin-right: 7pt;
-  vertical-align: 2pt;
+  width: 10pt;
   text-indent: 0;
-  background: #bbb;
-  border-radius: 50%;
+  content: "\2022";  /* typed, not drawn: parsers read the PDF text */
+  color: #999;
 }
 
 /* --- Skills --- */

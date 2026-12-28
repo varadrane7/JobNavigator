@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from backend.api.routes_resumes import template_engine
 
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "resume_templates"
 
@@ -34,3 +35,17 @@ def test_resume_template_repeats_preview_margins_on_every_page(name):
         f"{name} must remove wrapper padding when @page margins take over"
     )
 
+
+@pytest.mark.parametrize("name", _template_names())
+def test_resume_template_types_its_bullets(name):
+    """Chromium draws `list-style: disc` (and an empty ::before dot) as a shape, so the PDF text has
+    no bullet and some résumé parsers report a job with no bullet points. The marker must be text."""
+    if template_engine(name) == "latex":
+        pytest.skip("pdflatex typesets this PDF and its bullets; the HTML is only the preview")
+    source = (TEMPLATES_DIR / name / "template.html.j2").read_text(encoding="utf-8")
+    rules = "".join(re.findall(r"\bul(?:\.[\w-]+)?(?: li(?:::?(?:before|marker))?)?\s*\{[^}]*\}", source))
+
+    assert rules, f"{name} has no ul rule"
+    assert not re.search(r"list-style(?:-type)?:\s*(?:disc|circle|square)", rules), f"{name} draws its bullets"
+    marker = re.search(r'(?:list-style-type|content):\s*"([^"]+)"', rules)
+    assert marker, f"{name} has no typed bullet marker"

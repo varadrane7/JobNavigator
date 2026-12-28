@@ -71,13 +71,35 @@ async function applyFrameRules() {
   console.log('Frame header rules installed for frames opened by', host);
 }
 
+// Pages whose own script blanks them inside a foreign frame (frame_unblank.js says which and what it
+// shows again; it acts only in a frame whose parent is the dashboard). Every page, because the
+// anti-clickjack pattern it undoes is on many career sites. Registered at run time rather than in
+// the manifest, so a change needs only a reload of the extension, not a remove and reinstall.
+const FRAME_UNBLANK_MATCHES = ['http://*/*', 'https://*/*'];
+
+async function setupFrameUnblank() {
+  const script = {
+    id: 'frame-unblank', matches: FRAME_UNBLANK_MATCHES, js: ['frame_unblank.js'],
+    allFrames: true, runAt: 'document_start', persistAcrossSessions: true,
+  };
+  try {
+    const existing = await chrome.scripting.getRegisteredContentScripts({ ids: [script.id] });
+    if (existing.length) await chrome.scripting.updateContentScripts([script]);
+    else await chrome.scripting.registerContentScripts([script]);
+  } catch (e) {
+    console.error('Failed to register frame_unblank.js:', e && e.message ? e.message : e);
+  }
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   console.log('JobNavigator extension installed');
   setupFrameRules();
+  setupFrameUnblank();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   setupFrameRules();
+  setupFrameUnblank();
 });
 
 // The rules are scoped to the dashboard's host, so they follow the server URL.
@@ -87,6 +109,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // Also run immediately in case service worker restarts
 setupFrameRules();
+setupFrameUnblank();
 
 // --- LinkedIn Capture ---
 
