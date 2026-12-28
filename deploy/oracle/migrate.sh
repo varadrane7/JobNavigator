@@ -56,6 +56,7 @@ Q
 
 copy() {
   project=${3:?name the Dokploy project}
+  [ "$stack" != staging ] || [ -s "$HERE/staging-scrub.sql" ] || { echo "staging-scrub.sql is missing, nothing changed"; exit 1; }
   c() { new "sudo docker ps -aq --filter label=com.docker.compose.project=$project --filter label=com.docker.compose.service=$1 --filter label=com.docker.compose.oneoff=False"; }
   db=$(c db); be=$(c backend)
   [ -n "$db" ] && [ -n "$be" ] || { echo "no db or backend container in $project: deploy it once first"; exit 1; }
@@ -64,17 +65,19 @@ copy() {
   fi
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
-  new "sudo docker stop $be >/dev/null"
+  # Into a database the app does not open. It gets the real name only when it is complete and,
+  # for staging, scrubbed; a failure on the way leaves the stack as it was.
+  in=jobnavigator_incoming
   counts | old "docker exec -i jobnavigator-db-1 $SQL -d jobnavigator" > "$tmp/old"
-  new "sudo docker exec $db $SQL -d postgres -c 'drop database if exists jobnavigator with (force)' -c 'create database jobnavigator'"
+  new "sudo docker exec $db $SQL -d postgres -c 'drop database if exists $in with (force)' -c 'create database $in'"
   old "docker exec jobnavigator-db-1 pg_dump -U jobnavigator -d jobnavigator -Fc" \
-    | new "sudo docker exec -i $db pg_restore -U jobnavigator -d jobnavigator --no-owner --exit-on-error"
-  counts | new "sudo docker exec -i $db $SQL -d jobnavigator" > "$tmp/new"
+    | new "sudo docker exec -i $db pg_restore -U jobnavigator -d $in --no-owner --exit-on-error"
+  counts | new "sudo docker exec -i $db $SQL -d $in" > "$tmp/new"
   if ! diff "$tmp/old" "$tmp/new" > "$tmp/diff"; then
     cat "$tmp/diff"
     # The old site still answers visitors, so its click and log tables may grow during the copy.
     if [ "$stack" = production ] && grep '^[<>]' "$tmp/diff" | grep -qvE '^[<>] (tracer_click_events|activity_log_v2|job_runs|llm_call_log)\|'; then
-      echo "ROW COUNTS DIFFER, the new backend stays stopped"; exit 1
+      echo "ROW COUNTS DIFFER, nothing put in place"; exit 1
     fi
     echo "(only small differences from the site working during the copy)"
   else
@@ -82,13 +85,19 @@ copy() {
   fi
 
   if [ "$stack" = staging ]; then
-    new "sudo docker exec -i $db $SQL -d jobnavigator" < "$HERE/staging-scrub.sql"
+    new "sudo docker exec -i $db $SQL -1 -d $in" < "$HERE/staging-scrub.sql"
+    left=$(new "sudo docker exec $db $SQL -d $in -c \"select count(*) from settings where value <> '' and key in ('telegram_chat_id','gmail_refresh_token','linkedin_password','proxy_url')\"")
+    [ "$left" = 0 ] || { echo "the scrub left $left secrets, nothing put in place"; exit 1; }
   else
     # No Nord proxy; the model server on the old machine is reached through WireGuard.
-    new "sudo docker exec -i $db $SQL -d jobnavigator" <<'Q'
+    new "sudo docker exec -i $db $SQL -1 -d $in" <<'Q'
 update settings set value = '' where key = 'proxy_url';
 update settings set value = replace(value, '//192.168.1.250:', '//10.8.0.8:') where key in ('llm_local_base_url', 'lmstudio_base_url');
 Q
+  fi
+  new "set -e; sudo docker stop $be >/dev/null
+    sudo docker exec $db $SQL -d postgres -c 'drop database if exists jobnavigator with (force)' -c 'alter database $in rename to jobnavigator'"
+  if [ "$stack" = production ]; then
     old "docker run --rm --volumes-from jobnavigator-backend-1:ro postgres:16-alpine tar -C /root -cf - .linkedin_api .codex .gemini .claude-accounts" \
       | new "sudo docker run --rm -i --volumes-from $be postgres:16-alpine tar -C /root -xf -"
     old "cd '$OLD_DIR/backups' && gzip -c \"\$(ls -1 jobnavigator_*.sql | tail -1)\"" | new "cat > '$dir/backups/last_nightly_from_old_machine.sql.gz'"

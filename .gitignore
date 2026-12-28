@@ -132,6 +132,7 @@ frontend/node_modules/
 # Project-specific
 backups/
 *.sql
+!deploy/oracle/staging-scrub.sql
 backend/gmail_token.json
 backend/gmail_credentials.json
 backend/.linkedin_api/
