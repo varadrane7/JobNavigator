@@ -57,6 +57,8 @@ variable afterwards: the new version goes live, the run fails on purpose, and th
 - An older version: `retag.sh sha-<commit> production`, then deploy in Dokploy. This changes the
   code only. A migration stays; restore the dump if the older code cannot read the database.
 
+Copies on another machine: `pull-backup.sh <folder>`, daily, from a machine with SSH to the server.
+
 ## Refresh staging
 
 Stop the staging backend, restore a dump with `pg_restore --clean --if-exists --no-owner`, run
