@@ -53,3 +53,8 @@ jobs:
         run: |
           deploy/oracle/retag.sh "sha-$BEFORE" production
           deploy/oracle/rollout.sh "$SITE" "$APP" "$BEFORE"
+      # Last, and never a reason to fail or roll back a good release.
+      - name: Stop staging until the next push
+        if: success()
+        continue-on-error: true
+        run: deploy/oracle/stop-staging.sh "${{ vars.STAGING_URL }}" "${{ vars.STAGING_APP }}" "$GITHUB_SHA"

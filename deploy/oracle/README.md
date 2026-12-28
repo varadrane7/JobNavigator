@@ -2,7 +2,8 @@
 
 Two copies of the same stack (`compose.yml`), each with its own database and data folder:
 
-- **staging** runs the newest `main` on a scrubbed copy of the live data. Its scheduler is off.
+- **staging** runs the newest `main` on a scrubbed copy of the live data. Its scheduler is off. A push
+  to `main` starts it and a successful release stops it, so a stopped staging is normal.
 - **production** is the live site.
 
 ```
