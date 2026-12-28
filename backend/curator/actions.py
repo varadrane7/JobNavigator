@@ -711,7 +711,7 @@ def raise_app_follow_ups(db, today: Optional[date] = None) -> list:
         note_resolved(db, old)
     unstarted = {j for (j,) in db.query(ActionItem.job_id).filter(ActionItem.kind == OUTREACH,
                                                                   ActionItem.status != "done").all()}
-    since = datetime.now(timezone.utc) - timedelta(days=30)
+    since = datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc) - timedelta(days=30)
     rows = (db.query(Application, Job).join(Job, Job.id == Application.job_id)
             .filter(Application.status == "applied", Application.applied_at >= since,
                     Application.last_email_received.is_(None)).all())

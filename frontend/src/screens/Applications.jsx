@@ -700,7 +700,7 @@ function PostingAtApply({ appId, frozen }) {
       {open && (err ? <Helper>{err}</Helper> : !p ? <Spinner /> : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           <Helper size="xs">{[p.title, p.company, p.location, p.captured_at && `saved ${new Date(p.captured_at).toLocaleDateString()}`].filter(Boolean).join(' · ')}</Helper>
-          <div className="v2-scroll" style={{ maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: '18px', padding: '8px 10px', background: 'var(--bg)', borderRadius: 8, color: 'var(--text-2)' }}>
+          <div className="v2-scroll" style={{ maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: '18px', padding: '8px 10px', background: 'var(--bg)', borderRadius: 'var(--radius-cell)', color: 'var(--text-2)' }}>
             {p.description || 'No description was captured for this job.'}
           </div>
         </div>

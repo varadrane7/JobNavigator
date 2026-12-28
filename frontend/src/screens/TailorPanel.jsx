@@ -93,7 +93,7 @@ export default function TailorPanel({ job, onClose, onDone, pushToast }) {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <Label htmlFor="tailor-base">Base résumé</Label>
             <select id="tailor-base" value={base || ''} onChange={(e) => setBase(e.target.value)} disabled={busy}
-              style={{ height: 32, fontSize: 13.5, padding: '0 8px', border: '1px solid var(--edge)', borderRadius: 'var(--radius-control)', background: 'var(--surface)', color: 'var(--text)' }}>
+              style={{ height: 32, fontSize: 13.5, padding: '0 8px', border: '1px solid var(--edge)', borderRadius: 'var(--radius-field)', background: 'var(--surface)', color: 'var(--text)' }}>
               {(info.bases || []).map((b) => <option key={b.id} value={b.id}>{b.name}{b.id === info.default_base_id ? ' (lane default)' : ''}</option>)}
             </select>
             {!info.has_bank && <Helper style={{ color: 'var(--dot-bad)' }}>The persona has no point bank yet, so tailoring cannot run.</Helper>}

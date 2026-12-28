@@ -52,7 +52,7 @@ function DraftPreview({ a, making, onSend, onSaved }) {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
       <Helper size="xs">To: {to || <b>nobody yet</b>}{d.cc?.length ? ` · cc ${d.cc.join(', ')}` : ''}{d.attachments?.length ? ` · ${d.attachments.length} résumé PDF` : ''}</Helper>
       <Helper size="xs">Subject: {d.subject}</Helper>
-      <div style={{ fontSize: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 140, overflow: 'auto', padding: '4px 8px', border: '1px solid var(--border, #ddd)', borderRadius: 4 }}>{d.body}</div>
+      <div style={{ fontSize: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 140, overflow: 'auto', padding: '4px 8px', border: '1px solid var(--border, #ddd)', borderRadius: 'var(--radius-inline)' }}>{d.body}</div>
       {confirm
         ? <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <Helper size="xs">Send to {to}?</Helper>

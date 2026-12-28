@@ -220,7 +220,7 @@ def test_antigravity_timeout_stays_under_the_proxy_read_timeout():
     if not caddyfile.exists():
         pytest.skip("Caddyfile is not in the backend image")
     import re
-    read_timeout = int(re.search(r"read_timeout\s+(\d+)s", caddyfile.read_text()).group(1))
+    read_timeout = int(re.search(r"handle /api/\* \{\s+import backend (\d+)s", caddyfile.read_text()).group(1))
     assert llm_client.AGY_TIMEOUT < read_timeout
 
 
