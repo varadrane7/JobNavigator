@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Ask Dokploy to deploy one stack, wait until the site runs the expected commit, then check it.
-# Usage: rollout.sh <site url> <compose id> <commit>      env: DOKPLOY_URL, DOKPLOY_API_KEY
+# Usage: rollout.sh <site url> <Dokploy app name> <commit>      env: DOKPLOY_URL, DOKPLOY_API_KEY
 set -euo pipefail
-site=${1%/} compose=$2 commit=$3
+site=${1%/} app=$2 commit=$3
+compose=$(curl -fsS --retry 3 "${DOKPLOY_URL%/}/api/project.all" -H "x-api-key: $DOKPLOY_API_KEY" \
+  | jq -r --arg app "$app" '[.. | objects | select(.appName? == $app) | .composeId // empty][0] // empty')
+[ -n "$compose" ] || { echo "::error::Dokploy has no service $app"; exit 1; }
 
 curl -fsS --retry 3 -X POST "${DOKPLOY_URL%/}/api/compose.deploy" \
   -H "x-api-key: $DOKPLOY_API_KEY" -H 'Content-Type: application/json' \

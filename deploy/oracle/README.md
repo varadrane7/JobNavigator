@@ -42,7 +42,7 @@ The fonts are not in git; copy them, or the résumé PDFs change their look.
 ## GitHub
 
 Variables: `DEPLOY_ENABLED` (`true` switches both workflows on), `DEPLOY_ARCH` (`arm64` or `amd64`),
-`DOKPLOY_URL`, `STAGING_URL`, `PRODUCTION_URL`, `STAGING_COMPOSE_ID`, `PRODUCTION_COMPOSE_ID`.
+`DOKPLOY_URL`, `STAGING_URL`, `PRODUCTION_URL`, `STAGING_APP`, `PRODUCTION_APP` (the names Dokploy shows under the service titles).
 Secret: `DOKPLOY_API_KEY`.
 
 ## Backups and going back
@@ -58,3 +58,13 @@ Secret: `DOKPLOY_API_KEY`.
 
 Stop the staging backend, restore a dump with `pg_restore --clean --if-exists --no-owner`, run
 `staging-scrub.sql`, start it. Never start it on an unscrubbed copy.
+
+## Move from the old machine
+
+`migrate.sh` runs on a machine with SSH to both. The old site answers visitors until the last step.
+
+1. `prepare staging`, deploy staging, `copy staging <app>`, check it.
+2. `prepare production`, deploy production with `JN_SCHEDULER_DISABLED=1` and no domain.
+3. `freeze-old`, `copy production <app>`.
+4. Dokploy: move the domain to the new service, set `JN_SCHEDULER_DISABLED=0`, deploy.
+5. Back: move the domain back, `thaw-old`. What was written on the new site since step 4 stays there.

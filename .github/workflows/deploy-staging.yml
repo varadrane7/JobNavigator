@@ -72,4 +72,4 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: deploy/oracle/retag.sh "sha-$SHA" staging
-      - run: deploy/oracle/rollout.sh "${{ vars.STAGING_URL }}" "${{ vars.STAGING_COMPOSE_ID }}" "$SHA"
+      - run: deploy/oracle/rollout.sh "${{ vars.STAGING_URL }}" "${{ vars.STAGING_APP }}" "$SHA"

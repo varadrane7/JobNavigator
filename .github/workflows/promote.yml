@@ -22,7 +22,7 @@ jobs:
       DOKPLOY_URL: ${{ vars.DOKPLOY_URL }}
       DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
       SITE: ${{ vars.PRODUCTION_URL }}
-      COMPOSE: ${{ vars.PRODUCTION_COMPOSE_ID }}
+      APP: ${{ vars.PRODUCTION_APP }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/login-action@v4
@@ -41,11 +41,11 @@ jobs:
       - name: Go live
         run: |
           deploy/oracle/retag.sh "sha-$GITHUB_SHA" production
-          deploy/oracle/rollout.sh "$SITE" "$COMPOSE" "$GITHUB_SHA"
+          deploy/oracle/rollout.sh "$SITE" "$APP" "$GITHUB_SHA"
       - name: Put the version before it back
         if: failure() && steps.before.outputs.sha != ''
         env:
           BEFORE: ${{ steps.before.outputs.sha }}
         run: |
           deploy/oracle/retag.sh "sha-$BEFORE" production
-          deploy/oracle/rollout.sh "$SITE" "$COMPOSE" "$BEFORE"
+          deploy/oracle/rollout.sh "$SITE" "$APP" "$BEFORE"
