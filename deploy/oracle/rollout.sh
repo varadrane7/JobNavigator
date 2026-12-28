@@ -3,7 +3,7 @@
 # Usage: rollout.sh <site url> <Dokploy app name> <commit>      env: DOKPLOY_URL, DOKPLOY_API_KEY
 set -euo pipefail
 site=${1%/} app=$2 commit=$3
-compose=$(curl -fsS --retry 3 "${DOKPLOY_URL%/}/api/project.all" -H "x-api-key: $DOKPLOY_API_KEY" \
+compose=$(curl -fsS --retry 3 "${DOKPLOY_URL%/}/api/compose.search?appName=$app" -H "x-api-key: $DOKPLOY_API_KEY" \
   | jq -r --arg app "$app" '[.. | objects | select(.appName? == $app) | .composeId // empty][0] // empty')
 [ -n "$compose" ] || { echo "::error::Dokploy has no service $app"; exit 1; }
 
