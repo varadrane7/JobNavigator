@@ -28,6 +28,25 @@ describe('Today', () => {
     expect(screen.queryByText(/Sent today/)).toBeNull()
   })
 
+  it('shows the missing setup steps, and nothing once they are done', async () => {
+    const get = api.get.getMockImplementation()
+    const items = [{ id: 'ai_provider', label: 'AI provider', required: true, done: false, path: '/settings#models', next: 'Choose a provider.' },
+      { id: 'resume', label: 'Résumé', required: true, done: true, path: '/resumes', next: null },
+      { id: 'linkedin', label: 'LinkedIn session', required: false, done: false, path: '/settings#linkedin', next: 'Sign in.' }]
+    const mock = (list) => api.get.mockImplementation((url) => (url === '/setup-status' ? Promise.resolve({ data: { items: list } }) : get(url)))
+    mock(items)
+    const { unmount } = render(<MemoryRouter><Today /></MemoryRouter>)
+    expect(await screen.findByText('Finish setup')).toBeTruthy()
+    expect(screen.getByText('AI provider')).toBeTruthy()
+    expect(screen.queryByText('LinkedIn session')).toBeNull()
+    unmount()
+    mock(items.map((i) => ({ ...i, done: i.required })))
+    render(<MemoryRouter><Today /></MemoryRouter>)
+    await screen.findByText('Backend Engineer')
+    expect(screen.queryByText('Finish setup')).toBeNull()
+    api.get.mockImplementation(get)
+  })
+
   it('Applied on an apply ask marks its job applied and reloads the approvals', async () => {
     const asks = vi.fn().mockResolvedValueOnce({ data: { emails: [], people: [], other: [{ id: 'a3', kind: 'apply', text: 'Fresh', job_id: 'j9', title: 'SRE', company: 'Beta' }] } })
       .mockResolvedValue({ data: { emails: [], people: [], other: [] } })

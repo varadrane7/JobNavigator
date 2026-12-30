@@ -842,7 +842,7 @@ export default function Settings() {
         B('Proxy URL', 'Used by scrapes that hit rate limits or geo-blocks. Empty = direct.', 'proxy_url', { mono: true, w: '340px', placeholder: 'socks5://127.0.0.1:9050' }),
         { kind: 'apikey', label: 'Dashboard API key', help: 'Saving refreshes the session cookie so iframes keep working.' },
         { kind: 'connector', label: 'Connector (MCP)', help: 'Ask Claude about your search. In Claude: Settings › Connectors › Add custom connector, paste this address, then approve here. A token is for Claude Code and other agents.',
-          info: 'The address must be reachable from the internet over HTTPS for claude.ai. A connected app reads your jobs, applications, résumés, profile and leads; with “update” it can also change leads and applications. Disconnect all ends every connection and token of this account.' },
+          info: 'The address must be reachable from the internet over HTTPS for claude.ai. A connected app reads your jobs, applications, résumés, profile, leads, hiring posts, emails and drafts, searches, companies and run logs. With “update” it can also change jobs, applications, leads, hiring posts, email drafts, notes, tailored résumés, your profile, searches and companies. It cannot see or change settings, delete, or send email. Disconnect all ends every connection and token of this account.' },
         B('SSO discovery URL', 'OpenID Connect sign-in (Authentik, Keycloak…): the provider’s .well-known/openid-configuration URL. Empty = the OIDC_DISCOVERY_URL environment variable, or no SSO. Redirect URI: <this dashboard>/api/auth/oidc/callback.', 'oidc_discovery_url', { mono: true, w: '340px', placeholder: 'https://auth.example.com/application/o/jobnavigator/.well-known/openid-configuration' }),
         B('SSO client ID', 'The provider application’s client ID.', 'oidc_client_id', { mono: true, w: '260px' }),
         B('SSO client secret', 'Stored locally; the provider’s client secret.', 'oidc_client_secret', { secret: true, w: '260px' }),
@@ -868,13 +868,14 @@ export default function Settings() {
   }, [S, resumes, personaAvailable, letterTemplates, resumeTemplates, trig, li, multi, isOwner, hasMe, sidx, gmail, effective, memberLocalOk])
 
   // The rail's account menu lands here: `#accounts` (Manage accounts) scrolls to the
-  // Accounts / Your account section, `#add-account` also opens the Add dialog. The hash is
+  // Accounts / Your account section, `#add-account` also opens the Add dialog; Today's setup card
+  // links to a section by its id (`#models`, `#advanced`). The hash is
   // consumed so the same menu item works again on the next click.
   const hasS = !!S
   useEffect(() => {
     const h = loc.hash.replace('#', '')
-    if (!ready || !hasS || (h !== 'accounts' && h !== 'add-account')) return
-    const target = isOwner ? 'accounts' : 'account'
+    if (!ready || !hasS || !['accounts', 'add-account', 'models', 'linkedin', 'advanced'].includes(h)) return
+    const target = !h.includes('account') ? h : isOwner ? 'accounts' : 'account'
     setActive(target)
     requestAnimationFrame(() => {
       const c = scrollRef.current

@@ -59,6 +59,18 @@ Check the result with `claude mcp get jobnavigator`: each header must show a val
 
 Then ask Claude Code, for example: "Who should I follow up with today?"
 
+## New profile
+
+For a new person on an install with single sign-on:
+
+1. **Authentik user.** The administrator adds the user in Authentik and gives them access to the JobNavigator application.
+2. **Sign in.** The person opens the dashboard and signs in with Authentik. The first sign-in makes their profile. Another person's data is never shown.
+3. **AI provider.** In Settings › Models they choose a provider and add their own key or login. The owner's is not used, unless the owner sets their Models section to Inherit.
+4. **Connector.** They connect their agent (claude.ai, Claude Code, Antigravity) as above, with changes allowed.
+5. **Ask the agent.** For example: "Run setup_status, then fill in my profile and add searches and companies for backend jobs in Boston."
+
+The résumé file is added on the Résumés screen. Today shows a **Finish setup** card until the profile has an AI provider, a résumé and a search.
+
 ## Tools
 
 The server lists two tools. An op is one thing to do, with a name and arguments; both tools take a list of them.
@@ -117,6 +129,11 @@ The server lists two tools. An op is one thing to do, with a name and arguments;
 | `list_emails` | Tracked email threads |
 | `history` | Outreach done, per day |
 | `list_quarantine` | Flagged profiles |
+| `setup_status` | What a new profile lacks, each with the next step |
+| `list_searches` | Job searches: source, term, place, active, last run and its error |
+| `list_companies` | Watched companies: pages, active, last run and its error |
+| `scrape_log` | Recent scrape runs with errors, failed boards included (`source`, `errors_only`), and what keeps failing |
+| `run_history` | Background runs with errors (`failed_only`) |
 | `get_run` | State of a background run |
 | `get_interview_prep` | Role, résumé sent, posting |
 | `get_pdf_link` | 5-minute PDF download link |
@@ -143,13 +160,18 @@ The server lists two tools. An op is one thing to do, with a name and arguments;
 | `quarantine` | Flag or clear a scam profile |
 | `handoff` | Pass work to muse or duet |
 | `complete_task` | Close a queue task or handoff |
+| `add_search` | Add a job search. An Apify search costs money, so it starts paused |
+| `update_search` | Pause, resume or change a search |
+| `add_company` | Watch a company's career page |
+| `update_company` | Pause, resume or change a company |
+| `update_profile` | Set profile fields: contact, work authorization, preferences, résumé content, networking. Fields that are not named stay |
 | `add_job` | Add a job by hand |
 | `mark_job_applied` | Record a sent application |
 | `check_job_open` | Still open, and where to apply |
 | `add_interview` | Add an interview round |
 | `update_interview` | Change an interview round |
 
-The ops are the connector registry (`backend/connector/tools.py`) plus eight that call the REST API directly (`backend/connector/ops.py`). Each op is one in-process request with your own credentials, checked by the same middleware as any API call.
+The ops are the connector registry (`backend/connector/tools.py`) plus eighteen that call the REST API directly (`backend/connector/ops.py`). Each op is one in-process request with your own credentials, checked by the same middleware as any API call.
 
 ### Old tool names
 
@@ -162,7 +184,7 @@ Before the two tools, each op was a tool of its own. An op that still exists can
 
 An argument that the new op does not have never fails a call to an alias: it is dropped, and the reply names it in `ignored_args`. A dropped filter means that the reply can have more rows than the caller asked for.
 
-These are no longer on the MCP server, and stay in the dashboard and the REST API: settings, searches, companies, scrape control, runner and model administration, credentials, Telegram setup, bulk and delete actions, cover letters, résumé editing.
+These old tools are no longer on the MCP server, and stay in the dashboard and the REST API: settings, scrape control, runner and model administration, credentials, Telegram setup, bulk and delete actions, cover letters, résumé editing.
 
 ### Activity log
 
@@ -203,8 +225,9 @@ These need the dashboard on purpose:
 | Item | Reason |
 |---|---|
 | The API token (Settings › Accounts) | A header client needs it before it can call a tool (claude.ai signs in with OAuth instead) |
-| Settings, searches, companies, scrapes, runners and their logins | An agent working the search does not need them, and each op it can see costs it context |
-| Deleting and bulk changes | There is no undo |
+| Settings, starting a scrape, runners and their logins | An agent working the search does not need them, and each op it can see costs it context |
+| Demographics, compensation, saved answers and projects of the profile | `update_profile` does not take them |
+| Deleting and bulk changes | There is no undo. An agent can pause a search or a company |
 | Accounts, PINs, account export | They change who can sign in, or produce a zip of all account data |
 | LinkedIn session, Gmail connection | They need a sign-in in a browser |
 | The resume and letter editor, template preview, Word export | A layout is checked by eye. `get_pdf_link` gives the final PDF |

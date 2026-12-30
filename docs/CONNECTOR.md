@@ -12,7 +12,7 @@ The address and the buttons are in **Settings › Advanced › Connector (MCP)**
 1. In Claude: **Settings › Connectors › Add custom connector**, paste the address
    (`https://jobs.example.com/api/mcp`).
 2. Claude opens a JobNavigator page. Use the browser where you are signed in to the
-   dashboard, pick whether Claude may also update leads and applications, and press **Allow**.
+   dashboard, pick whether Claude may also make changes, and press **Allow**.
 
 Claude's servers make the calls, not your device, so the address must be reachable from the
 internet over HTTPS. JobNavigator builds its own URLs from `JN_PUBLIC_URL`, else
@@ -37,6 +37,11 @@ install password and account token of [MCP.md](MCP.md#authentication). A token i
 
 | Op | Gives |
 | --- | --- |
+| `setup_status` | What the profile still lacks (AI provider, résumé, searches, profile, companies, LinkedIn session), each with the next step |
+| `list_searches`, `list_companies` | The searches and watched companies: active or paused, last run, last error |
+| `scrape_log`, `run_history` | Recent scrape runs with their errors (a board that failed inside a run included) and what keeps failing; background runs with their errors |
+| `add_search`, `update_search`, `add_company`, `update_company` | Only with **update** access: add, pause, resume or change a search or a company |
+| `update_profile` | Only with **update** access: set profile fields; the ones not named stay. It does not take demographics, compensation, saved answers or projects |
 | `overview` | Feed size, applications by status, reply and interview rates, upcoming interviews, leads due |
 | `insights` | What works: outcomes by source, role lane, résumé, posting age, sponsor record, apply link and week; outreach by kind of person; the last curator and scout runs with their errors |
 | `journal` | Dated notes on what was changed, decided or found |
@@ -59,9 +64,19 @@ install password and account token of [MCP.md](MCP.md#authentication). A token i
 | `ask_varad`, `resolve_ask` | Only with **update** access: raise an ask (pushed to Telegram with Done / Snooze), close or snooze one |
 
 Lists are short rows with ids; a `get_` op returns one item in full, so an answer costs few
-tokens. A connection sees one account's data. Searches, companies, settings and scrapes are on the
+tokens. A connection sees one account's data. Settings, starting a scrape and every delete are on the
 dashboard and its REST API only. A read-only connection runs the read ops only: a write op answers
 "This connection can only read".
+
+## New profile
+
+1. Add the user in Authentik, with access to JobNavigator.
+2. They sign in to the dashboard; the first sign-in makes their profile.
+3. They add an AI provider in Settings › Models, and their résumé on the Résumés screen.
+4. They connect their agent (above), with changes allowed.
+5. They ask it to run `setup_status` and to add searches, companies and profile details.
+
+More in [MCP.md](MCP.md#new-profile).
 
 ## Logging people other agents contact
 
@@ -221,7 +236,7 @@ H=(-H "X-API-Key: <install key>" -H "X-Account-Token: <account token>" -H "Conte
 | Log a person, or a step taken | `POST /api/contacts` (one object or a list of up to 100; upsert) | `add_lead` |
 | Move a lead, record a follow-up | `PATCH /api/contacts/{id}` | `update_lead` |
 | Close an outreach task | `POST /api/muse/outreach/{task_id}/complete` | `complete_task` |
-| Ask Varad | `POST /api/actions` | `ask_varad` |
+| Ask the user | `POST /api/actions` | `ask_varad` |
 | List asks | `GET /api/actions?status=open` | `list_asks` |
 | Close or snooze an ask | `POST /api/actions/{id}/resolve` | `resolve_ask` |
 
@@ -244,7 +259,7 @@ curl -s -X PATCH https://jobs.example.com/api/contacts/<lead id> "${H[@]}" -d '{
 curl -s -X POST https://jobs.example.com/api/muse/outreach/<task id>/complete "${H[@]}" \
   -d '{"lead_ids":["<lead id>","<lead id>"],"note":"HM, recruiter and one NJIT alum"}'
 
-# 5. a step only Varad can take (files, emails, decisions): pushed to his Telegram
+# 5. a step only the user can take (files, emails, decisions): pushed to their Telegram
 curl -s -X POST https://jobs.example.com/api/actions "${H[@]}" -d '{"kind":"send_resume",
   "text":"Asha asked for your résumé","lead_id":"<lead id>","resume":"Backend",
   "link":"https://www.linkedin.com/messaging/thread/...","agent":"muse"}'

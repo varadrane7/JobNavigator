@@ -14,7 +14,9 @@ from typing import Awaitable, Callable, Optional
 from urllib.parse import quote
 
 from backend.connector import tools as connector_tools
-from backend.connector.tools import MAX_ROWS, ToolError
+from backend.connector.tools import MAX_ROWS, ToolError, _lean
+from backend.job_monitor import sanitize_run_error
+from backend.scraper.search_modes import SEARCH_MODES
 
 logger = logging.getLogger("jobnavigator.connector")
 
@@ -29,7 +31,7 @@ INSTRUCTIONS = (
     "things). Each takes a list of calls [{op, args}] that run in order, so batch what belongs together. Start "
     "with overview for progress, muse_queue for LinkedIn outreach, duet_queue for email and scheduling. Before "
     "writing in the user's voice, read get_profile and the lead (get_lead). Change a status only after the step "
-    "was really taken. Nothing is emailed until the user taps Send."
+    "was really taken. Nothing is emailed until the user taps Send. For a new profile start with setup_status."
 )
 
 
@@ -109,14 +111,224 @@ async def _update_interview(send, a):
     return await _rest(send, "PATCH", f"/api/applications/interviews/{_id(a['interview_id'])}", body=body)
 
 
+# ── Searches, companies, logs and the profile ────────────────────────────────
+
+_TYPES = {"string": str, "boolean": bool, "integer": int, "array": list, "object": dict}
+
+
+def _typed(schema: dict, args: dict) -> dict:
+    """The given arguments, or a ToolError: the update routes store what they are sent."""
+    given = _present(args)
+    for key, value in given.items():
+        want = schema["properties"][key]
+        ok = isinstance(value, _TYPES[want["type"]]) and not (want["type"] == "integer" and isinstance(value, bool))
+        if ok and want["type"] == "array":
+            ok = all(isinstance(v, str) for v in value)
+        if not ok:
+            raise ToolError(f"{key} must be " + ("a list of texts" if want["type"] == "array" else f"of type {want['type']}"))
+        if "enum" in want and value not in want["enum"]:
+            raise ToolError(f"{key} must be one of: {', '.join(want['enum'])}")
+        if key == "name" and not value.strip():
+            raise ToolError("name cannot be empty")
+    return given
+
+
+def _limited(value, default: int, most: int = 100) -> int:
+    return max(1, min(most, _count(value, default)))
+
+
+# A proxy login or an API token can sit in the address an error names.
+_URL_LOGIN = re.compile(r"(?<=://)[^/\s@]+@")
+_URL_SECRET = re.compile(r"([?&](?:token|key|api_?key|access_token|password)=)[^&\s'\")]+", re.I)
+
+
+def _error(text) -> Optional[str]:
+    """An error as an agent may read it: one short message without SQL, logins or tokens."""
+    clean = sanitize_run_error(str(text)) if text else None
+    return _URL_SECRET.sub(r"\1***", _URL_LOGIN.sub("***@", clean))[:300] if clean else None
+
+
+def _json(value) -> str:
+    return json.dumps(_lean(value), ensure_ascii=False, separators=(",", ":"))
+
+
+# The names an agent uses for the fields of a search and a company -> the names of the REST API.
+_SEARCH_FIELDS = {"mode": "search_mode", "term": "search_term", "url": "direct_url"}
+_COMPANY_FIELDS = {"urls": "scrape_urls"}
+
+
+def _body(schema: dict, args: dict, names: dict, skip: str = "") -> dict:
+    body = {names.get(k, k): v for k, v in _typed(schema, args).items() if k != skip}
+    if skip and not body:
+        raise ToolError("Give at least one field to change")
+    return body
+
+
+def _search_row(s: dict) -> dict:
+    return {"id": s["id"], "name": s["name"], "active": s["active"], "mode": s["search_mode"],
+            "term": s["search_term"], "url": s["direct_url"], "location": s["location"], "country": s["country"],
+            "sources": s["sources"], "last_run": s["last_run_at"], "last_error": _error(s["last_error"]),
+            "failed_boards": {e["source"]: _error(e["error"]) for e in s["last_source_errors"]}}
+
+
+def _company_row(c: dict) -> dict:
+    return {"id": c["id"], "name": c["name"], "active": c["active"], "urls": c["scrape_urls"],
+            "last_run": c["last_run_at"], "last_error": _error(c["last_error"])}
+
+
+def _rows(rows: list, args: dict) -> list:
+    query = str(args.get("query") or "").strip().lower()
+    active = args.get("active")
+    return [r for r in rows if query in r["name"].lower() and (active is None or bool(r["active"]) == active)]
+
+
+async def _list_searches(send, a):
+    rows = _rows(json.loads(await _rest(send, "GET", "/api/searches", params={"brief": True})), a)
+    return _json({"total": len(rows), "searches": [_search_row(s) for s in rows]})
+
+
+async def _list_companies(send, a):
+    fields = "id,name,active,scrape_urls,last_run_at,last_error"
+    rows = _rows(json.loads(await _rest(send, "GET", "/api/companies", params={"fields": fields})), a)
+    return _json({"total": len(rows), "companies": [_company_row(c) for c in rows[:_limited(a.get("limit"), 100, 500)]]})
+
+
+async def _scrape_log(send, a):
+    params = _present({"limit": _limited(a.get("limit"), 20), "source": a.get("source") or None,
+                       "failed_only": a.get("errors_only") or None})
+    runs = json.loads(await _rest(send, "GET", "/api/scrape-log", params=params))
+    failing = json.loads(await _rest(send, "GET", "/api/health/entities"))
+    return _json({
+        "runs": [{"at": r["ran_at"], "name": r["name"], "source": r["source"], "found": r["jobs_found"],
+                  "new": r["new_jobs"], "error": _error(r["error"]),
+                  "failed_boards": {k: _error(v["error"]) for k, v in (r["source_breakdown"] or {}).items()
+                                    if isinstance(v, dict) and v.get("error")}} for r in runs],
+        "failing_now": {kind: [{"id": e["id"], "name": e["name"], "reason": _error(e["reason"])}
+                               for e in failing[kind][:20]] for kind in ("searches", "companies")}})
+
+
+async def _run_history(send, a):
+    params = _present({"limit": _limited(a.get("limit"), 20), "status": "failed" if a.get("failed_only") else None})
+    runs = json.loads(await _rest(send, "GET", "/api/monitor/history", params=params))
+    return _json({"runs": [{"run_id": r["id"], "job": r["job_type"], "trigger": r["trigger"], "status": r["status"],
+                            "started": r["started_at"], "seconds": r["duration_seconds"],
+                            "summary": r["result_summary"], "error": _error(r["error"])} for r in runs]})
+
+
+async def _setup_status(send, a):
+    status = json.loads(await _rest(send, "GET", "/api/setup-status"))
+    return json.dumps({"complete": status["complete"], "items": [
+        _present({k: i[k] for k in ("id", "done", "required", "next")}) for i in status["items"]]}, ensure_ascii=False)
+
+
+async def _add_search(send, a):
+    return _json(_search_row(json.loads(await _rest(send, "POST", "/api/searches",
+                                                    body=_body(_NEW_SEARCH, a, _SEARCH_FIELDS)))))
+
+
+async def _update_search(send, a):
+    body = _body(_CHANGED_SEARCH, a, _SEARCH_FIELDS, skip="search_id")
+    return _json(_search_row(json.loads(await _rest(send, "PATCH", f"/api/searches/{_id(a['search_id'])}", body=body))))
+
+
+async def _add_company(send, a):
+    return _json(_company_row(json.loads(await _rest(send, "POST", "/api/companies",
+                                                     body=_body(_NEW_COMPANY, a, _COMPANY_FIELDS)))))
+
+
+async def _update_company(send, a):
+    body = _body(_CHANGED_COMPANY, a, _COMPANY_FIELDS, skip="company_id")
+    return _json(_company_row(json.loads(await _rest(send, "PATCH", f"/api/companies/{_id(a['company_id'])}", body=body))))
+
+
+# What update_profile may set. Demographics, compensation, saved answers, projects and the point bank
+# are edited in the dashboard.
+_PROFILE_FIELDS = {
+    "contact": ("first_name", "last_name", "email", "phone", "city", "state", "country", "current_company", "linkedin",
+                "github", "portfolio", "nationality"),
+    "work_auth": ("authorized_us", "requires_sponsorship_now", "requires_sponsorship_future", "over_18",
+                  "work_auth_type"),
+    "preferences": ("willing_to_relocate", "willing_remote", "notice_period", "earliest_start", "referral_source",
+                    "how_did_you_hear", "visa_route", "preferred_locations"),
+    "resume_content": ("header", "summary", "experience", "skills", "education", "projects", "publications",
+                       "certifications"),
+    "networking": ("pitch", "asks", "affinities", "visa_note", "target_roles", "target_domains", "talking_points"),
+}
+
+
+async def _update_profile(send, a):
+    body = _typed(_PROFILE, a)
+    for section, fields in body.items():
+        unknown = [k for k in fields if k not in _PROFILE_FIELDS[section]]
+        if unknown:
+            raise ToolError(f"{section} has no field {', '.join(unknown)}; it takes: {', '.join(_PROFILE_FIELDS[section])}")
+    changed = [f"{section}.{k}" for section, fields in body.items() for k in fields]
+    if not changed:
+        raise ToolError("Give at least one field to change")
+    await _rest(send, "PATCH", "/api/persona", params={"merge": True}, body=body)
+    return json.dumps({"updated": changed})
+
+
 _S = {"type": "string"}
+_B = {"type": "boolean"}
+_I = {"type": "integer"}
+_L = {"type": "array", "items": _S}
 
 
 def _schema(props: dict, required=()) -> dict:
     return {"type": "object", "properties": props, "required": list(required), "additionalProperties": False}
 
 
+_SEARCH_PROPS = {
+    "name": _S, "mode": {"type": "string", "enum": [k for k, m in SEARCH_MODES.items() if not m.extension]},
+    "term": _S, "location": _S, "country": _S, "url": _S, "sources": _L, "active": _B, "is_remote": _B,
+    "job_type": {"type": "string", "enum": ["fulltime", "parttime", "contract"]}, "hours_old": _I, "results_wanted": _I, "title_include_keywords": _L, "title_exclude_keywords": _L,
+    "company_exclude": _L}
+_COMPANY_PROPS = {"name": _S, "urls": _L, "aliases": _L, "title_include_expr": _S, "title_exclude_keywords": _L,
+                  "notes": _S}
+_NEW_SEARCH = _schema(_SEARCH_PROPS, ["name"])
+_CHANGED_SEARCH = _schema({"search_id": _S, **_SEARCH_PROPS}, ["search_id"])
+_NEW_COMPANY = _schema(_COMPANY_PROPS, ["name", "urls"])
+_CHANGED_COMPANY = _schema({"company_id": _S, "active": _B, **_COMPANY_PROPS}, ["company_id"])
+_PROFILE = _schema({section: {"type": "object", "description": ", ".join(fields)}
+                    for section, fields in _PROFILE_FIELDS.items()})
+
 _REST_OPS = (
+    Op("setup_status", "What this profile still lacks: AI provider, résumé, searches (required), profile, companies and "
+       "LinkedIn session, each done or with the next step. Start here for a new user. Keys, logins and the résumé "
+       "file are added by the user in the dashboard; the profile, searches and companies you can add.",
+       _schema({}), False, _setup_status),
+    Op("list_searches", "The saved job searches: mode (the board or source), term, location or url, active (false is "
+       "paused), the last run and its error; failed_boards names boards that failed inside a run.",
+       _schema({"query": _S, "active": _B}), False, _list_searches),
+    Op("list_companies", "The companies whose career pages are watched, by name: urls, active, the last run and its "
+       "error. query filters by name; limit is 100 by default, 500 at most.",
+       _schema({"query": _S, "active": _B, "limit": _I}), False, _list_companies),
+    Op("scrape_log", "Recent scrape runs, newest first: search or company, jobs found and new, the error, and "
+       "failed_boards (a board can fail, for example with 429, in a run that worked). source keeps one board or "
+       "source, by part of its name (linkedin). failing_now lists what keeps failing. limit is 20 by default, 100 at most.",
+       _schema({"source": _S, "errors_only": _B, "limit": _I}), False, _scrape_log),
+    Op("run_history", "Background runs, newest first (scrapes, scoring, tailoring, email checks, sign-ins): status, "
+       "times, summary and error. limit is 20 by default, 100 at most.",
+       _schema({"failed_only": _B, "limit": _I}), False, _run_history),
+    Op("add_search", "Add a job search; it runs on the schedule. Look at list_searches first: a duplicate is not "
+       "refused. mode is the source, keyword (Indeed, LinkedIn and others) by default. keyword takes term, "
+       "location (without the country) and country; levels_fyi, hiring_cafe and remote_rocketship need the url of a "
+       "search page. apify costs money for each run: it starts paused, and only the user decides to turn it on; its "
+       "sources are apify_indeed, apify_linkedin, apify_glassdoor, apify_behance or apify_hollylist.",
+       _NEW_SEARCH, True, _add_search),
+    Op("update_search", "Change a search: active false pauses it, true resumes it (an apify search costs money: resume "
+       "it only when the user says so). Only the fields given change; a list replaces the stored list.",
+       _CHANGED_SEARCH, True, _update_search),
+    Op("add_company", "Watch a company's career page: urls are its job board or careers pages (Greenhouse, Lever, "
+       "Ashby and similar work best). title_include_expr keeps titles that match, for example \"backend OR platform\". "
+       "A name that is there already is refused: use update_company.", _NEW_COMPANY, True, _add_company),
+    Op("update_company", "Change a watched company: active false pauses it, true resumes it. Only the fields given "
+       "change; a list replaces the stored list.", _CHANGED_COMPANY, True, _update_company),
+    Op("update_profile", "Fill in or correct the user's profile with facts the user gave. Only the fields you name "
+       "change; a list replaces the stored list, so read it first (get_profile, sections contact, work_auth, "
+       "preferences, networking, experience). resume_content is the résumé text in the shape that get_resume "
+       "format=json shows.", _PROFILE, True, _update_profile),
     Op("get_run", "One background run by its run_id: status (running, completed, failed), times and the error text of "
        "a failure. A run that a backend restart ended is failed with the error \"Process restarted\". A completed run "
        "has what it created in meta.created.", _schema({"run_id": _S}, ["run_id"]), False, _get_run),
@@ -321,6 +533,16 @@ _SHORT = {
     "check_job_open": "still open, and where to apply",
     "add_interview": "add an interview round",
     "update_interview": "change an interview round",
+    "setup_status": "what a new profile lacks",
+    "list_searches": "job searches",
+    "list_companies": "watched companies",
+    "scrape_log": "scrape runs and errors",
+    "run_history": "background runs and errors",
+    "add_search": "add a job search",
+    "update_search": "pause, resume, change",
+    "add_company": "watch a career page",
+    "update_company": "pause, resume, change",
+    "update_profile": "fill in profile fields",
 }
 
 

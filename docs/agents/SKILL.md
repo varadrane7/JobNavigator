@@ -29,6 +29,8 @@ The tool descriptions list every op with its arguments (`?` = optional, `…` = 
 
 Start with your queue (`muse_queue` or `duet_queue`): it has the work in order and your last check-in. End with one `log_note`: what you did, what is open.
 
+For a new user, start with `setup_status` instead. Fill in what you can (`update_profile`, `add_search`, `add_company`) from what the user tells you, and give them the steps only they can do. When jobs stop coming in, read `scrape_log` and `run_history`.
+
 ## Example: outreach (Muse)
 
 Look up the queue and the user's voice in one call:

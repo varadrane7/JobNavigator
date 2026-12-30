@@ -38,18 +38,18 @@ NOTE_TARGET_CHARS = 200
 STAGES = {
     "hook": ("Stage 1, hook: send the connection request with a note of at most 200 characters (LinkedIn takes 300, "
              "aim for 200). Open on something true about them (the shared school or employer, a line of their "
-             "headline, their post or team), say who Varad is in a short clause, and make one small ask: a little "
+             "headline, their post or team), say who the user is in a short clause, and make one small ask: a little "
              "advice or a 15-minute chat about their path or team. No referral, no job request, no résumé, no list of "
              "achievements. Then update_lead status requested with the note as linkedin_note. "
              "The author of a hiring post is different: name the role, give the one fact that fits it best and say "
-             "Varad would like to be considered (300 characters at most)."),
+             "the user would like to be considered (300 characters at most)."),
     "proof": ("Stage 2, proof: they accepted. Send one message: thanks in a few words, then 2-3 of the lead's "
               "proof_points (get_lead; exact wording, numbers as written), the ones closest to their team or the "
               "role, then the 15-minute ask again. Still no referral. Then update_lead status messaged with "
               "message_draft set to the text sent."),
     "referral": ("Stage 3, referral: they answered. Name the opening and paste its job link (get_lead job.url), one "
-                 "line of fit from proof_points, then ask whether they would be comfortable referring Varad or "
-                 "pointing him to the hiring manager, and offer to send the résumé (raise ask_varad send_resume when "
+                 "line of fit from proof_points, then ask whether they would be comfortable referring the user or "
+                 "pointing them to the hiring manager, and offer to send the résumé (raise ask_varad send_resume when "
                  "they say yes; never send files). Then update_lead referral_asked=true, and status referral once "
                  "they refer."),
     "comment_dm": ("Hiring-post play, step 2: send the DM exactly 24 hours after the comment (dm_due_at). About 150 "
@@ -65,7 +65,7 @@ WAITING = {"requested": "1 hook sent, not accepted yet", "messaged": "2 proof se
 
 COMMENT_PLAY_TEXT = (
     "Comment-then-DM on hiring posts (the course's hiring-manager play). For each lead in new_leads with post: open the post "
-    "and comment a short pitch (1-2 sentences: who Varad is and one quantified achievement from proof_points that "
+    "and comment a short pitch (1-2 sentences: who the user is and one quantified achievement from proof_points that "
     "fits the post; no flattery, no visa talk). Then update_lead commented=true with comment_text (the comment as "
     "posted) and, if you like, message_draft (the DM you will send). Do not send a connection request at the same "
     "time. A commented lead comes back in follow_ups_due 24 hours later: send the DM (see sequence.comment_dm).")
