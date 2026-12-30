@@ -94,3 +94,10 @@ def test_connector_tools_add_list_and_update(browser, test_db, owner):
     assert done["status"] == "emailed"
     text, failed = _call(browser, write, "add_hiring_post", {"post_url": URL, "text": "x", "likes": "lots"})
     assert failed and "whole number" in text
+
+
+def test_hacker_news_posts_are_told_apart_by_their_id():
+    from backend.hiring_posts import _clean_url
+    assert _clean_url("https://news.ycombinator.com/item?id=50838670&p=2#x", "post_url") == "https://news.ycombinator.com/item?id=50838670"
+    assert _clean_url("https://news.ycombinator.com/item?id=1", "post_url") != _clean_url("https://news.ycombinator.com/item?id=2", "post_url")
+    assert _clean_url("https://www.linkedin.com/posts/a?id=9", "post_url") == "https://www.linkedin.com/posts/a"

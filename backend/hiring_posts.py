@@ -12,7 +12,7 @@ rules: a post outside them is stored all the same and flagged in `checks`.
 """
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from sqlalchemy import or_
 
@@ -68,7 +68,12 @@ def _clean_url(value, what: str) -> str:
     parts = urlsplit(value.strip())
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise PostError(f"{what} must be a full http(s) link, got {value!r}")
-    return urlunsplit((parts.scheme, parts.netloc.lower(), parts.path.rstrip("/") or "/", "", ""))
+    host = parts.netloc.lower()
+    query = ""
+    if host == "news.ycombinator.com":      # the id is in the query there: /item?id=123
+        item = parse_qs(parts.query).get("id")
+        query = f"id={item[0]}" if item else ""
+    return urlunsplit((parts.scheme, host, parts.path.rstrip("/") or "/", query, ""))
 
 
 def _int(value, what: str) -> Optional[int]:
