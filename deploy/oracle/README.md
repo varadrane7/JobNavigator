@@ -16,6 +16,7 @@ push to main ─ CI ─ build images ─ staging ─ checks
 
 Production is one backend, replaced in place, not two behind a switch: the scheduler and the database
 migrations run inside the backend, so two on one database would scrape, email and migrate twice.
+The runner manager pulls the CLI runner images after it restarts and replaces each runner once it is idle.
 Caddy holds requests while the backend is replaced. In the rehearsal the longest wait was 24 s, most of
 it the backup, and no request failed.
 

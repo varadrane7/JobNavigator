@@ -95,7 +95,7 @@ Open `http://localhost`. On first run sign in with a blank key, then set one in 
 
 **2. Connect a model**
 
-Any API key goes straight into Settings › AI, once per provider: every model slot on that provider uses it, and switching a slot to another provider and back keeps it. A subscription needs one login inside the container first (OpenCode Go needs none):
+Any API key goes straight into Settings › AI, once per provider: every model slot on that provider uses it, and switching a slot to another provider and back keeps it. A subscription needs one login first (OpenCode Go needs none): pick the provider in Settings › Models and press **Get sign-in link**, or use a shell:
 
 | Subscription | Once after the containers start |
 |---|---|

@@ -59,17 +59,19 @@ For a published release, run `docker compose pull` then `docker compose up -d`.
 Only core images, including the manager, are pulled initially. A missing runner
 image is downloaded on selection. All images use `JN_IMAGE_TAG` (default latest).
 Dropdown changes do not refresh cached image tags. To update cached runners,
-pull/build them and recreate their containers after current work finishes:
+pull/build them:
 
 ```sh
 docker compose --profile llm pull
-docker compose --profile llm stop codex-runner claude-runner antigravity-runner
-docker compose --profile llm rm -f codex-runner claude-runner antigravity-runner
-docker compose up -d
 ```
 
-The controller recreates selected containers. These maintenance commands do not
-wait for application requests: let work finish first. Never use `down -v` for an
+The controller sees that a tag points to another image and recreates that runner
+when it has no active call and no open sign-in; the login volume stays. With
+`JN_RUNNER_PULL_POLICY=always` the controller also pulls: once after each start,
+then every 6 hours. A failed pull keeps the current runner and is tried again after
+30 minutes. The Oracle stack sets this, so a release reaches the runners by itself.
+Leave it unset for local builds, because a pull replaces them. Old images are not
+deleted; `docker image prune` frees their space. Never use `down -v` for an
 update. To stop the whole stack including managed runners, use
 `docker compose --profile llm down` without `-v`.
 
@@ -102,7 +104,25 @@ owner/inherited paths are preserved. Backend mounts allow account deletion to
 remove only that account's login even when its runner is absent. Claude tokens
 remain in Settings or the backend environment with the existing policy.
 
-Temporary login containers share these volumes and do not change requirements:
+To sign in, use **Settings › Models › … login › Get sign-in link**: open the link,
+sign in, and paste the code the page shows (Codex shows its code here and you type
+it on the page). It works for the owner's shared login and for a member's own one,
+and creates the runner if it is not there yet. The CLI's own login runs in a
+terminal inside the runner, in an empty temporary home; its files move to the
+account's home only after the login works. A link lasts 10 minutes, and each account
+has one at a time. The Claude Code token goes into the account's settings.
+
+The same place takes files. Codex: `~/.codex/auth.json`. Antigravity: a zip of
+`~/.gemini/antigravity-cli` that holds `antigravity-oauth-token`. agy writes that
+file only on a computer without a system keyring; on a Mac or a Linux desktop the
+login is in the keyring, so use the link.
+
+```sh
+cd ~ && zip -r agy.zip .gemini/antigravity-cli -x '*/conversations/*' '*/brain/*'
+```
+
+From a shell, temporary login containers share these volumes and do not change
+requirements:
 
 ```sh
 docker compose run --rm -it codex-runner codex login --device-auth
@@ -110,7 +130,7 @@ docker compose run --rm -it claude-runner claude setup-token
 docker compose run --rm -it antigravity-runner agy
 ```
 
-For a member's Own login, run
+For a member's Own login from a shell, run
 `docker compose exec backend python -m backend.scripts.cli_login <codex|agy|claude> "<account name>"`
 to get the precise command. Paste a Claude setup token into that account's Models
 setting. CLI environments contain runtime/proxy settings and the selected login
@@ -123,7 +143,7 @@ Failed downloads (unpublished tag, registry/network failure, full disk) and
 failed starts appear in Models. Retries back off from 30 to 240 seconds; the
 owner can choose Retry container setup immediately. Controller failures show
 Waiting. Check `docker compose logs --tail=100 runner-manager` and runner logs.
-A ready runner without a login returns login instructions on use.
+A ready runner without a login returns an error that names Settings › Models.
 
 For manual management set `JN_RUNNER_MANAGEMENT=0`, run `docker compose up -d`
 to apply it to both the backend and manager, enable

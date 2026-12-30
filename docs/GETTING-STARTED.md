@@ -52,6 +52,8 @@ For an unreleased source checkout, build the selected runners first, e.g.
 Existing Codex and Antigravity logins are reused. See [CLI runners](CLI-RUNNERS.md)
 for migration and the manual-profile fallback.
 
+Sign in at **Settings › Models › … login › Get sign-in link**: open the link, sign in, paste the code back. The commands below do the same from a shell.
+
 - Codex CLI: `docker compose run --rm -it codex-runner codex login --device-auth`, follow the URL, then `docker compose run --rm -it codex-runner codex login status` to confirm. The login persists in the `codex_auth` Docker volume.
 - Claude Code: `docker compose run --rm -it claude-runner claude setup-token`, follow the URL and paste the code; it prints a long-lived token. Put it in `.env` as `CLAUDE_CODE_OAUTH_TOKEN=...` and run `docker compose up -d backend` so the container picks it up (or paste it into Settings › Models › Claude Code token).
   - Several accounts: a member whose Models section is set to Own logs in with its own subscription. `docker compose exec backend python -m backend.scripts.cli_login <codex|agy|claude> "<account name>"` prints the exact command for that account (Codex and Antigravity get their own login folder; for Claude Code the member pastes its `claude setup-token` token into Settings › Models).

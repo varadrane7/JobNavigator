@@ -90,7 +90,7 @@ async def test_antigravity_not_logged_in_is_not_retryable(monkeypatch):
         stdout=_events(_result(status="ERROR", response="",
                                error="authentication failed or timed out")),
         returncode=1))
-    with pytest.raises(NonRetryableLLMError, match="not logged in.*docker compose run"):
+    with pytest.raises(NonRetryableLLMError, match="not logged in.*Settings › Models"):
         await llm_client._call_antigravity_cli("prompt", "system", "", 10)
 
 
@@ -101,7 +101,7 @@ async def test_antigravity_expired_login_is_not_retryable(monkeypatch):
         stdout=_events(_result(status="ERROR", response="",
                                error="Authentication expired. Please log back in.")),
         returncode=1))
-    with pytest.raises(NonRetryableLLMError, match="not logged in.*docker compose run"):
+    with pytest.raises(NonRetryableLLMError, match="not logged in.*Settings › Models"):
         await llm_client._call_antigravity_cli("prompt", "system", "", 10)
 
 

@@ -9,6 +9,7 @@ Releases are named major.minor ("3.0"); tags before 3.0 carry a `.0` patch (`v2.
 ## [Unreleased]
 
 ### Changed
+- **Runner containers follow their image**: an idle runner is recreated when its tag points to a new image; before, it kept its first image for good. `JN_RUNNER_PULL_POLICY=always` (set in `deploy/oracle/compose.yml`) also pulls the tag after each manager start.
 - **Tailoring no longer waits for bulk scoring**: the base-against-tailored comparison has its own two slots, so tailoring a résumé during a long "Score N unscored" run answers without queueing behind it.
 - **Connector: `add_job` takes the posting text** (`description`): the job is stored with it and scored at once, and a known job without text gets it. Hiring Cafe pages refuse the server, so jobs added from there by link alone could not be scored.
 - **Runner CLIs**: Claude Code 2.1.334, Antigravity 1.5.7. Antigravity's default models are now `gemini-4-hydrogen-{low,medium,high,xhigh}` and the curator's default follows; saved settings are not changed.
@@ -22,6 +23,7 @@ Releases are named major.minor ("3.0"); tags before 3.0 carry a `.0` patch (`v2.
 - **Short title-include words match whole words:** in a company's title include rule and a search's include keywords, a word of up to three letters (PM, TPM, PMO, AI) now matches only as a whole word, a plural "s" allowed, so `PM` keeps "Senior PM, Payments" and "PM-T" but no longer matches "Development" or "Shipment". Longer keywords stay substring matches ("product manag" still matches "Product Management"). The JobSpy include filter and the search Test preview now escape keywords instead of reading them as regular expressions.
 
 ### Added
+- **Sign in to Antigravity, Claude Code and Codex from Settings › Models**: Get sign-in link, open it, paste the code back (Codex shows a code to type on its page). A member signs in its own login only. The file upload stays as a second way and says what the zip must hold, and "Signed in" now looks for agy's token file instead of any file.
 - **Scrape workers** (Settings › Scrape workers, off by default): a small container on another machine you own runs the LinkedIn keyword searches from its own network, paced by the server, and rests 30 minutes to 6 hours after a 429. See [docs/SCRAPE-WORKER.md](docs/SCRAPE-WORKER.md).
 - **Model lists stay current**: a daily job, and **Refresh models** in the Model catalog, sync the Claude Code and Antigravity models of every account that uses them. Antigravity's come from `agy models` through its runner, so models it no longer serves leave the list (those added by hand stay) and a selected one is reported; Claude Code's come from OpenRouter's public catalog plus the CLI's `opus`, `sonnet`, `haiku` and `fable` aliases. Deleted models stay deleted. The catalog search also covers Antigravity.
 - **Claude Fable 5.2, Sonnet 5.5 and Haiku 5.5** in the model catalog, with Claude API prices.

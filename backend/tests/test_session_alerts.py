@@ -32,7 +32,7 @@ async def test_one_alert_per_outage_again_after_12_hours_and_one_back_message(te
     assert await sa.report_down("antigravity", "still", now=t0 + timedelta(hours=3)) is False
     assert await sa.report_down("antigravity", "still", now=t0 + timedelta(hours=12, minutes=1)) is True
     assert len(sent) == 2 and "Signed out: Antigravity" in sent[0]
-    assert "docker compose run --rm -it antigravity-runner agy" in sent[0]
+    assert "Settings › Models › Antigravity CLI login" in sent[0] and "docker" not in sent[0]
     assert await sa.report_up("antigravity") is True
     assert "Back: Antigravity" in sent[-1]
     assert await sa.report_up("antigravity") is False          # nothing more while it works
@@ -128,8 +128,8 @@ async def test_antigravity_not_logged_in_alerts_and_recovers(test_db, sent, monk
 
     async def complete(*a, **k):
         if state["fail"]:
-            raise NonRetryableLLMError("Antigravity CLI is not logged in — run `docker compose run --rm -it "
-                                       "antigravity-runner agy` and sign in (auth required)")
+            raise NonRetryableLLMError("Antigravity CLI is not logged in — sign in at Settings › Models › "
+                                       "Antigravity CLI login (auth required)")
         return {"text": "OK"}
     monkeypatch.setattr(runner_client, "complete", complete)
     with pytest.raises(NonRetryableLLMError):

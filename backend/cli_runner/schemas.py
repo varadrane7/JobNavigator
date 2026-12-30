@@ -16,3 +16,14 @@ class Completion(BaseModel):
     effort: str = Field(default="", max_length=20)
     account_id: UUID | None = None
     claude_token: SecretStr = SecretStr("")
+
+
+class LoginStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    protocol: Literal[1]
+    provider: Literal["codex_cli", "claude_code", "antigravity_cli"]
+    account_id: UUID | None = None
+
+
+class LoginFinish(LoginStart):
+    code: SecretStr = Field(default=SecretStr(""), max_length=4096)

@@ -1,17 +1,21 @@
-"""Subscription-CLI logins from the browser (MT-21): upload the login files instead of
-running `docker compose exec … login` per account.
+"""Subscription-CLI logins from the browser (MT-21): sign in through the CLI's own link, or upload
+the login files, instead of running `docker compose exec … login` per account.
 
-- GET    /credentials          {scope, codex: {logged_in}, agy: {logged_in}}
+- GET    /credentials          {scope, codex: {logged_in}, agy: {logged_in}, claude: {logged_in}}
+- POST   /credentials/{agy|claude|codex}/login
+                               {state: "link", url, user_code, expires_in}, or {state: "preparing"}
+                               while the provider's container starts (ask again)
+- POST   /credentials/{agy|claude|codex}/login/finish   body {code}: {signed_in, waiting, note}
 - PUT    /credentials/codex    body {auth_json: "<contents of ~/.codex/auth.json>"}
-- PUT    /credentials/agy      body = a .zip of the `~/.gemini` folder of a machine where
-                               `agy` is signed in (raw bytes, application/zip)
+- PUT    /credentials/agy      body = a .zip of `~/.gemini/antigravity-cli` from a machine where `agy`
+                               is signed in and has no system keyring (raw bytes, application/zip)
 - DELETE /credentials/{codex|agy}
 
 Where the files land follows `accounts.credentials`: the owner's go to the install's default
 homes (~/.codex, ~/.gemini), a member on its own Models section gets its per-account homes,
 and a member on 'inherit' is refused (it uses the owner's login; switch Models to Own
 first). Nothing is ever read back: GET answers logged-in yes/no only. Claude Code needs no
-file: its token is the Models setting.
+file: its token is the Models setting, and a sign-in here writes it.
 """
 import io
 import json
@@ -20,12 +24,16 @@ import os
 import shutil
 import stat
 import zipfile
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from backend.accounts import credentials as C
 from backend.accounts import settings as acct_settings
+from backend.analyzer import runner_client
+from backend.cli_runner.paths import agy_token_files
+from backend.cli_runner.protocol import NonRetryableLLMError
 from backend.models.db import get_db
 
 logger = logging.getLogger("jobnavigator.credentials")
@@ -38,17 +46,18 @@ AGY_MAX_UNPACKED_BYTES = 40 * 1024 * 1024
 AGY_MAX_FILES = 500
 DEFAULT_CODEX_HOME = "~/.codex"
 DEFAULT_AGY_HOME = "~"
+LOGIN_PROVIDERS = {"agy": "antigravity_cli", "claude": "claude_code", "codex": "codex_cli"}
 
 
 def _targets(db) -> dict:
-    """{codex_home, agy_home, scope} for the caller, or 403 for a member on 'inherit'."""
+    """{codex_home, agy_home, scope, account} for the caller, or 403 for a member on 'inherit'."""
     member = acct_settings.member_account(db)
     if member is None:
-        return {"scope": "install", "codex_home": os.path.expanduser(DEFAULT_CODEX_HOME),
+        return {"scope": "install", "account": None, "codex_home": os.path.expanduser(DEFAULT_CODEX_HOME),
                 "agy_home": os.path.expanduser(DEFAULT_AGY_HOME)}
     if not C.uses_own_logins(db, member):
         raise HTTPException(status_code=403, detail="login_inherited")
-    return {"scope": "own", "codex_home": C.codex_home(member), "agy_home": C.agy_home(member)}
+    return {"scope": "own", "account": member, "codex_home": C.codex_home(member), "agy_home": C.agy_home(member)}
 
 
 def _agy_state(home: str) -> str:
@@ -60,8 +69,14 @@ def _codex_logged_in(home: str) -> bool:
 
 
 def _agy_logged_in(home: str) -> bool:
-    state = _agy_state(home)
-    return os.path.isdir(state) and any(os.scandir(state))
+    return bool(agy_token_files(home))
+
+
+def _claude_logged_in(db) -> bool:
+    try:
+        return bool(C.claude_code_token(db) or (C.own_login_account(db) is None and os.getenv(C.CLAUDE_TOKEN_ENV, "").strip()))
+    except NonRetryableLLMError:   # a member without a token of its own
+        return False
 
 
 def _private_dir(path: str) -> None:
@@ -73,10 +88,48 @@ def _private_dir(path: str) -> None:
 def status(db: Session = Depends(get_db)):
     member = acct_settings.member_account(db)
     if member is not None and not C.uses_own_logins(db, member):
-        return {"scope": "inherit", "codex": {"logged_in": False}, "agy": {"logged_in": False}}
+        return {"scope": "inherit", "codex": {"logged_in": False}, "agy": {"logged_in": False},
+                "claude": {"logged_in": False}}
     t = _targets(db)
     return {"scope": t["scope"], "codex": {"logged_in": _codex_logged_in(t["codex_home"])},
-            "agy": {"logged_in": _agy_logged_in(t["agy_home"])}}
+            "agy": {"logged_in": _agy_logged_in(t["agy_home"])},
+            "claude": {"logged_in": _claude_logged_in(db)}}
+
+
+async def _login_call(call):
+    try:
+        return await call
+    except NonRetryableLLMError as e:   # the runner's own message, written for the user
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.post("/{provider}/login")
+async def login_start(provider: Literal["agy", "claude", "codex"], db: Session = Depends(get_db)):
+    """Open a sign-in for the caller's own login (the owner: the install's) and return its link."""
+    t = _targets(db)
+    db.commit()   # give the connection back: the CLI can take a minute
+    link = await _login_call(runner_client.login_start(LOGIN_PROVIDERS[provider], t["account"]))
+    return {"state": "link", **link} if link else {"state": "preparing"}
+
+
+@router.post("/{provider}/login/finish")
+async def login_finish(provider: Literal["agy", "claude", "codex"], body: dict, db: Session = Depends(get_db)):
+    """Finish the caller's open sign-in with the code its page showed (Codex: no code)."""
+    t = _targets(db)
+    code = (body or {}).get("code") or ""
+    if not isinstance(code, str) or len(code) > 4096:
+        raise HTTPException(status_code=422, detail="code must be the text from the sign-in page")
+    db.commit()
+    result = await _login_call(runner_client.login_finish(LOGIN_PROVIDERS[provider], code, t["account"]))
+    signed_in = bool(result.get("signed_in"))
+    if signed_in and provider == "claude":
+        acct_settings.put_setting(db, C.CLAUDE_TOKEN_KEY, result["token"], account_id=t["account"])
+        db.commit()
+    if signed_in:
+        logger.info("%s login stored (%s)", provider, t["scope"])
+    return {"signed_in": signed_in, "waiting": bool(result.get("waiting")), "note": str(result.get("note") or "")}
 
 
 @router.put("/codex")
@@ -160,8 +213,9 @@ async def put_agy(request: Request, db: Session = Depends(get_db)):
         shutil.copytree(fresh, root, dirs_exist_ok=True)
     finally:
         shutil.rmtree(fresh, ignore_errors=True)
-    logger.info("agy login stored (%s)", t["scope"])
-    return {"ok": True, "logged_in": _agy_logged_in(t["agy_home"])}
+    logged_in = _agy_logged_in(t["agy_home"])
+    logger.info("agy files stored (%s), login found: %s", t["scope"], logged_in)
+    return {"ok": True, "logged_in": logged_in}
 
 
 def _delete(provider: str, db) -> dict:

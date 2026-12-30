@@ -17,7 +17,7 @@ import httpx
 
 from backend.cli_runner.auth import ensure_token
 from backend.cli_runner.protocol import (
-    AGY_TIMEOUT, CLI_TIMEOUT, MODEL_LISTING, MODELS_GATE_WAIT, MODELS_TIMEOUT, PROTOCOL_VERSION, SERVICES, CLITimeoutError,
+    AGY_TIMEOUT, CLI_TIMEOUT, LOGIN_FINISH_WAIT, LOGIN_START_WAIT, MODEL_LISTING, MODELS_GATE_WAIT, MODELS_TIMEOUT, PROTOCOL_VERSION, SERVICES, CLITimeoutError,
     RUNNER_SLOTS, NonRetryableLLMError,
 )
 
@@ -88,6 +88,36 @@ async def list_models(provider, account_id=None) -> list:
             or not all(isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"] for m in models)):
         raise _incompatible(SERVICES[provider])
     return [{"id": m["id"], "name": str(m.get("name") or m["id"])} for m in models]
+
+
+async def login_start(provider, account_id=None):
+    """Open a sign-in at the provider's CLI for the login of `account_id` (None = the install's):
+    {url, expires_in, user_code (Codex)}, or None while its runner is still starting."""
+    try:
+        data = await _request(provider, "POST", "/v1/login", 2 * LOGIN_START_WAIT + 60,
+                              json=_login_body(provider, account_id))
+    except NonRetryableLLMError as exc:
+        if str(exc).startswith("Runner is not ready"):
+            return None
+        raise
+    if not str(data.get("url") or "").startswith("https://"):
+        raise _incompatible(SERVICES[provider])
+    return {"url": data["url"], "user_code": str(data.get("user_code") or ""),
+            "expires_in": data.get("expires_in")}
+
+
+async def login_finish(provider, code, account_id=None) -> dict:
+    """Finish the account's open sign-in with the code from its page: {signed_in}, plus `note`,
+    `waiting` (Codex: the page is not done yet) or `token` (Claude Code: for the caller to store)."""
+    # The manager may first wake a sleeping runner (up to 90 s).
+    return await _request(provider, "POST", "/v1/login/finish",
+                          90 + LOGIN_FINISH_WAIT + MODELS_GATE_WAIT + MODELS_TIMEOUT + 20,
+                          json={**_login_body(provider, account_id), "code": code})
+
+
+def _login_body(provider, account_id):
+    return {"protocol": PROTOCOL_VERSION, "provider": provider,
+            "account_id": str(account_id) if account_id is not None else None}
 
 
 def _incompatible(service):

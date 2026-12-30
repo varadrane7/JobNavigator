@@ -1,4 +1,5 @@
 """Legacy auth paths shared by the backend and runners; existing volumes stay valid."""
+import glob
 import os
 from pathlib import Path
 
@@ -18,6 +19,11 @@ def agy_home(account_id):
 
 def agy_state_dir(account_id):
     return os.path.join(agy_home(account_id), AGY_STATE_SUBDIR)
+
+
+def agy_token_files(home):
+    """The login of the agy that runs with this HOME. Its state dir also fills up without one."""
+    return glob.glob(os.path.join(glob.escape(os.path.join(home, AGY_STATE_SUBDIR)), "antigravity-oauth-token*"))
 
 
 def claude_home(account_id):

@@ -109,6 +109,8 @@ services:
       JN_RUNNER_MANAGEMENT: ${JN_RUNNER_MANAGEMENT:-1}
       JN_IMAGE_TAG: ${JN_IMAGE_TAG}
       JN_RUNNER_IMAGE_PREFIX: ${JN_IMAGE_PREFIX:-ghcr.io/varadrane7/jobnavigator}
+      # A deploy does not pull the runner images (they are in a profile): the manager does, after each start.
+      JN_RUNNER_PULL_POLICY: ${JN_PULL_POLICY:-always}
       JN_RUNNER_MEMORY_MB: ${JN_RUNNER_MEMORY_MB:-0}
       JN_RUNNER_IDLE_MINUTES: ${JN_RUNNER_IDLE_MINUTES:-10}
     volumes:

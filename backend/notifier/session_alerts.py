@@ -44,8 +44,8 @@ SERVICES = {
                       "Or: <code>docker compose exec -it backend python -m backend.refresh_linkedin_session "
                       "--session mock</code>"),
     "antigravity": ("Antigravity (antigravity_cli, the default LLM)",
-                    "<code>docker compose run --rm -it antigravity-runner agy</code> and sign in (it prints a URL; "
-                    "open it and paste back the code)."),
+                    "Settings › Models › Antigravity CLI login › <b>Get sign-in link</b>. Open the link, sign in, and "
+                    "paste the code it shows."),
 }
 
 _known: dict = {}          # service -> True (down) / False (up), this process's view; None = read the setting

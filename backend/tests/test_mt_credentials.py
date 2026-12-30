@@ -421,7 +421,7 @@ async def test_agy_owner_and_inherit_keep_home_and_the_default_state(test_db, ac
 
 
 @pytest.mark.asyncio
-async def test_agy_member_not_logged_in_names_its_own_home(test_db, accounts, cli_roots, monkeypatch):
+async def test_agy_member_not_logged_in_is_sent_to_settings(test_db, accounts, cli_roots, monkeypatch):
     a, b = accounts
     _models_own(test_db, b)
     _default, _asserted, _h = _agy_setup(cli_roots, monkeypatch)
@@ -433,7 +433,7 @@ async def test_agy_member_not_logged_in_names_its_own_home(test_db, accounts, cl
     with use_account(b):
         with pytest.raises(L.NonRetryableLLMError) as e:
             await L._call_antigravity_cli("p", "s", "", 10)
-    assert f"-e HOME={cli_roots / 'gemini' / 'accounts' / str(b)} antigravity-runner agy" in str(e.value)
+    assert "sign in at Settings › Models" in str(e.value) and "docker" not in str(e.value)
 
 
 # ── Removal deletes the CLI homes ────────────────────────────────────────────
