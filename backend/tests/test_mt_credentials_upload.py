@@ -99,11 +99,17 @@ def test_members_do_not_share_homes(client, homes, test_db):
 
 
 def test_agy_zip_extracts_under_the_state_dir(client, homes):
-    z = _zip({".gemini/antigravity-cli/auth.json": "{}", ".gemini/antigravity-cli/sub/x": "1"})
+    z = _zip({".gemini/antigravity-cli/antigravity-oauth-token": "{}", ".gemini/antigravity-cli/sub/x": "1"})
     r = client.put("/api/credentials/agy", content=z, headers={"Content-Type": "application/zip"})
     assert r.status_code == 200 and r.json()["logged_in"] is True
     assert (homes / "default_home" / ".gemini" / "antigravity-cli" / "sub" / "x").read_text() == "1"
     assert client.get("/api/credentials").json()["agy"]["logged_in"] is True
+
+
+def test_agy_state_without_a_token_file_is_not_a_login(client, homes):
+    r = client.put("/api/credentials/agy", content=_zip({".gemini/antigravity-cli/settings.json": "{}"}))
+    assert r.status_code == 200 and r.json()["logged_in"] is False
+    assert client.get("/api/credentials").json()["agy"]["logged_in"] is False
 
 
 def test_agy_zip_without_the_gemini_prefix(client, homes):
@@ -137,3 +143,70 @@ def test_delete_removes_the_login(client, homes):
     assert client.delete("/api/credentials/codex").status_code == 200
     assert client.get("/api/credentials").json()["codex"]["logged_in"] is False
     assert client.delete("/api/credentials/other").status_code in (404, 405)
+
+
+# ── Sign-in links: who signs in where ────────────────────────────────────────
+
+@pytest.fixture
+def runner(monkeypatch):
+    from backend.analyzer import runner_client
+    calls = []
+
+    async def start(provider, account_id=None):
+        calls.append(("start", provider, account_id))
+        return {"url": "https://accounts.google.com/x", "user_code": "", "expires_in": 600}
+
+    async def finish(provider, code, account_id=None):
+        calls.append(("finish", provider, account_id, code))
+        return {"protocol": 1, "signed_in": True, **({"token": "sk-ant-oat01-new"} if provider == "claude_code" else {})}
+    monkeypatch.setattr(runner_client, "login_start", start)
+    monkeypatch.setattr(runner_client, "login_finish", finish)
+    return calls
+
+
+def test_the_owner_signs_in_the_shared_login_and_a_member_its_own(client, homes, test_db, runner):
+    r = client.post("/api/credentials/agy/login")
+    assert r.status_code == 200 and r.json()["state"] == "link"
+    m = _member(test_db, "own")
+    _as(client, m)
+    client.post("/api/credentials/agy/login", json={"account_id": "someone-else"})
+    r = client.post("/api/credentials/agy/login/finish", json={"code": "4/abc", "account_id": "someone-else"})
+    assert r.json() == {"signed_in": True, "waiting": False, "note": ""}
+    assert runner == [("start", "antigravity_cli", None), ("start", "antigravity_cli", m.id),
+                      ("finish", "antigravity_cli", m.id, "4/abc")]
+
+
+def test_a_member_on_inherit_cannot_sign_in(client, homes, test_db, runner):
+    _as(client, _member(test_db, "inherit"))
+    for provider in ("agy", "claude", "codex"):
+        assert client.post(f"/api/credentials/{provider}/login").status_code == 403
+        assert client.post(f"/api/credentials/{provider}/login/finish", json={"code": "x"}).status_code == 403
+    assert runner == []
+
+
+def test_the_claude_token_is_stored_for_the_caller_only_and_not_sent_back(client, homes, test_db, runner, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    m = _member(test_db, "own")
+    _as(client, m)
+    assert client.get("/api/credentials").json()["claude"]["logged_in"] is False
+    r = client.post("/api/credentials/claude/login/finish", json={"code": "abc#def"})
+    assert r.status_code == 200 and "sk-ant" not in r.text
+    test_db.expire_all()
+    assert S._account_row(test_db, m.id, C.CLAUDE_TOKEN_KEY).value == "sk-ant-oat01-new"
+    assert not S.get_install_setting(test_db, C.CLAUDE_TOKEN_KEY)
+    assert client.get("/api/credentials").json()["claude"]["logged_in"] is True
+
+
+def test_a_starting_runner_and_a_refused_code_reach_the_screen(client, homes, monkeypatch):
+    from backend.analyzer import runner_client
+    from backend.cli_runner.protocol import NonRetryableLLMError
+    replies = [NonRetryableLLMError("Runner is not ready. It is still starting"),
+               NonRetryableLLMError("The code was not accepted. Get a new link and try again.")]
+
+    async def request(provider, method, path, limit, **kw):
+        raise replies.pop(0)
+    monkeypatch.setattr(runner_client, "_request", request)
+    assert client.post("/api/credentials/agy/login").json() == {"state": "preparing"}
+    r = client.post("/api/credentials/agy/login/finish", json={"code": "4/abc"})
+    assert r.status_code == 400 and r.json()["detail"].startswith("The code was not accepted")
+    assert client.post("/api/credentials/other/login").status_code == 422

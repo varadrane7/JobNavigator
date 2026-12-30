@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 
 from backend.cli_runner.auth import read_token
-from backend.cli_runner.schemas import Completion
+from backend.cli_runner.schemas import Completion, LoginFinish, LoginStart
 from backend.cli_runner.protocol import PROTOCOL_VERSION
 from .controller import Catalog, Controller
 from .docker import Docker, DockerError
@@ -84,24 +84,31 @@ def create_app(controller=None):
         control.retry(body.providers)
         return control.snapshot()
 
-    @app.post("/v1/complete")
-    async def complete(body: Completion, request: Request):
+    async def passed_on(call):
+        """The runner's own answer to a controller call, unchanged."""
         try:
-            response = await request.app.state.controller.complete(body)
+            response = await call
             return Response(content=response.content, status_code=response.status_code,
                             media_type="application/json")
         except DockerError as exc:
             return error(503, str(exc))
 
+    @app.post("/v1/complete")
+    async def complete(body: Completion, request: Request):
+        return await passed_on(request.app.state.controller.complete(body))
+
+    @app.post("/v1/login")
+    async def login_start(body: LoginStart, request: Request):
+        return await passed_on(request.app.state.controller.login_start(body))
+
+    @app.post("/v1/login/finish")
+    async def login_finish(body: LoginFinish, request: Request):
+        return await passed_on(request.app.state.controller.login_finish(body))
+
     @app.get("/v1/models")
     async def models(provider: Literal["antigravity_cli"], request: Request,
                      account_id: Optional[uuid.UUID] = None):
-        try:
-            response = await request.app.state.controller.models(provider, account_id)
-            return Response(content=response.content, status_code=response.status_code,
-                            media_type="application/json")
-        except DockerError as exc:
-            return error(503, str(exc))
+        return await passed_on(request.app.state.controller.models(provider, account_id))
 
     return app
 

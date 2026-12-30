@@ -444,3 +444,19 @@ def test_the_sent_lookup_never_breaks_the_notice(test_db, monkeypatch):
     monkeypatch.setattr(public_links, "_TOKEN_IN_TEXT", None)            # anything inside blowing up
     assert public_links.sent_to(test_db, link) == []
     assert public_links.open_line(test_db, link).startswith("📄 Your")
+
+
+def test_an_unreviewed_ai_copy_is_not_the_one_a_job_gets(test_db):
+    from backend.models.db import Job
+    job = Job(title="Backend Engineer", company="Stripe", external_id="pl-1", content_hash="pl-1", url="https://x.test/1")
+    base = Resume(name="Backend", is_base=True, json_data={})
+    test_db.add_all([job, base])
+    test_db.commit()
+    copy = Resume(name="Backend → Stripe", is_base=False, parent_id=base.id, job_id=job.id,
+                  json_data={"_tailor_mode": "rewrite"})
+    test_db.add(copy)
+    test_db.commit()
+    assert public_links.resume_for_job(test_db, job).id == base.id
+    copy.json_data = {"_tailor_mode": "rewrite", "_tailor_reviewed": True}
+    test_db.commit()
+    assert public_links.resume_for_job(test_db, job).id == copy.id

@@ -11,10 +11,11 @@ from fastapi.responses import JSONResponse
 
 from . import runtime
 from .auth import read_token
+from .login import Logins
 from .protocol import (
     PROTOCOL_VERSION, RUNNER_SLOTS, SERVICES, CLITimeoutError, NonRetryableLLMError,
 )
-from .schemas import Completion
+from .schemas import Completion, LoginFinish, LoginStart
 
 
 def failure(status, kind, message):
@@ -26,6 +27,7 @@ def create_app(provider=None):
     provider = provider or os.getenv("JN_RUNNER_PROVIDER", "")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.active_requests = 0
+    app.state.logins = Logins(provider)
     # One uvicorn worker. Fast rejection avoids minutes spent waiting outside CLI timeouts.
     slots = asyncio.Semaphore(RUNNER_SLOTS)
 
@@ -54,7 +56,9 @@ def create_app(provider=None):
     @app.get("/v1/status")
     async def status():
         return {"management_version": 1, "protocol": PROTOCOL_VERSION,
-                "provider": provider, "active_requests": app.state.active_requests}
+                "provider": provider,
+                # an open sign-in counts as work, so the manager neither stops nor replaces the runner
+                "active_requests": app.state.active_requests + app.state.logins.active()}
 
     @app.post("/v1/complete")
     async def complete(body: Completion):
@@ -86,12 +90,11 @@ def create_app(provider=None):
             finally:
                 app.state.active_requests -= 1
 
-    @app.get("/v1/models")
-    async def models(account_id: Optional[uuid.UUID] = None):
+    async def answer(call):
+        """Await a runtime call that returns the response's fields, as an active request."""
         app.state.active_requests += 1
         try:
-            return {"protocol": PROTOCOL_VERSION,
-                    "models": await runtime.list_models(provider, account_id=account_id)}
+            return {"protocol": PROTOCOL_VERSION, **await call}
         except CLITimeoutError as exc:
             return failure(504, "timeout", str(exc))
         except NonRetryableLLMError as exc:
@@ -102,6 +105,24 @@ def create_app(provider=None):
             return failure(500, "non_retryable", "Runner execution failed; check its installation")
         finally:
             app.state.active_requests -= 1
+
+    @app.get("/v1/models")
+    async def models(account_id: Optional[uuid.UUID] = None):
+        async def listing():
+            return {"models": await runtime.list_models(provider, account_id=account_id)}
+        return await answer(listing())
+
+    @app.post("/v1/login")
+    async def login_start(body: LoginStart):
+        if body.provider != provider:
+            return failure(409, "non_retryable", "Request provider does not match this runner")
+        return await answer(app.state.logins.start(body.account_id))
+
+    @app.post("/v1/login/finish")
+    async def login_finish(body: LoginFinish):
+        if body.provider != provider:
+            return failure(409, "non_retryable", "Request provider does not match this runner")
+        return await answer(app.state.logins.finish(body.account_id, body.code.get_secret_value()))
 
     return app
 

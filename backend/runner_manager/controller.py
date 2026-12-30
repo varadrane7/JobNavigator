@@ -13,11 +13,19 @@ import httpx
 
 from backend.cli_runner.auth import read_token
 from backend.cli_runner.protocol import (
-    AGY_TIMEOUT, CLI_TIMEOUT, MODELS_GATE_WAIT, MODELS_TIMEOUT, PROTOCOL_VERSION, SERVICES,
+    AGY_TIMEOUT, CLI_TIMEOUT, LOGIN_FINISH_WAIT, LOGIN_START_WAIT, LOGIN_TIMEOUT, MODELS_GATE_WAIT,
+    MODELS_TIMEOUT, PROTOCOL_VERSION, SERVICES,
 )
 from .docker import DockerError
 
 logger = logging.getLogger("jobnavigator.runner_manager")
+
+# With pull policy "always": how often a tag is looked up again, and how soon after a failure.
+# A release restarts the manager, so the lookup that matters is the first one after a start.
+REFRESH_SECONDS = 6 * 3600
+REFRESH_RETRY_SECONDS = 1800
+# How long a sign-in request waits for a runner that is not up; the app then asks again.
+LOGIN_READY_WAIT = 20
 
 
 @dataclass(frozen=True)
@@ -28,6 +36,9 @@ class Catalog:
     memory_mb: int = 0
     # Minutes without a call before a ready runner is stopped (0 = keep it running).
     idle_minutes: int = 0
+    # Look for a newer image behind a tag that is already here (servers that run published
+    # images). Off for local builds: a pull would replace them.
+    pull_always: bool = False
 
     def __post_init__(self):
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", self.project):
@@ -46,7 +57,8 @@ class Catalog:
         return cls(project,
                    os.getenv("JN_RUNNER_IMAGE_PREFIX", "ghcr.io/vesaias/jobnavigator"),
                    os.getenv("JN_IMAGE_TAG", "latest"), int(os.getenv("JN_RUNNER_MEMORY_MB", "0")),
-                   int(os.getenv("JN_RUNNER_IDLE_MINUTES", "10")))
+                   int(os.getenv("JN_RUNNER_IDLE_MINUTES", "10")),
+                   os.getenv("JN_RUNNER_PULL_POLICY", "").strip().lower() == "always")
 
     @property
     def network(self):
@@ -102,6 +114,11 @@ class State:
     unknown_since: float = 0
     last_used: float = 0       # monotonic time of the last call (or of becoming ready)
     sleeping: bool = False     # stopped for being idle; the next call starts it
+    held_until: float = 0      # wanted until then for a sign-in, whatever the settings select
+    refresh_after: float = 0   # when to look the image tag up again (0 = not yet done)
+    refresh: object = None     # the running lookup
+    outdated: bool = False     # the container's image is not the one its tag points to
+    recreated_for: str = ""    # image id the container was last recreated for
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: object = None
 
@@ -126,7 +143,7 @@ class Controller:
             raise ValueError("Unknown provider")
         self.initialized = True
         for provider, state in self.states.items():
-            selected = provider in providers
+            selected = provider in providers or time.monotonic() < state.held_until
             if selected != state.desired:
                 state.failures = 0
                 state.retry_after = 0
@@ -146,8 +163,31 @@ class Controller:
         if not self.initialized:
             return
         for provider, state in self.states.items():
-            if (state.task is None or state.task.done()) and time.monotonic() >= state.retry_after:
-                state.task = asyncio.create_task(self.step(provider))
+            self._launch(provider)
+            if (state.desired and state.phase in ("ready", "sleeping", "error") and self._refresh_due(state)
+                    and (state.refresh is None or state.refresh.done())):
+                state.refresh = asyncio.create_task(self._refresh(provider))
+
+    def _launch(self, provider):
+        state = self.states[provider]
+        if (state.task is None or state.task.done()) and time.monotonic() >= state.retry_after:
+            state.task = asyncio.create_task(self.step(provider))
+
+    def _refresh_due(self, state):
+        return self.catalog.pull_always and time.monotonic() >= state.refresh_after
+
+    async def _refresh(self, provider, progress=lambda current, total: None):
+        """Download what the image tag points to now. step() then moves an idle runner to it; when
+        the download fails, the image that is here stays in use."""
+        state = self.states[provider]
+        try:
+            await self.docker.pull(self.catalog.image(provider), progress)
+            state.refresh_after = time.monotonic() + REFRESH_SECONDS
+            state.outdated = True   # until step() has compared the images
+        except Exception as exc:
+            state.refresh_after = time.monotonic() + REFRESH_RETRY_SECONDS
+            logger.warning("Runner %s keeps its image, the update check failed (%s): %s", provider,
+                           type(exc).__name__, exc if isinstance(exc, DockerError) else "no registry answer")
 
     async def loop(self):
         while True:
@@ -155,7 +195,8 @@ class Controller:
             await asyncio.sleep(2)
 
     async def close(self):
-        tasks = [state.task for state in self.states.values() if state.task is not None]
+        tasks = [task for state in self.states.values() for task in (state.task, state.refresh)
+                 if task is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -214,6 +255,40 @@ class Controller:
         state.unknown_since = 0
         return True
 
+    async def _create(self, provider, state):
+        state.phase, state.message = "creating", "Creating runner container"
+        await self.docker.request("POST", "/containers/create",
+                                  params={"name": self.catalog.name(provider)},
+                                  json=self.catalog.specification(provider))
+        return await self.docker.container(self.catalog.name(provider))
+
+    async def _update(self, provider, state, container):
+        """Recreate an idle runner whose tag points to another image now, as after a release. The
+        auth volume stays. Returns the container to go on with."""
+        image = await self.docker.image(self.catalog.image(provider))
+        current = container.get("Image")
+        # Once per image: Engines that report the two ids differently must not cause a loop.
+        state.outdated = bool(image and current and image["Id"] not in (current, state.recreated_for))
+        if not state.outdated or state.active:
+            return container
+        if container["State"]["Status"] == "running":
+            try:
+                remote = await self.status(provider)
+            except DockerError:   # too old to say; the wait below covers its longest call
+                remote = None
+            if remote is None:
+                state.unknown_since = state.unknown_since or time.monotonic()
+                if time.monotonic() - state.unknown_since < AGY_TIMEOUT + 40:
+                    return container
+            elif remote["active_requests"]:
+                return container
+            await self.docker.request("POST", f"/containers/{container['Id']}/stop", params={"t": 10})
+        await self.docker.request("DELETE", f"/containers/{container['Id']}", params={"v": "false"})
+        container = await self._create(provider, state)
+        state.recreated_for, state.outdated, state.unknown_since = image["Id"], False, 0
+        logger.info("Runner %s recreated with its new image", provider)
+        return container
+
     async def step(self, provider):
         state = self.states[provider]
         async with state.lock:
@@ -229,22 +304,24 @@ class Controller:
                     return
                 if container is None:
                     image = await self.docker.image(self.catalog.image(provider))
-                    if image is None:
+                    if image is None or self._refresh_due(state):
                         state.phase, state.message = "pulling", "Downloading runner image"
                         state.downloaded = state.total = 0
 
                         def progress(current, total):
                             state.downloaded, state.total = current, total
 
-                        await self.docker.pull(self.catalog.image(provider), progress)
+                        if image is None:
+                            await self.docker.pull(self.catalog.image(provider), progress)
+                            state.refresh_after = time.monotonic() + REFRESH_SECONDS
+                        else:
+                            await self._refresh(provider, progress)
                     if not state.desired:
                         state.phase, state.message = "absent", "Not selected in any account"
                         return
-                    state.phase, state.message = "creating", "Creating runner container"
-                    await self.docker.request("POST", "/containers/create",
-                                              params={"name": self.catalog.name(provider)},
-                                              json=self.catalog.specification(provider))
-                    container = await self.docker.container(self.catalog.name(provider))
+                    container = await self._create(provider, state)
+                else:
+                    container = await self._update(provider, state, container)
                 if not state.desired:
                     await self._remove(provider, state, container)
                     return
@@ -288,8 +365,10 @@ class Controller:
             self.schedule()
             raise DockerError("Runner is not ready. Check provider status in Settings > Models and try again")
         async with state.lock:
-            if not state.desired or state.phase != "ready":
+            if not state.desired:
                 raise DockerError("Runner selection changed; try again with the current settings")
+            if state.phase != "ready":   # recreated or stopped while this call waited
+                raise DockerError("Runner is not ready. Try again in a moment")
             state.active += 1
             state.last_used = time.monotonic()
         try:
@@ -317,6 +396,46 @@ class Controller:
                                          params={"account_id": str(account_id)} if account_id else {},
                                          headers={"Authorization": f"Bearer {read_token()}"},
                                          timeout=httpx.Timeout(MODELS_GATE_WAIT + MODELS_TIMEOUT + 15, connect=5))
+
+    async def login_start(self, body):
+        """Open a sign-in. Its runner is created when no account selects the provider, and kept for as
+        long as the sign-in may take. A runner that is not up yet answers "not ready": ask again."""
+        provider = body.provider
+        state = self.states[provider]
+        state.held_until = time.monotonic() + LOGIN_TIMEOUT + 60
+        if not state.desired:
+            state.desired, state.failures, state.last_used = True, 0, 0
+        if state.phase != "ready":
+            state.sleeping, state.retry_after = False, 0
+            if state.phase == "error":
+                state.phase = "unknown"
+            deadline = time.monotonic() + LOGIN_READY_WAIT
+            while state.phase != "ready" and time.monotonic() < deadline:
+                self._launch(provider)
+                await asyncio.sleep(0.2)
+                if state.phase == "error":
+                    raise DockerError(state.message)
+            if state.phase != "ready":
+                raise DockerError("Runner is not ready. It is still starting")
+        response = await self._login(body, "/v1/login", LOGIN_START_WAIT * 2)
+        if response.status_code == 404:   # an image from before sign-ins
+            if state.outdated or (self.catalog.pull_always and
+                                  (not state.refresh_after or (state.refresh and not state.refresh.done()))):
+                raise DockerError("Runner is not ready. It is being updated")
+            raise DockerError("Runner image is out of date; pull or rebuild the current runner images")
+        return response
+
+    async def login_finish(self, body):
+        return await self._login(body, "/v1/login/finish",
+                                 LOGIN_FINISH_WAIT + MODELS_GATE_WAIT + MODELS_TIMEOUT,
+                                 code=body.code.get_secret_value())
+
+    async def _login(self, body, path, limit, **secret):
+        async with self._call(body.provider):
+            return await self.client.post(f"http://{SERVICES[body.provider]}:8000{path}",
+                                          json={**body.model_dump(mode="json"), **secret},
+                                          headers={"Authorization": f"Bearer {read_token()}"},
+                                          timeout=httpx.Timeout(limit + 15, connect=5))
 
     def _sleep_message(self):
         return (f"Stopped after {self.catalog.idle_minutes} idle minutes to free memory; "

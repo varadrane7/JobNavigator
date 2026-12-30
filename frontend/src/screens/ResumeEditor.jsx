@@ -391,6 +391,7 @@ export default function ResumeEditor() {
       }
     })
     ;(d.experience || []).forEach((e) => { delete e.suggested_bullets })
+    if (d._tailor_mode === 'rewrite') d._tailor_reviewed = true   // public_links.py: may now be sent for its job
     onData(d)
     setReviewOpen(false)
     markReviewed(id); setReviewed(true)   // the diff survives; the acknowledgement is what advances the stage

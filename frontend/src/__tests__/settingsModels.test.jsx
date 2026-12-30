@@ -92,6 +92,38 @@ describe('Settings › Models', () => {
     expect(screen.getByLabelText('LM Studio address').value).toBe('')
   })
 
+  it('signs in to Antigravity with a link and the code from its page', async () => {
+    mockApi({ ...BASE, llm_provider: 'antigravity_cli' })
+    const replies = [{ state: 'link', url: 'https://accounts.google.com/x' }, { signed_in: true, note: '' }]
+    api.post.mockImplementation(() => Promise.resolve({ data: replies.shift() }))
+    await renderSettings('Primary provider · model — provider')
+    await waitFor(() => expect(screen.getByText('Not signed in')).toBeTruthy())
+    fireEvent.click(screen.getByText('Get sign-in link'))
+    const link = await screen.findByText('Open the sign-in page')
+    expect(link.getAttribute('href')).toBe('https://accounts.google.com/x')
+    expect(link.getAttribute('target')).toBe('_blank')
+    fireEvent.change(screen.getByLabelText('Sign-in code'), { target: { value: ' 4/abc ' } })
+    fireEvent.click(screen.getByLabelText('Finish the sign-in'))
+    await waitFor(() => expect(api.post).toHaveBeenLastCalledWith('/credentials/agy/login/finish', { code: '4/abc' }))
+    await waitFor(() => expect(screen.queryByLabelText('Sign-in code')).toBeNull())
+  })
+
+  it('a refused code shows its reason, and the zip upload says what the zip is', async () => {
+    mockApi({ ...BASE, llm_provider: 'antigravity_cli' })
+    await renderSettings('Primary provider · model — provider')
+    expect(screen.queryByText('Upload .zip')).toBeNull()
+    fireEvent.click(await screen.findByText('Use a file instead'))
+    expect(screen.getByText('Upload .zip')).toBeTruthy()
+    expect(screen.getByText(/zip -r agy.zip .gemini\/antigravity-cli/)).toBeTruthy()
+    api.post.mockResolvedValueOnce({ data: { state: 'link', url: 'https://accounts.google.com/x' } })
+      .mockRejectedValueOnce({ response: { status: 400, data: { detail: 'The code was not accepted. Get a new link and try again.' } } })
+    fireEvent.click(screen.getByText('Get sign-in link'))
+    fireEvent.change(await screen.findByLabelText('Sign-in code'), { target: { value: '4/abc' } })
+    fireEvent.click(screen.getByLabelText('Finish the sign-in'))
+    expect((await screen.findByRole('alert')).textContent).toContain('The code was not accepted')
+    expect(screen.getByText('Get a new link')).toBeTruthy()
+  })
+
   it('Refresh models syncs the catalog and names a selected model that is no longer served', async () => {
     api.post.mockResolvedValue({ data: {
       providers: ['antigravity_cli'], added: [{ model: 'g-new' }], removed: [], errors: {},

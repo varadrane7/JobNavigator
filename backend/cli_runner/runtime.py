@@ -136,7 +136,7 @@ async def _call_claude_code(prompt: str, system: str, model: str, max_tokens: in
 # still needed there, and across accounts it doubles as a CPU cap for the CLI processes; one
 # account's backlog delaying another's CLI calls is accepted for a household install.
 _codex_gate = asyncio.Semaphore(2)
-_CODEX_LOGIN_HINT = "run `docker compose run --rm codex-runner codex login --device-auth`"
+_CODEX_LOGIN_HINT = "sign in at Settings › Models › Codex CLI login, or run `docker compose run --rm codex-runner codex login --device-auth`"
 _QUOTA_RE = re.compile(r"usage limit|rate limit|quota|too many requests|\b429\b", re.I)
 # What each CLI says about a model id it does not know: no retry fixes that.
 _CLAUDE_MODEL_RE = re.compile(r"unrecognized_model|issue with the selected model", re.I)
@@ -149,7 +149,7 @@ _AGY_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}", re.I)
 # agy refreshes one shared OAuth token file (per account home), so hold the same limit codex
 # gets; process-wide on purpose, see R5-12 above.
 _agy_gate = asyncio.Semaphore(2)
-_AGY_LOGIN_HINT = "run `docker compose run --rm -it antigravity-runner agy` and sign in"
+_AGY_LOGIN_HINT = "sign in at Settings › Models › Antigravity CLI login"
 # 1.3.3+ reports an expired or revoked token as "Authentication expired. Please log back in."
 _AGY_AUTH_RE = re.compile(r"authentication (required|failed|expired)|not logged in|sign in|log back in", re.I)
 _AGY_STATE = "~/.gemini/antigravity-cli"
@@ -225,7 +225,7 @@ async def _call_codex_cli(prompt: str, system: str, model: str, max_tokens: int,
         home = codex_home(account)
         os.makedirs(home, exist_ok=True)
         env["CODEX_HOME"] = home
-        login_hint = f"run `docker compose run --rm -it -e CODEX_HOME={home} codex-runner codex login --device-auth`"
+        login_hint = f"sign in at Settings › Models › Codex CLI login, or run `docker compose run --rm -it -e CODEX_HOME={home} codex-runner codex login --device-auth`"
     async with _codex_gate:
         # `codex exec` without a login retries for ~15 s and then prints a 401 storm; the status
         # check answers in milliseconds and names the fix
@@ -384,25 +384,26 @@ def _agy_discard(conversation_id: str) -> None:
             pass   # a leftover file is untidy, never a reason to fail a scored job
 
 
-def _agy_env() -> tuple:
-    """(env, login hint) of an agy process for the account in context. MT-15: a member with its
+def _agy_env() -> dict:
+    """The env of an agy process for the account in context. MT-15: a member with its
     own models section runs agy with its own HOME, so the login and the state dir (deny list,
     transcripts) are its own; owner and 'inherit' keep HOME."""
     env = _safe_env()
     account = _own_login_account()
     if account is None:
-        return env, _AGY_LOGIN_HINT
+        return env
     from .paths import agy_home
     home = agy_home(account)
     os.makedirs(home, exist_ok=True)
     env["HOME"] = home
-    return env, f"run `docker compose run --rm -it -e HOME={home} antigravity-runner agy` and sign in"
+    return env
 
 
-async def _agy_models() -> list:
-    """What `agy models` serves this login, as [{id, name}]; never an empty list."""
+async def _agy_models(home=None) -> list:
+    """What `agy models` serves this login, as [{id, name}]; never an empty list. `home`: ask the
+    login in that HOME instead (a sign-in that is not stored yet)."""
     import tempfile
-    env, login_hint = _agy_env()
+    env = _agy_env() if home is None else {**_safe_env(), "HOME": home}
     try:
         await asyncio.wait_for(_agy_gate.acquire(), MODELS_GATE_WAIT)
     except asyncio.TimeoutError:
@@ -422,7 +423,7 @@ async def _agy_models() -> list:
     if rc != 0 or not models:
         reason = ((err or out.strip()).splitlines() or ["no output"])[-1][:300]
         if _AGY_AUTH_RE.search(f"{out}\n{err}"):
-            raise NonRetryableLLMError(f"Antigravity CLI is not logged in — {login_hint} ({reason})")
+            raise NonRetryableLLMError(f"Antigravity CLI is not logged in — {_AGY_LOGIN_HINT} ({reason})")
         raise RuntimeError(f"agy models failed (rc={rc}): {reason}")
     return [{"id": slug, "name": name} for slug, name in models.items()]
 
@@ -434,20 +435,20 @@ async def _call_antigravity_cli(prompt: str, system: str, model: str, max_tokens
     confirmed from agy's own log afterwards — `--sandbox` restricts the terminal only, never
     the file tools."""
     # like ANTHROPIC_API_KEY for claude_code: the plan pays, never a key that happens to be set
-    env, login_hint = _agy_env()
+    env = _agy_env()
     account = _own_login_account()
     state_token = None
     if account is not None:
         from .paths import agy_state_dir
         state_token = _agy_state_override.set(agy_state_dir(account))
     try:
-        return await _agy_run(prompt, system, model, env, login_hint)
+        return await _agy_run(prompt, system, model, env)
     finally:
         if state_token is not None:
             _agy_state_override.reset(state_token)
 
 
-async def _agy_run(prompt: str, system: str, model: str, env: dict, login_hint: str) -> dict:
+async def _agy_run(prompt: str, system: str, model: str, env: dict) -> dict:
     """One agy call with `env` (see _call_antigravity_cli); the state dir is `_agy_state()`."""
     import json as _json
     import tempfile
@@ -496,7 +497,7 @@ async def _agy_run(prompt: str, system: str, model: str, env: dict, login_hint: 
                 f"Unknown model '{model or 'default'}' for Antigravity CLI: pick another in "
                 f"Settings › Models ({reason[:300]})")
         if _AGY_AUTH_RE.search(reason):
-            raise NonRetryableLLMError(f"Antigravity CLI is not logged in — {login_hint} ({reason})")
+            raise NonRetryableLLMError(f"Antigravity CLI is not logged in — {_AGY_LOGIN_HINT} ({reason})")
         if _QUOTA_RE.search(reason):
             raise NonRetryableLLMError(f"Antigravity usage limit reached: {reason}")
         raise RuntimeError(f"agy failed (rc={rc}): {reason}")

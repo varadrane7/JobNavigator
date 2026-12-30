@@ -13,7 +13,7 @@ from backend.accounts.settings import put_setting
 from backend.models.db import Account, SectionPolicy
 from backend.runner_manager.controller import Catalog, Controller
 from backend.runner_manager.docker import DockerError
-from backend.cli_runner.schemas import Completion
+from backend.cli_runner.schemas import Completion, LoginFinish, LoginStart
 
 
 def test_runner_memory_cap_is_trusted_install_configuration(monkeypatch):
@@ -579,3 +579,185 @@ def test_manager_models_route(monkeypatch):
         assert client.get("/v1/models?provider=codex_cli", headers=headers).status_code == 422
         assert client.get("/v1/models?provider=antigravity_cli&account_id=x", headers=headers).status_code == 422
         assert client.get("/v1/models?provider=antigravity_cli", headers=headers).status_code == 503
+
+
+# ── A release: the tag points to a new image ─────────────────────────────────
+
+def _release(c, monkeypatch, **catalog):
+    """Images with ids: a container keeps the id its tag had when it was created."""
+    docker, ids = c.docker, {"now": "sha-old", "registry": "sha-old"}
+    c.catalog = Catalog("isolated", "local", "test", **catalog)
+    request, pull = docker.request, docker.pull
+
+    async def image(name):
+        return {"Id": ids["now"]} if name in docker.images else None
+
+    async def create(method, path, **kwargs):
+        result = await request(method, path, **kwargs)
+        if path == "/containers/create":
+            docker.containers[kwargs["params"]["name"]]["Image"] = ids["now"]
+        return result
+
+    async def fetch(name, progress):
+        await pull(name, progress)
+        ids["now"] = ids["registry"]
+
+    docker.image, docker.request, docker.pull = image, create, fetch
+    return ids
+
+
+async def _rounds(c, n=3):
+    for _ in range(n):
+        c.schedule()
+        await asyncio.gather(*(t for s in c.states.values() for t in (s.task, s.refresh) if t))
+
+
+def _active(n):
+    return httpx.Response(200, json={"management_version": 1, "protocol": 1,
+                                     "provider": "codex_cli", "active_requests": n})
+
+
+@pytest.mark.asyncio
+async def test_an_idle_runner_moves_to_the_new_image_of_its_tag(control, monkeypatch):
+    c = control
+    ids = _release(c, monkeypatch)
+    name = c.catalog.name("codex_cli")
+    c.desired(["codex_cli"])
+    await _rounds(c)
+    ids["now"] = "sha-new"                         # pulled or built on the host
+    c.client.get.return_value = _active(1)         # a call or a sign-in is open
+    await _rounds(c)
+    assert c.docker.containers[name]["Image"] == "sha-old" and c.states["codex_cli"].phase == "ready"
+    c.client.get.return_value = _active(0)
+    await _rounds(c)
+    assert c.docker.containers[name]["Image"] == "sha-new" and _status(c, name) == "running"
+    assert c.states["codex_cli"].phase == "ready"
+    deletes = [x for x in c.docker.calls if x[0] == "DELETE"]
+    assert len(deletes) == 1 and deletes[0][2]["params"] == {"v": "false"}
+    assert len([x for x in c.docker.calls if x[0] == "pull"]) == 1   # policy "missing": the first download only
+    await c.close()
+
+
+@pytest.mark.asyncio
+async def test_image_ids_that_never_match_do_not_loop(control, monkeypatch):
+    c = control
+    _release(c, monkeypatch)
+    c.desired(["codex_cli"])
+    await _rounds(c)
+    name = c.catalog.name("codex_cli")
+    request = c.docker.request
+
+    async def other_id(method, path, **kwargs):
+        result = await request(method, path, **kwargs)
+        if path == "/containers/create":
+            c.docker.containers[name]["Image"] = "config-digest"
+        return result
+    c.docker.request = other_id
+    c.docker.containers[name]["Image"] = "config-digest"
+    await _rounds(c, 6)
+    assert len([x for x in c.docker.calls if x[0] == "DELETE"]) == 1
+    await c.close()
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_manager_pulls_the_tag_and_a_failed_pull_keeps_the_runner(control, monkeypatch):
+    c = control
+    ids = _release(c, monkeypatch)
+    c.desired(["codex_cli"])
+    await _rounds(c)
+    ids["registry"] = "sha-new"
+    restarted = Controller(c.docker, Catalog("isolated", "local", "test", pull_always=True), c.client)
+    c.docker.fail_pull = True
+    restarted.desired(["codex_cli"])
+    await _rounds(restarted)
+    name, state = c.catalog.name("codex_cli"), restarted.states["codex_cli"]
+    assert c.docker.containers[name]["Image"] == "sha-old" and _status(c, name) == "running"
+    assert state.phase == "ready" and state.refresh_after > 0
+    pulls = len([x for x in c.docker.calls if x[0] == "pull"])
+    await _rounds(restarted)
+    assert len([x for x in c.docker.calls if x[0] == "pull"]) == pulls   # not again at once
+    c.docker.fail_pull = False
+    state.refresh_after = 0
+    await _rounds(restarted)
+    assert c.docker.containers[name]["Image"] == "sha-new" and state.phase == "ready"
+    await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_a_sleeping_runner_is_updated_without_waking(monkeypatch):
+    c = _idle_control(monkeypatch)
+    ids = _release(c, monkeypatch, idle_minutes=1)
+    clock = [1000.0]
+    monkeypatch.setattr("backend.runner_manager.controller.time.monotonic", lambda: clock[0])
+    c.desired(["codex_cli"])
+    await settled(c)
+    clock[0] += 61
+    c.schedule()
+    await settled(c)
+    assert c.states["codex_cli"].phase == "sleeping"
+    ids["now"] = "sha-new"
+    c.schedule()
+    await settled(c)
+    container = c.docker.containers[c.catalog.name("codex_cli")]
+    assert container["Image"] == "sha-new" and container["State"]["Status"] == "created"
+    assert c.states["codex_cli"].phase == "sleeping"
+    await c.close()
+
+
+# ── Sign-ins ─────────────────────────────────────────────────────────────────
+
+START = LoginStart(protocol=1, provider="codex_cli")
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_creates_the_runner_and_keeps_it_until_its_time_is_up(control):
+    c = control
+    c.desired([])
+    await settled(c)
+    c.client.post.return_value = httpx.Response(200, json={"protocol": 1, "url": "https://x"})
+    assert (await c.login_start(START)).status_code == 200
+    name = c.catalog.name("codex_cli")
+    assert _status(c, name) == "running"
+    c.desired([])                                  # the app's next sync still selects nothing
+    await settled(c)
+    assert _status(c, name) == "running"
+    await c.login_finish(LoginFinish(protocol=1, provider="codex_cli", code="the-code"))
+    assert c.client.post.call_args.args[0] == "http://codex-runner:8000/v1/login/finish"
+    assert c.client.post.call_args.kwargs["json"]["code"] == "the-code"
+    c.states["codex_cli"].held_until = 0
+    c.desired([])
+    await settled(c)
+    assert name not in c.docker.containers
+    await c.close()
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_during_a_start_or_an_update_asks_to_try_again(control, monkeypatch):
+    c = control
+    monkeypatch.setattr("backend.runner_manager.controller.LOGIN_READY_WAIT", 0.3)
+    c.docker.pull_gate = asyncio.Event()
+    with pytest.raises(DockerError, match="^Runner is not ready"):
+        await c.login_start(START)                 # still downloading
+    c.docker.pull_gate.set()
+    await settled(c)
+    c.client.post.return_value = httpx.Response(404, json={"detail": "Not Found"})
+    with pytest.raises(DockerError, match="out of date"):
+        await c.login_start(START)                 # an old image and no newer one to come
+    c.states["codex_cli"].outdated = True
+    with pytest.raises(DockerError, match="^Runner is not ready"):
+        await c.login_start(START)
+    await c.close()
+
+
+def test_manager_login_routes(monkeypatch):
+    from backend.runner_manager.server import create_app
+    monkeypatch.setattr("backend.runner_manager.server.read_token", lambda: "test")
+    c = Controller(FakeDocker(), Catalog("isolated"), AsyncMock())
+    c.login_start = AsyncMock(return_value=httpx.Response(200, json={"url": "https://x"}))
+    body, headers = {"protocol": 1, "provider": "antigravity_cli"}, {"Authorization": "Bearer test"}
+    with TestClient(create_app(c)) as client:
+        assert client.post("/v1/login", json=body).status_code == 401
+        assert client.post("/v1/login/finish", json={**body, "code": "x"}).status_code == 401
+        assert client.post("/v1/login", json={**body, "provider": "ollama"}, headers=headers).status_code == 422
+        assert client.post("/v1/login", json=body, headers=headers).json() == {"url": "https://x"}
+        assert client.post("/v1/login/finish", json={**body, "code": "x"}, headers=headers).status_code == 503

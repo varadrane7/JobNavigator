@@ -28,5 +28,10 @@ class CLITimeoutError(NonRetryableLLMError):
 # GET /v1/models: how long a listing may wait behind running calls, then run.
 MODELS_GATE_WAIT = 30
 MODELS_TIMEOUT = 60
+# A sign-in from the browser: how long the link stays open, then how long the CLI may take to
+# print the link and to check the code.
+LOGIN_TIMEOUT = 600
+LOGIN_START_WAIT = 30
+LOGIN_FINISH_WAIT = 60
 # Providers whose CLI can list its models.
 MODEL_LISTING = frozenset({"antigravity_cli"})

@@ -106,12 +106,15 @@ def find_resume(db, ref) -> Resume:
 
 
 def resume_for_job(db, job: Job) -> Resume:
-    """The job's tailored copy (newest) if it has one, else the base résumé of its lane."""
+    """The job's tailored copy (newest) if it has one, else the base résumé of its lane. An AI rewrite
+    counts only once its review was applied in the editor: nobody has read it before that."""
     from backend.curator import plan
-    copy = (db.query(Resume).filter(Resume.job_id == job.id, Resume.is_base.isnot(True))
-            .order_by(Resume.created_at.desc()).first())
-    if copy is not None:
-        return copy
+    copies = (db.query(Resume).filter(Resume.job_id == job.id, Resume.is_base.isnot(True))
+              .order_by(Resume.created_at.desc()))
+    for copy in copies:
+        data = copy.json_data or {}
+        if data.get("_tailor_mode") != "rewrite" or data.get("_tailor_reviewed"):
+            return copy
     return base_for_lane(db, plan.lane(job))
 
 

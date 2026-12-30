@@ -539,6 +539,7 @@ export default function Settings() {
     // the (i) line that says why a provider row is showing: which model settings below use it
     const usedLine = (prov) => { const s = usedBy(prov); return s.length ? ` Model settings using ${(PROVIDER_LABEL[prov] || prov).replace(/\s*\(.*\)$/, '')}: ${s.join(', ')}.` : '' }
     const primaryProv = val('llm_provider', 'claude_api')
+    const loginScope = member ? 'Only your account uses this login.' : 'Members whose Models section inherits yours use this login too.'
     return [
       ...people,
       // Appearance and Theme live in this browser's localStorage (theme.js): no `key`, never PATCH /settings.
@@ -561,14 +562,16 @@ export default function Settings() {
         // MT-15: the Claude Code login per account. Shown while some slot uses Claude Code, to the owner and to a member whose Models section is its own.
         B('Claude Code token', member ? 'Your own Claude subscription token.' : 'Empty uses CLAUDE_CODE_OAUTH_TOKEN from .env.',
           'claude_code_oauth_token', { secret: true, mono: true, w: '340px',
-            info: 'Run claude setup-token once in a terminal signed in to your Claude subscription and paste the token it prints.' + usedLine('claude_code'),
+            info: 'Sign in below and the token is filled in for you. Or run claude setup-token in a terminal and paste the token it prints.' + usedLine('claude_code'),
             hide: () => !usedBy('claude_code').length || (member && sidx?.byId?.models?.mode !== 'own') }),
+        { kind: 'clilogin', provider: 'claude', label: 'Claude Code login', help: 'Sign in with your Claude subscription. This fills in the token above.',
+          hide: () => !usedBy('claude_code').length || (member && sidx?.byId?.models?.mode !== 'own') },
         // The other two subscription CLIs keep their login in a folder, not a token: show how to log in.
-        { kind: 'clilogin', provider: 'codex', label: 'Codex CLI login', help: 'Upload the ChatGPT subscription login.',
-          info: 'Run `codex login` on your own computer, then upload ~/.codex/auth.json here; the login is kept for this account.' + usedLine('codex_cli'),
+        { kind: 'clilogin', provider: 'codex', label: 'Codex CLI login', help: 'Sign in with your ChatGPT subscription.',
+          info: loginScope + usedLine('codex_cli'),
           hide: () => !usedBy('codex_cli').length || (member && sidx?.byId?.models?.mode !== 'own') },
-        { kind: 'clilogin', provider: 'agy', label: 'Antigravity CLI login', help: 'Upload the Google subscription login.',
-          info: 'Sign in to agy on your own computer, zip the ~/.gemini folder and upload it here; the login is kept for this account.' + usedLine('antigravity_cli'),
+        { kind: 'clilogin', provider: 'agy', label: 'Antigravity CLI login', help: 'Sign in with your Google subscription.',
+          info: loginScope + usedLine('antigravity_cli'),
           hide: () => !usedBy('antigravity_cli').length || (member && sidx?.byId?.models?.mode !== 'own') },
         // MT-21: a member the owner allowed points Ollama / LM Studio / OpenAI (Local) at its own server.
         B('My LM Studio address', 'Empty uses the owner’s LM Studio.', 'member_lmstudio_base_url', {
@@ -1046,7 +1049,7 @@ export default function Settings() {
                   // QA F5 (R6-02): the owner's addresses and secrets reach a member only as
                   // `_meta.set_by_owner` (the value is blanked); the row says so, read-only.
                   const r = member && r0.key && meta?.[r0.key]?.set_by_owner ? { ...r0, kind: 'ownerset', ownerName } : r0
-                  const row = <Row key={r.label} r={r} ctx={{ S, val, isOn, save, info, setInfo, ovr, setOvr, trig, runAction, setEditFor, setModelsOpen, modelsFor, effortsFor, li, setLi, flash, defaults, narrow }} />
+                  const row = <Row key={r.label} r={r} ctx={{ S, val, isOn, save, info, setInfo, ovr, setOvr, trig, runAction, setEditFor, setModelsOpen, modelsFor, effortsFor, li, setLi, flash, defaults, narrow, reload: load }} />
                   const demo = !!S._demo && id !== 'appearance'   // the demo build's read-only settings; Display stays live (the demo answers the zoom switch's write itself)
                   if (!member && !meErr && !demo) return row
                   // MT-14: a row the member cannot edit shows its (owner's) value, dimmed and
@@ -1107,7 +1110,7 @@ export default function Settings() {
 
 // ── one settings row ─────────────────────────────────────────────────────────
 function Row({ r, ctx }) {
-  const { val, isOn, save, info, setInfo, ovr, setOvr, trig, runAction, setEditFor, setModelsOpen, modelsFor, effortsFor, li, setLi, flash, S, narrow } = ctx
+  const { val, isOn, save, info, setInfo, ovr, setOvr, trig, runAction, setEditFor, setModelsOpen, modelsFor, effortsFor, li, setLi, flash, S, narrow, reload } = ctx
   const infoOpen = r.info && info === r.label
   // An effort is a per-provider value: one the new provider lacks is cleared (the backend would drop it anyway).
   const pickProvider = async (pKey, eKey, v) => {
@@ -1222,7 +1225,7 @@ function Row({ r, ctx }) {
           </>
         )
       case 'clilogin':
-        return <CliLoginRow provider={r.provider} flash={flash} />
+        return <CliLoginRow provider={r.provider} flash={flash} onSaved={r.provider === 'claude' ? reload : undefined} />
       case 'note':
         return <Mono style={{ fontSize: 11.5, userSelect: 'all', overflowWrap: 'anywhere' }}>{r.text}</Mono>
       case 'runners':
@@ -1381,24 +1384,68 @@ function ApiKeyRow({ value, save, flash }) {
   )
 }
 
-// A subscription CLI's login files, uploaded instead of a terminal login (MT-21). The server
-// never sends them back: this only knows "logged in" or not.
-function CliLoginRow({ provider, flash }) {
+// A subscription CLI's login (MT-21): its sign-in link and the code its page shows, or the login files as
+// a second way. The server never sends a login back: this only knows "signed in" or not.
+const CLI_ZIP = "cd ~ && zip -r agy.zip .gemini/antigravity-cli -x '*/conversations/*' '*/brain/*'"
+function CliLoginRow({ provider, flash, onSaved }) {
   const [state, setState] = useState(null)   // { logged_in } | null while loading
   const [busy, setBusy] = useState(false)
+  const [login, setLogin] = useState(null)   // { step: 'preparing' } | { step: 'link', url, user_code } | null
+  const [code, setCode] = useState('')
+  const [error, setError] = useState('')
+  const [files, setFiles] = useState(false)
   const fileRef = useRef(null)
+  const run = useRef(0)                      // the sign-in on screen; an answer to an earlier one is dropped
   const isCodex = provider === 'codex'
   const load = useCallback(() => api.get('/credentials')
     .then(({ data }) => setState({ logged_in: !!data?.[provider]?.logged_in, scope: data?.scope }))
     .catch(() => setState({ logged_in: false })), [provider])
   useEffect(() => { load() }, [load])
+  useEffect(() => () => { run.current += 1 }, [])
+  const cancel = () => { run.current += 1; setLogin(null); setCode(''); setError('') }
+  const start = async () => {
+    cancel()
+    const mine = run.current
+    const until = Date.now() + 10 * 60000    // the first sign-in may download the provider's container
+    setLogin({ step: 'preparing' })
+    try {
+      for (;;) {
+        const { data } = await api.post(`/credentials/${provider}/login`)
+        if (run.current !== mine) return
+        if (data?.state === 'link') { setLogin({ step: 'link', url: data.url, user_code: data.user_code }); return }
+        if (Date.now() > until) throw new Error('not ready')
+        await new Promise((r) => setTimeout(r, 2000))
+        if (run.current !== mine) return
+      }
+    } catch (err) {
+      if (run.current !== mine) return
+      setLogin(null); setError(errorText(err, 'Could not get a sign-in link. Try again.'))
+    }
+  }
+  const finish = async () => {
+    if (!isCodex && !code.trim()) { setError('Paste the code first.'); return }
+    const mine = run.current
+    setBusy(true); setError('')
+    try {
+      const { data } = await api.post(`/credentials/${provider}/login/finish`, { code: code.trim() })
+      if (run.current === mine) {
+        if (data?.signed_in) { cancel(); flash(data.note || 'Signed in'); onSaved?.() }
+        else setError('The page is not done yet. Finish there, then press the button again.')
+      }
+    } catch (err) {
+      if (run.current === mine) setError(errorText(err, 'Could not sign in. Get a new link and try again.'))
+    }
+    setBusy(false); load()
+  }
   const upload = async (file) => {
     if (!file) return
     setBusy(true)
     try {
-      if (isCodex) await api.put('/credentials/codex', { auth_json: await file.text() })
-      else await api.put('/credentials/agy', await file.arrayBuffer(), { headers: { 'Content-Type': 'application/zip' } })
-      flash('Login saved')
+      const { data } = isCodex
+        ? await api.put('/credentials/codex', { auth_json: await file.text() })
+        : await api.put('/credentials/agy', await file.arrayBuffer(), { headers: { 'Content-Type': 'application/zip' } })
+      if (data?.logged_in === false) flash('There is no login in that zip. Use the sign-in link instead.', true)
+      else { cancel(); flash('Login saved') }
     } catch (err) {
       flash(errorText(err, 'Could not save the login'), true)
     }
@@ -1411,16 +1458,52 @@ function CliLoginRow({ provider, flash }) {
     try { await api.delete(`/credentials/${provider}`); flash('Login removed') } catch (err) { flash(errorText(err, 'Could not remove the login'), true) }
     setBusy(false); load()
   }
+  const preparing = login?.step === 'preparing'
   return (
-    <>
-      <Helper style={{ flex: 1, minWidth: 0 }}>{state == null ? 'Checking…' : (state.logged_in ? 'Logged in' : 'Not logged in')}</Helper>
-      {/* ui: keep — hidden native file input driven by the Pill below */}
-      <input ref={fileRef} type="file" accept={isCodex ? '.json,application/json' : '.zip,application/zip'}
-        style={{ display: 'none' }} onChange={(e) => upload(e.target.files?.[0])} aria-label={isCodex ? 'Codex auth.json file' : 'Antigravity login zip'} />
-      <Pill size="sm" disabled={busy} onClick={busy ? undefined : () => fileRef.current?.click()}
-        ariaLabel={isCodex ? 'Upload auth.json' : 'Upload the .gemini zip'}>{state?.logged_in ? 'Replace' : (isCodex ? 'Upload auth.json' : 'Upload .zip')}</Pill>
-      {state?.logged_in && <Pill size="sm" disabled={busy} onClick={busy ? undefined : remove} ariaLabel="Remove the login">Remove</Pill>}
-    </>
+    <div style={{ flex: 1, minWidth: 0, display: 'grid', gap: 8 }}>
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <Helper style={{ flex: 1, minWidth: 90 }}>{state == null ? 'Checking…' : (state.logged_in ? 'Signed in' : 'Not signed in')}</Helper>
+        <Pill size="sm" disabled={busy || preparing} onClick={busy || preparing ? undefined : start}>
+          {preparing && <Spinner />}{preparing ? 'Preparing…' : login ? 'Get a new link' : 'Get sign-in link'}
+        </Pill>
+        {login && <Link onClick={cancel}>Cancel</Link>}
+        {provider !== 'claude' && state?.logged_in && !login && <Pill size="sm" disabled={busy} onClick={busy ? undefined : remove} ariaLabel="Remove the login">Remove</Pill>}
+      </div>
+      {preparing && <Helper>The first time, this downloads the provider’s container. It can take a few minutes.</Helper>}
+      {login?.step === 'link' && (
+        <>
+          <Helper>
+            1. <Link href={login.url} target="_blank" rel="noopener noreferrer">Open the sign-in page</Link>
+            {isCodex ? <> and enter the code <Mono style={{ userSelect: 'all' }}>{login.user_code}</Mono>.</> : ' and sign in.'}
+          </Helper>
+          <Helper>{isCodex ? '2. When the page says you are signed in, press the button.' : '2. Copy the code that page shows and paste it here.'} The link works for 10 minutes.</Helper>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {!isCodex && <Input value={code} onChange={setCode} ariaLabel="Sign-in code" placeholder="Paste the code" autoComplete="off" spellCheck={false}
+              mono style={{ flex: '0 1 340px', minWidth: 0 }} onKeyDown={(e) => { if (e.key === 'Enter' && !busy) finish() }} />}
+            <Pill size="sm" disabled={busy} onClick={busy ? undefined : finish} ariaLabel="Finish the sign-in">{busy && <Spinner />}{busy ? 'Checking…' : isCodex ? 'I am signed in' : 'Sign in'}</Pill>
+          </div>
+        </>
+      )}
+      {error && <div role="alert"><Helper style={{ color: 'var(--warn)' }}>{error}</Helper></div>}
+      {provider !== 'claude' && !login && (
+        <Link onClick={() => setFiles((v) => !v)} style={{ justifySelf: 'start' }}>{files ? 'Hide the file upload' : 'Use a file instead'}</Link>
+      )}
+      {files && !login && (
+        <>
+          <Helper size="xs" style={{ textWrap: 'pretty' }}>
+            {isCodex ? 'Run codex login on your own computer, then upload the file ~/.codex/auth.json.'
+              : <>The zip is the folder .gemini/antigravity-cli from a computer where agy is signed in. It works only from a computer without a
+                system keyring, such as a server. On a Mac or a Linux desktop the login is in the keyring, not in the folder, so use the sign-in link. Command:{' '}
+                <Mono style={{ userSelect: 'all', overflowWrap: 'anywhere' }}>{CLI_ZIP}</Mono></>}
+          </Helper>
+          {/* ui: keep — hidden native file input driven by the Pill below */}
+          <input ref={fileRef} type="file" accept={isCodex ? '.json,application/json' : '.zip,application/zip'}
+            style={{ display: 'none' }} onChange={(e) => upload(e.target.files?.[0])} aria-label={isCodex ? 'Codex auth.json file' : 'Antigravity login zip'} />
+          <Pill size="sm" disabled={busy} onClick={busy ? undefined : () => fileRef.current?.click()} style={{ justifySelf: 'start' }}>
+            {isCodex ? 'Upload auth.json' : 'Upload .zip'}</Pill>
+        </>
+      )}
+    </div>
   )
 }
 

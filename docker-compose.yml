@@ -91,6 +91,8 @@ services:
       JN_RUNNER_IMAGE_PREFIX: ${JN_RUNNER_IMAGE_PREFIX:-ghcr.io/vesaias/jobnavigator}
       JN_RUNNER_MEMORY_MB: ${JN_RUNNER_MEMORY_MB:-0}
       JN_RUNNER_IDLE_MINUTES: ${JN_RUNNER_IDLE_MINUTES:-10}
+      # always = look for newer runner images by itself (published images only; it replaces local builds)
+      JN_RUNNER_PULL_POLICY: ${JN_RUNNER_PULL_POLICY:-missing}
     volumes:
       # Only this restricted controller receives the Docker socket.
       - /var/run/docker.sock:/var/run/docker.sock
