@@ -63,14 +63,27 @@ def get_persona(db: Session = Depends(get_db)):
     return _to_dict(_account_persona(db))
 
 
+def _merged(old, new: dict) -> dict:
+    """`old` with the keys of `new` set, inside nested objects too; every other key stays."""
+    out = dict(old) if isinstance(old, dict) else {}
+    for key, value in new.items():
+        out[key] = _merged(out.get(key), value) if isinstance(value, dict) else value
+    return out
+
+
 @router.patch("")
-def update_persona(updates: dict, db: Session = Depends(get_db)):
+def update_persona(updates: dict, merge: bool = False, db: Session = Depends(get_db)):
     """Replace one or more node values atomically; callers must send the complete intended value of each node they update, except `resume_content`, which is merged by top-level key so sections the sender does not know about are kept. Unknown top-level keys → 400.
 
-    For `resume_content`: a key left out of the body keeps its stored value; send `[]`, `{}`, `""` or null for a key to clear it."""
+    For `resume_content`: a key left out of the body keeps its stored value; send `[]`, `{}`, `""` or null for a key to clear it.
+
+    With `merge=true` every node sent must be an object and is merged key by key: what the body does not name stays (the connector's update_profile)."""
     unknown = set(updates.keys()) - _NODES
     if unknown:
         raise HTTPException(status_code=400, detail=f"Unknown persona node(s): {sorted(unknown)}")
+
+    if merge and not all(isinstance(v, dict) for v in updates.values()):
+        raise HTTPException(status_code=422, detail="With merge each node must be an object")
 
     p = _account_persona(db)
 
@@ -81,6 +94,8 @@ def update_persona(updates: dict, db: Session = Depends(get_db)):
             # Keys the sender did not mention (certifications, or whatever a later import adds) survive:
             # the Profile page only edits the sections it knows, so its save must not drop the rest.
             v = {**p.resume_content, **v}
+        if merge:
+            v = _merged(getattr(p, k), v)
         setattr(p, k, v)
         # JSON columns compare by value, so an order-only change (e.g. reordering
         # resume_content.skills) produces no UPDATE unless the node is flagged explicitly.

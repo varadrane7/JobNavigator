@@ -36,6 +36,7 @@ from backend.api.routes_gmail import router as gmail_router
 from backend.api.routes_hiring_posts import router as hiring_posts_router
 from backend.api.routes_generate_batch import router as generate_batch_router
 from backend.api.routes_scrape_workers import router as scrape_workers_router
+from backend.api.routes_setup import router as setup_router
 from backend.scraper._shared.link_kinds import job_link
 
 logging.basicConfig(level=logging.INFO)
@@ -915,6 +916,7 @@ app.include_router(connector_router)
 app.include_router(connector_oauth_router)
 app.include_router(generate_batch_router, prefix="/api")
 app.include_router(scrape_workers_router, prefix="/api")
+app.include_router(setup_router, prefix="/api")
 
 # MCP server (read tools) for MCP clients; behind the same auth middleware as the API.
 try:
@@ -2071,9 +2073,22 @@ def get_scrape_log(
     limit: Annotated[int, Query(ge=0, le=1000)] = 50,
     errors_only: bool = False,
     warnings_only: bool = False,
+    source: str = None,
+    failed_only: bool = False,
 ):
-    """Raw scrape run history with per-search/company details, including per-board `source_breakdown`; optionally filtered to errored or 0-result (warning) runs."""
-    from backend.models.db import ScrapeLog
+    """Raw scrape run history with per-search/company details, including per-board `source_breakdown`; optionally filtered to errored or 0-result (warning) runs. `source` keeps runs of a source or board whose name contains it; `failed_only` keeps runs that failed whole or on one board (of `source`, when given). Both look at the newest 2000 runs."""
+    from backend.models.db import Company, ScrapeLog, Search
+    from backend.scraper.orchestrator import source_errors
+    wanted = (source or "").strip().lower()
+
+    def _kept(log) -> bool:
+        boards = log.source_breakdown if isinstance(log.source_breakdown, dict) else {}
+        whole = wanted in (log.source or "").lower()
+        if failed_only:
+            return bool((whole and log.error)
+                        or any(whole or wanted in key.lower() for key, _err in source_errors(boards)))
+        return whole or any(wanted in str(key).lower() for key in boards)
+
     db = SessionLocal()
     try:
         q = db.query(ScrapeLog)
@@ -2081,12 +2096,21 @@ def get_scrape_log(
             q = q.filter(ScrapeLog.error != None)
         elif warnings_only:
             q = q.filter(ScrapeLog.is_warning == True)
-        logs = q.order_by(ScrapeLog.ran_at.desc()).limit(limit).all()
+        q = q.order_by(ScrapeLog.ran_at.desc())
+        if wanted or failed_only:
+            # the boards of a run are JSON, so they are matched here and not in SQL
+            logs = [log for log in q.limit(2000).all() if _kept(log)][:limit]
+        else:
+            logs = q.limit(limit).all()
+        names = {}
+        for model, ids in ((Search, {log.search_id for log in logs}), (Company, {log.company_id for log in logs})):
+            names.update(db.query(model.id, model.name).filter(model.id.in_(ids - {None})).all())
         return [
             {
                 "id": str(log.id),
                 "search_id": str(log.search_id) if log.search_id else None,
                 "company_id": str(log.company_id) if log.company_id else None,
+                "name": names.get(log.search_id or log.company_id),
                 "source": log.source,
                 "jobs_found": log.jobs_found,
                 "new_jobs": log.new_jobs,

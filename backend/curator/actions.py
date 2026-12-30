@@ -50,8 +50,8 @@ FOLLOW_UP_WINDOWS = ((1, 5, 7), (2, 14, 16))
 # Who to look for, in the owner's priority order (the queue's find list, connector/queues.FIND_ORDER, gives each
 # its LinkedIn search URL): the recruiter first, hiring managers only when they posted (cold messages to them rarely get replies).
 OUTREACH_TEXT = ("Find at most 3 people for this application, in the order of its find list, and stop once you have "
-                 "them: 1) the recruiter for the role (skip agency recruiters with no named role), 2) alumni of Varad's "
-                 "schools at the company (up to 2), 3) people who worked at his past employers, 4) the hiring "
+                 "them: 1) the recruiter for the role (skip agency recruiters with no named role), 2) alumni of the user's "
+                 "schools at the company (up to 2), 3) people who worked at the user's past employers, 4) the hiring "
                  "manager only if they posted about this role. Each find "
                  "entry has a ready LinkedIn search URL. Log each person with add_lead (job_id, audience, agent muse) "
                  "and send the stage-1 note (sequence.hook), then complete_task with their lead ids.")
@@ -395,7 +395,7 @@ def create_ask(db, data: dict) -> ActionItem:
         twin = _same_email(db, draft, job.id if job is not None else None, post.id if post is not None else None,
                            thread.id if thread is not None else None)
         if twin is not None:
-            raise ActionError(f"an email to {', '.join(twin.draft['to'])} about this already waits for Varad: "
+            raise ActionError(f"an email to {', '.join(twin.draft['to'])} about this already waits for the user: "
                               f"ask {twin.id}. Change it with update_draft")
         draft = {**draft, **(data.get("draft_extra") or {})}
     item = ActionItem(owner=VARAD, kind=kind, status="open", text=text, lead_id=lead_id,

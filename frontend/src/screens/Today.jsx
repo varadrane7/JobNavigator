@@ -43,6 +43,23 @@ function ApplyList({ plan, onApplied, onSkip, onTailor, onMore }) {
   )
 }
 
+// A new account's first steps (GET /setup-status, the same state as the connector's setup_status op).
+// Only what the app cannot work without; the card is gone once those are done.
+function SetupCard({ onOpen }) {
+  const { data } = useLoad('/setup-status', null, '')
+  const open = listOf(data).filter((i) => i.required && !i.done)
+  if (!open.length) return null
+  return (
+    <Card style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 6, padding: '12px 14px' }}>
+      <Heading strong={600} size={16}>Finish setup</Heading>
+      {open.map((i) => (
+        <Helper key={i.id}><Link onClick={() => onOpen(i.path)}>{i.label}</Link> · {i.next}</Helper>
+      ))}
+      <Helper size="xs">Your own AI agent can add searches, companies and your profile: <Link onClick={() => onOpen('/settings#advanced')}>connect it in Settings</Link>.</Helper>
+    </Card>
+  )
+}
+
 const APPROVAL_GROUPS = [['emails', 'Emails'], ['people', 'People'], ['other', 'Other']]
 
 // The history's count names are matched loosely: any of these spellings adds up.
@@ -124,6 +141,7 @@ export default function Today() {
       </HeaderRow>
 
       <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '16px clamp(12px, 4vw, 30px) 40px', display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start', alignContent: 'flex-start' }}>
+        <SetupCard onOpen={navigate} />
         {history.data && (
           <Helper size="xs" style={{ width: '100%' }}>
             Today so far: {soFar(history.data)} · <Link onClick={() => navigate('/people')}>People</Link> · <Link onClick={() => navigate('/emails')}>Emails</Link>

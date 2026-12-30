@@ -1214,7 +1214,7 @@ TOOLS: tuple[Tool, ...] = (
          "once and then reused. Give resume (id or name) for a résumé's own link, or job_id for the résumé that job "
          "should get (its tailored copy if there is one, else the base résumé of its lane); purpose says who it is "
          "for (a company, 'LinkedIn featured'). Use it in emails and messages instead of attaching a file. Each "
-         "open is counted and Varad gets a Telegram line the first time a new visitor opens it.",
+         "open is counted and the user gets a Telegram line the first time a new visitor opens it.",
          _schema({"resume": {"type": "string", "description": "Résumé id or name"},
                   "job_id": {"type": "string", "description": "A job's id or number"},
                   "purpose": {"type": "string", "maxLength": 200}}),
@@ -1306,15 +1306,15 @@ TOOLS: tuple[Tool, ...] = (
                   "next": {"type": "string"},
                   "next_date": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"}},
                  ["application_id"]), update_application, write=True, title="Update an application"),
-    Tool("ask_varad", "Ask Varad to do something only he can do, and push it to his Telegram at once with Done and "
+    Tool("ask_varad", "Ask the user to do something only they can do, and push it to their Telegram at once with Done and "
          "Snooze buttons: kind send_resume (send a résumé to someone on LinkedIn), send_email (an email, with "
-         "attachments), reply_decision (a reply needs his decision), apply (apply to this job now: needs job_id; his Applied "
+         "attachments), reply_decision (a reply needs their decision), apply (apply to this job now: needs job_id; their Applied "
          "or Skip tap updates the job), other. text says exactly what to do and why. "
          "Give lead_id or job_id when it is about one, resume (the résumé's name) and attachments (file names) when "
          "files are involved, link (the LinkedIn thread or profile), and agent (your name). Never send files yourself. "
          "For an email prefer draft_email. send_email needs a ready draft: {to, cc, subject, body (plain text), attachments (résumé ids "
-         "from list_resumes: the tailored copy or a base)}; Varad reviews it and sends it from the app with one "
-         "confirmed tap (the PDF goes out as <Name>_Resume_<Company>.pdf). Nothing is sent without him.",
+         "from list_resumes: the tailored copy or a base)}; the user reviews it and sends it from the app with one "
+         "confirmed tap (the PDF goes out as <Name>_Resume_<Company>.pdf). Nothing is sent without them.",
          _schema({"kind": {"type": "string", "enum": ["send_resume", "send_email", "reply_decision", "apply", "other"]},
                   "text": {"type": "string", "maxLength": 2000}, "lead_id": {"type": "string"},
                   "job_id": {"type": "string", "description": "A job's id or number"},
@@ -1331,13 +1331,13 @@ TOOLS: tuple[Tool, ...] = (
                                                            "description": "Résumé ids to attach as PDF"}},
                             "required": ["subject", "body"], "additionalProperties": False}},
                  ["kind", "text"]),
-         ask_varad, write=True, title="Ask Varad"),
-    Tool("list_asks", "Asks waiting for Varad (open by default; status done, snoozed or all for others): email drafts to "
+         ask_varad, write=True, title="Ask the user"),
+    Tool("list_asks", "Asks waiting for the user (open by default; status done, snoozed or all for others): email drafts to "
          "send, résumés to send, decisions, and the interview asks the app raises.",
          _schema({"status": {"type": "string", "enum": ["open", "snoozed", "done", "all"]}, "limit": _LIMIT}),
          list_asks, title="List asks"),
     Tool("resolve_ask", "Close an ask (action done) or put it off (action snooze, days 1-30, default 1); note says "
-         "what happened. Only when Varad really did it or asked you to snooze it. done on an apply ask only closes it: the job is not "
+         "what happened. Only when the user really did it or asked you to snooze it. done on an apply ask only closes it: the job is not "
          "marked applied.",
          _schema({"ask_id": {"type": "string"}, "action": {"type": "string", "enum": ["done", "snooze"]},
                   "days": {"type": "integer", "minimum": 1, "maximum": 30}, "note": {"type": "string"}, "agent": _AGENT},
@@ -1346,7 +1346,7 @@ TOOLS: tuple[Tool, ...] = (
          "LinkedIn searches for fresh hiring posts, new leads to contact (hiring-post leads first), follow-ups and DMs "
          "due, referral asks due, outreach tasks (one per application, with the people searches to run), "
          "company_follow_ups (applications with no reply, with the people already known there), suspects to verify, "
-         "handoffs and the asks still open with Varad; totals count everything. guide=true adds the instruction "
+         "handoffs and the asks still open with the user; totals count everything. guide=true adds the instruction "
          "texts (the outreach stages, who to look for, the hiring-post play).",
          _schema({"limit": _LIMIT, "guide": {"type": "boolean", "description": "Include the instruction texts"}}),
          muse_queue, title="Muse's queue"),
@@ -1373,7 +1373,7 @@ TOOLS: tuple[Tool, ...] = (
     Tool("update_hiring_post", "Change a hiring post: status (new, emailed after the user really wrote to the "
          "poster, skipped), summary, email, likes, or any other field. A blank clears a field.",
          _POST_UPDATE_SCHEMA, update_hiring_post, write=True, title="Update a hiring post"),
-    Tool("list_stories", "Varad's STAR story bank (he writes the stories; never write one for him), newest first, as "
+    Tool("list_stories", "The user's STAR story bank (they write the stories; never write one for them), newest first, as "
          "short rows: title, themes, linked point-bank ids, complete (situation, task, action and result all "
          "filled). Filter by theme or point_id. Also the behavioral themes with no complete story yet and how many "
          "bank points no story links (story_gaps lists them).",
@@ -1382,10 +1382,10 @@ TOOLS: tuple[Tool, ...] = (
          list_stories, title="List STAR stories"),
     Tool("get_story", "One STAR story in full: situation, task, action, result, learning, themes and the point-bank "
          "points it backs.", _schema({"story_id": {"type": "string"}}, ["story_id"]), get_story, title="STAR story"),
-    Tool("upsert_story", "Save a STAR story Varad wrote or dictated, in his words: leave story_id out to add one "
+    Tool("upsert_story", "Save a STAR story the user wrote or dictated, in their words: leave story_id out to add one "
          "(title required), or give story_id to change only the fields sent (an empty text clears that field; "
          "themes and point_ids replace the lists). Other stories are never touched and nothing is deleted. Never "
-         "invent or embellish facts: anything not from Varad stays out. themes: "
+         "invent or embellish facts: anything not from the user stays out. themes: "
          + ", ".join(_STORY_THEMES) + "; point_ids: ids from the point bank (story_gaps lists them).",
          _schema({"story_id": {"type": "string"}, "title": {"type": "string", "maxLength": 120},
                   **{k: {"type": "string", "maxLength": 2000} for k in ("situation", "task", "action", "result",
@@ -1395,14 +1395,14 @@ TOOLS: tuple[Tool, ...] = (
          upsert_story, write=True, title="Save a STAR story"),
     Tool("story_gaps", "What the STAR story bank still lacks: the common behavioral themes with no complete story "
          "(and those only a draft covers), and the point-bank points (id, role or project) that no story backs. "
-         "Use it to suggest which story Varad should write next.", _schema({}), story_gaps,
+         "Use it to suggest which story the user should write next.", _schema({}), story_gaps,
          title="STAR story gaps"),
     Tool("duet_queue", "Duet's work queue (email and scheduling): the threads that need a reply, waiting threads "
          "past their date, sent emails due a follow-up, interviews in the next 14 days and whether they have prep, "
-         "email drafts waiting for Varad's Send, handoffs from Muse and Duet's latest check-in note.",
+         "email drafts waiting for the user's Send, handoffs from Muse and Duet's latest check-in note.",
          _schema({"limit": _LIMIT}), duet_queue, title="Duet's queue"),
-    Tool("draft_email", "Draft an email for Varad to send: it becomes an ask he sends with one tap (Today, Emails or "
-         "Telegram); nothing is sent by this call. to, subject and body (plain text); why is one line for him. Name "
+    Tool("draft_email", "Draft an email for the user to send: it becomes an ask they send with one tap (Today, Emails or "
+         "Telegram); nothing is sent by this call. to, subject and body (plain text); why is one line for them. Name "
          "what it is about: lead_id, job_id or post_id (a hiring post). thread_id (from list_emails) or reply_to_ask "
          "(an email already sent from the app) makes it a reply in that thread: to and subject may then be left out. "
          "Put {resume_link} in the body for a link to the right résumé: the job's tailored copy, or the one made for "
@@ -1420,7 +1420,7 @@ TOOLS: tuple[Tool, ...] = (
                   "attach_resume": {"type": "boolean"},
                   "why": {"type": "string", "maxLength": 2000}, "agent": _AGENT}, ["body"]),
          draft_email, write=True, title="Draft an email"),
-    Tool("update_draft", "Change an email draft that Varad has not sent yet: only the fields given (to, cc, subject, "
+    Tool("update_draft", "Change an email draft that the user has not sent yet: only the fields given (to, cc, subject, "
          "body) are replaced.",
          _schema({"ask_id": {"type": "string"}, "to": {"type": "array", "items": {"type": "string"}},
                   "cc": {"type": "array", "items": {"type": "string"}},

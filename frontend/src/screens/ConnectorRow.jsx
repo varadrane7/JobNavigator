@@ -43,14 +43,14 @@ export default function ConnectorRow({ flash }) {
         <Pill onClick={() => copy(info.url, 'Address')} ariaLabel="Copy the connector address">Copy address</Pill>
         <Pill onClick={() => make('read')} ariaLabel="Make a read-only connector token">
           {busy === 'read' ? 'Making…' : 'Read token'}</Pill>
-        <Pill onClick={() => make('write')} ariaLabel="Make a connector token that can also update leads and applications">
+        <Pill onClick={() => make('write')} ariaLabel="Make a connector token that can also make changes">
           {busy === 'write' ? 'Making…' : 'Read + update token'}</Pill>
         <Pill onClick={revoke} ariaLabel="Disconnect every connected app and token">
           {busy === 'revoke' ? 'Disconnecting…' : 'Disconnect all'}</Pill>
       </div>
       {made && (
         <>
-          <Helper>Shown once. {made.scope === 'write' ? 'Reads, and updates leads and applications.' : 'Read-only.'} Valid for a year.</Helper>
+          <Helper>Shown once. {made.scope === 'write' ? 'Reads and makes changes.' : 'Read-only.'} Valid for a year.</Helper>
           <Mono style={CODE}>{made.token}</Mono>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <Pill onClick={() => copy(made.token, 'Token')} ariaLabel="Copy the connector token">Copy token</Pill>
