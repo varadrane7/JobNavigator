@@ -1,5 +1,5 @@
-"""Fact-grounding rules that the code puts in the system prompt of every cover-letter
-call. The editable templates are per-account settings and seed_settings never
+"""Fact-grounding rules that the code puts in the system prompt of every cover-letter and
+tailor call. The editable templates are per-account settings and seed_settings never
 rewrites a stored one, so a rule that lives only in a template never reaches an existing
 install."""
 
@@ -18,3 +18,29 @@ COVER_LETTER_GROUNDING = (
     "- No work-authorization, visa or sponsorship statement.\n"
     "- Keep the body under 250 words."
 )
+
+TAILOR_GROUNDING = (
+    "Grounding rules for the summary, the skills and every bullet, suggested ones included (they "
+    "override any other instruction):\n"
+    "- Claim no tenure, years of experience or scope beyond the dates and facts of the "
+    "source resume.\n"
+    "- Never invent an employer, date, job title, tool or number. Every number comes from "
+    "the source resume, unchanged.\n"
+    "- Keep the facts of each bullet: its action, object, numbers and outcome. Change the "
+    "wording, not the meaning ('post-mortem action items' must not become "
+    "'failure-mode findings'). Naming the same work with the job's own term is wording "
+    "('identity checks' may become 'ID&V' when the job says ID&V).\n"
+    "- Add no tools, systems or domains that the source resume does not name.\n"
+    "- A suggested bullet states only work the source resume shows for that same role. With no "
+    "such work left to show, suggest nothing.\n"
+    "- If the job asks for something the resume lacks, leave it out."
+)
+
+
+def tailor_grounding(notes: bool) -> str:
+    """TAILOR_GROUNDING for one run. With tailor notes (routes_resumes._with_notes), a fact the
+    candidate wrote in them counts as much as one the resume states."""
+    if not notes:
+        return TAILOR_GROUNDING
+    return (TAILOR_GROUNDING.replace("the source resume", "the source resume or the candidate's notes")
+            .replace("the resume lacks", "neither the resume nor the notes show"))

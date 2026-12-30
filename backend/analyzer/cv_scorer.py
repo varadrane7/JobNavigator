@@ -899,13 +899,13 @@ async def _analyze_unscored_jobs(status: str, attempted: set):
         db.close()
 
 
-async def score_single_job(job_id: str, cv_ids: list = None, depth: str = "full"):
+async def score_single_job(job_id: str, cv_ids: list = None, depth: str = "full", gate: str = "scoring"):
     """Re-run CV analysis for a job, optionally against specific CV IDs.
 
     Sessions are opened and closed per phase: read → (live fetch) → LLM → write.
     No connection is held while the page fetch or the LLM call is awaited, so N
     queued scoring tasks cost N coroutines rather than N pooled connections.
-    Returns a one-line summary stored as JobRun.result_summary.
+    Returns a one-line summary stored as JobRun.result_summary. `gate` as in score_job_sync.
     """
     from types import SimpleNamespace
 
@@ -947,7 +947,7 @@ async def score_single_job(job_id: str, cv_ids: list = None, depth: str = "full"
         return "No job text to score"
 
     # ── Phase 2: LLM scoring (no DB connection held) ──
-    result = await score_job_sync(job_ref, cv_texts, db=None, depth=depth, preloaded_text=job_text)
+    result = await score_job_sync(job_ref, cv_texts, db=None, depth=depth, preloaded_text=job_text, gate=gate)
     if not result:
         return "Scoring failed"
 

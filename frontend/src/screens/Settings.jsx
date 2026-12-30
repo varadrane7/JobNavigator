@@ -71,12 +71,12 @@ const PROVIDER_KEY = { claude_api: 'anthropic_api_key', openai: 'openai_api_key'
 const keyHelp = (prov, member) => `Saved for ${PROVIDER_LABEL[prov] || prov}: every model slot on it uses this key.`
   + (member || !PROVIDER_KEY[prov] ? '' : ` Empty uses ${PROVIDER_KEY[prov].toUpperCase()} from .env.`)
 // Provider settings whose value 'claude_code' makes the Claude Code token row relevant.
-const CLAUDE_CODE_SLOTS = ['llm_provider', 'scoring_llm_provider', 'llm_fallback_provider',
+const CLAUDE_CODE_SLOTS = ['llm_provider', 'scoring_llm_provider', 'llm_fallback_provider', 'cv_tailor_llm_provider',
   'cover_letter_llm_provider', 'autofill_llm_provider', 'email_llm_provider']
-const SLOT_NAMES = { llm_provider: 'Primary', scoring_llm_provider: 'Scoring', llm_fallback_provider: 'Scoring fallback',
+const SLOT_NAMES = { llm_provider: 'Primary', scoring_llm_provider: 'Scoring', llm_fallback_provider: 'Scoring fallback', cv_tailor_llm_provider: 'Résumé rewriting',
   cover_letter_llm_provider: 'Cover letters', autofill_llm_provider: 'Autofill', email_llm_provider: 'Email classification' }
 // provider settings whose base_url field is llm_local_base_url — one shared setting, not per-section
-const LOCAL_PROVIDER_KEYS = ['llm_provider', 'llm_fallback_provider', 'scoring_llm_provider', 'cover_letter_llm_provider', 'autofill_llm_provider', 'email_llm_provider', 'curator_llm_provider', 'curator_fallback_llm_provider']
+const LOCAL_PROVIDER_KEYS = ['llm_provider', 'llm_fallback_provider', 'scoring_llm_provider', 'cv_tailor_llm_provider', 'cover_letter_llm_provider', 'autofill_llm_provider', 'email_llm_provider', 'curator_llm_provider', 'curator_fallback_llm_provider']
 
 // The value rows' fields are `Input` now (adornment slot and all), so the box
 // lives in ui.jsx with every other field. What is left here is the type these
@@ -371,7 +371,7 @@ export default function Settings() {
       setS(values); setMeta(metaMap || null); setEffective(eff || {}); setDefaults(d.data || {}); setEfforts(e.data?.efforts || {})
       // an override row starts open when it actually has a provider or an effort set
       const o = {}
-      for (const k of ['scoring_llm', 'llm_fallback', 'cover_letter_llm', 'autofill_llm', 'email_llm', 'curator_llm', 'curator_fallback_llm']) {
+      for (const k of ['scoring_llm', 'llm_fallback', 'cv_tailor_llm', 'cover_letter_llm', 'autofill_llm', 'email_llm', 'curator_llm', 'curator_fallback_llm']) {
         o[k] = !!((s.data || {})[`${k}_provider`] || (s.data || {})[`${k}_effort`])
       }
       setOvr(o)
@@ -597,6 +597,8 @@ export default function Settings() {
         LLM('Scoring', 'Model that scores new jobs against your résumés.', 'scoring_llm'),
         LLM('Scoring fallback', 'Retries scoring once on error or rate limit — scoring only.', 'llm_fallback',
           { info: 'Used only when the scoring call fails or is rate-limited. One retry, then the job stays unscored until the next run. Choose a cheap model from a different provider than the primary.' }),
+        LLM('Résumé rewriting', 'Model that rewrites a résumé for a job.', 'cv_tailor_llm',
+          { info: 'Used by “Rewrite with AI”. “Pick approved wordings” uses the Scoring model.' }),
         LLM('Cover letters', 'Model that drafts letters from résumé + posting + Persona.', 'cover_letter_llm'),
         LLM('Autofill', 'Model that answers application-form questions in the extension.', 'autofill_llm'),
         LLM('Email classification', 'Model that sorts Gmail replies into application events.', 'email_llm'),
@@ -617,10 +619,14 @@ export default function Settings() {
         E('Light output schema', 'JSON shape for Light runs.', 'scoring_output_light', { sub: 'CV_NAMES_HERE expands to your résumé names' }),
         E('Full output schema', 'JSON shape for Full runs.', 'scoring_output_full', { sub: 'CV_NAMES_HERE expands to your résumé names' }),
       ]],
-      ['tailoring', '', 'Résumé', '', [
+      ['tailoring', '', 'Résumé & tailoring', '', [
         SEL('Default résumé template', 'The template a new résumé starts with.', 'resume_template', resTplOpts, { w: '260px', dflt: 'last_selected',
-          info: 'Last selected: the template you last picked in the résumé editor (yours only, never another account’s). A template: every new résumé gets it. Applies to a blank or imported résumé; a copy of a résumé keeps that résumé’s template. Before any pick, the first template on the list.' }),
-        B('Max parallel cover letters', 'Cover letters generated at once; the rest wait their turn.', 'tailoring_max_concurrent', { mono: true, int: true, w: '135px' }),
+          info: 'Last selected: the template you last picked in the résumé editor (yours only, never another account’s). A template: every new résumé gets it. Applies to a blank or imported résumé and one rewritten from Persona; a copy of a résumé keeps that résumé’s template. Before any pick, the first template on the list.' }),
+        E('Résumé rewrite prompt', 'What “Rewrite with AI” asks the model to do. It may change wording, not facts.', 'cv_tailor_prompt', { sub: 'placeholders: {job_description} {resume_json}' }),
+        E('Persona rewrite prompt', 'Used when you rewrite from your Persona. Empty: the prompt above.', 'persona_tailor_prompt', { sub: 'placeholders: {job_description} {resume_json}' }),
+        SEL('Auto-score after a rewrite', 'Scores the new copy against its job when the rewrite ends.', 'tailor_auto_quick_score',
+          [['off', "Off — don't score"], ['light', 'Light — score only'], ['full', 'Full — score + keywords + report']], { w: '260px', dflt: 'light' }),
+        B('Max parallel rewrites', 'Résumé rewrites and cover letters made at once. The rest wait their turn.', 'tailoring_max_concurrent', { mono: true, int: true, w: '135px' }),
       ]],
       ['letters', '', 'Cover letters', '', [
         SEL('Default voice', 'The list comes from the voice presets below.', 'cover_letter_default_voice', voiceOpts, { w: '260px' }),

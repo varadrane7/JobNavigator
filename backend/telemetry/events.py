@@ -17,7 +17,7 @@ _SEARCH_SOURCES = {m.source for m in SEARCH_MODES.values()}   # ScrapeLog.source
 # Searches whose run reads several boards: each board is its own kind (None = any board key)
 _BOARD_SPLIT = {"jobspy": None, "creative": frozenset(CREATIVE_BOARDS)}
 _LLM_SLOTS = (("primary", "llm"), ("fallback", "llm_fallback"), ("scoring", "scoring_llm"),
-              ("letter", "cover_letter_llm"),
+              ("tailor", "cv_tailor_llm"), ("letter", "cover_letter_llm"),
               ("autofill", "autofill_llm"), ("email", "email_llm"))
 
 

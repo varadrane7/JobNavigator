@@ -39,7 +39,7 @@ INHERIT = "inherit"
 OWN = "own"
 POLICY_MODES = (INHERIT, OWN)
 
-_LLM_FEATURES = ("", "llm_fallback_", "scoring_", "cover_letter_", "autofill_", "email_")
+_LLM_FEATURES = ("", "llm_fallback_", "scoring_", "cv_tailor_", "cover_letter_", "autofill_", "email_")
 
 
 # One API key per provider (3.1): every model slot on a provider uses its key, so switching a
@@ -49,7 +49,7 @@ PROVIDER_KEY_SETTINGS = {"claude_api": "anthropic_api_key", "openai": "openai_ap
 # The per-slot keys they replace: migrated once (seed.migrate_llm_provider_keys), then neither
 # served nor writable nor read; the rows stay one release for a downgrade.
 LEGACY_LLM_KEY_SETTINGS = ("llm_api_key", "llm_fallback_api_key", "scoring_llm_api_key",
-                           "cover_letter_llm_api_key",
+                           "cv_tailor_llm_api_key", "cover_letter_llm_api_key",
                            "autofill_llm_api_key", "email_llm_api_key")
 
 
@@ -83,7 +83,8 @@ _SECTIONS = [
     # Process-wide semaphores: one value for the install.
     ("limits", "Parallel limits", OWNER_ONLY, INHERIT, ["scoring", "tailoring", "scheduler"], [
         "scoring_max_concurrent", "tailoring_max_concurrent", "scrape_max_concurrent"]),
-    ("tailoring", "Résumé", POLICY, INHERIT, ["tailoring"], ["resume_template"]),
+    ("tailoring", "Résumé & tailoring", POLICY, INHERIT, ["tailoring"], [
+        "cv_tailor_prompt", "persona_tailor_prompt", "tailor_auto_quick_score", "resume_template"]),
     ("letters", "Cover letters", POLICY, INHERIT, ["letters"], [
         "cover_letter_default_voice", "cover_letter_voice_presets", "cover_letter_prompt",
         "cover_letter_template"]),

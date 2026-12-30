@@ -745,8 +745,9 @@ def launch_background(
     func_kwargs: Optional[dict] = None,
     target_job_id: Optional[uuid.UUID] = None,
     company_id: Optional[str] = None,
+    gate: Optional[str] = None,
 ) -> str:
-    """Launch a coroutine as a background asyncio.Task with tracking; returns run_id immediately, raising JobAlreadyRunningError if the current account already runs it."""
+    """Launch a coroutine as a background asyncio.Task with tracking; returns run_id immediately, raising JobAlreadyRunningError if the current account already runs it. `gate` names another limiter than the job type's own."""
     account = _run_account(job_type)
     key = _make_key(job_type, scope_key, account)
     all_accounts = job_type in ALL_ACCOUNT_JOB_TYPES
@@ -791,7 +792,7 @@ def launch_background(
             _current_run.set(running_job)
             # The gate is taken here, before the worker runs, so a queued task
             # holds nothing but itself — no DB connection, no LLM slot.
-            async with _gated(limiter_for_job_type(job_type), running_job):
+            async with _gated(get_limiter(gate) if gate else limiter_for_job_type(job_type), running_job):
                 result = await coro_func(*(func_args or ()), **(func_kwargs or {}))
             # A coroutine that returns a string is describing what it did.
             summary = result.strip() if isinstance(result, str) and result.strip() else None

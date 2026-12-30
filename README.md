@@ -1,6 +1,6 @@
 # JobNavigator
 
-A personal job-search data platform. It collects postings from many boards, removes duplicates, scores each one against your résumé with an LLM, checks keyword coverage with plain code, tailors a résumé by picking from wording you already approved, tracks referrals and outreach, and sends a daily plan to Telegram. An OAuth-secured MCP server lets AI agents read and update the same data.
+A personal job-search data platform. It collects postings from many boards, removes duplicates, scores each one against your résumé with an LLM, checks keyword coverage with plain code, tailors a résumé by picking from wording you already approved or by an AI rewrite you review, tracks referrals and outreach, and sends a daily plan to Telegram. An OAuth-secured MCP server lets AI agents read and update the same data.
 
 Stack: FastAPI, PostgreSQL 16, React, Docker Compose. Python 3.12.
 
@@ -62,7 +62,7 @@ Compose services: `db`, `backend` (API, scheduler and MCP in one process), `fron
 - **Multi-account isolation.** Two SQLAlchemy session listeners add an `account_id` filter to every ORM query and stamp it on every insert (`backend/accounts/scoping.py`). In strict mode (used by tests) a query with no account context raises instead of falling back, and a test forbids bulk-insert paths that would skip the listeners.
 - **Budgeted LinkedIn sessions.** Every LinkedIn caller goes through one budget (`backend/curator/li_budget.py`): a daily page count per signed-in session kept in Postgres, reserved with one atomic `INSERT ... ON CONFLICT ... WHERE n < cap`, a cooldown after a 429 or login wall, and fail-closed behaviour when the count cannot be recorded.
 - **Proxy rotation.** The LinkedIn scraper takes a proxy list (HTTP or SOCKS5) and, on a 429 or proxy failure, retries on a reshuffled list.
-- **Pick-only guard.** The tailoring prompt only allows ids from the approved bank. `verify_pick_only` then checks that every bullet and summary sentence in the result exists word for word in the bank or the base résumé, so the model cannot add a claim.
+- **Pick-only guard.** The pick-only tailoring prompt only allows ids from the approved bank. `verify_pick_only` then checks that every bullet and summary sentence in the result exists word for word in the bank or the base résumé, so the model cannot add a claim.
 - **Deterministic coverage.** `backend/analyzer/ats_check.py` scores keyword coverage without an LLM, shrinks the score toward a prior on short postings, and is stamped with a hash of the bank so stale results are recomputed.
 - **OAuth for agents.** `backend/connector/oauth.py` implements an OAuth 2.1 authorization server with dynamic client registration and protected-resource metadata, so a hosted MCP client can sign in. Each MCP tool call goes through the same auth middleware as a REST call, with the caller's own account scope.
 - **Tests.** 321 backend test files (about 4,150 test functions) and 38 frontend test files (about 400 cases), up from 277 and 35 files upstream. Run one file at a time: `docker exec -w /app <backend container> python -m pytest backend/tests/<file> -q`, and `cd frontend && npx vitest run <file>`.

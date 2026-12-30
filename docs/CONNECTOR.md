@@ -51,7 +51,7 @@ install password and account token of [MCP.md](MCP.md#authentication). A token i
 | `muse_queue`, `duet_queue` | The work queues of the two agents: LinkedIn and outreach; email and scheduling |
 | `list_emails`, `history`, `list_quarantine` | Tracked email threads; what was done each day; flagged profiles |
 | `draft_email`, `update_draft`, `log_email` | Only with **update** access: draft an email for the user to send, change it, track a mailbox thread |
-| `tailor_resume` | Only with **update** access: a résumé for a job, a hiring post or a pasted job description |
+| `tailor_resume` | Only with **update** access: a résumé for a job, a hiring post or a pasted job description. `mode` is `pick` (default: approved wordings only) or `rewrite` (the model rewords the résumé; the user reviews it) |
 | `quarantine` | Only with **update** access: flag a consultancy or résumé-marketing profile |
 | `handoff`, `complete_task` | Only with **update** access: pass work to the other agent, close a task of a queue |
 | `email_candidates` | Likely work emails for one person: the company's email domain (given, else learned from emails stored on leads and hiring posts, else the stored company format, else the company's own career links, never an ATS or job-board host), its address patterns learned from those stored emails (`first.last`, `flast`, ...) with example counts, whether the domain has MX records, ranked candidates (learned patterns first, then common defaults) and free ways to confirm one. A candidate whose basis is a common default is a guess: raise the `send_email` ask with it labelled so |

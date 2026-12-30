@@ -34,7 +34,7 @@ function ApplyList({ plan, onApplied, onSkip, onTailor, onMore }) {
           {j.older && <Tag tone="neutral" title="Posted 2-7 days ago: filling the list when too few fresh jobs are left">older</Tag>}
           {j.score != null && <Tag tone={scoreTone(j.score)} title="Best résumé fit">{Math.round(j.score)}</Tag>}
           <Tag tone={j.h1b_verdict === 'likely' ? 'good' : j.h1b_verdict === 'unlikely' ? 'warn' : 'neutral'} title="Sponsor record (H-1B data)">{j.sponsor}</Tag>
-          <Button size="xs" variant="ai" onClick={() => onTailor(j)} title="Pick-only tailoring from the point bank">Tailor</Button>
+          <Button size="xs" variant="ai" onClick={() => onTailor(j)} title="Tailor a résumé for this job">Tailor</Button>
           <Button size="xs" variant="primary" onClick={() => onApplied(j)}>Applied</Button>
           <Button size="xs" variant="ghost" onClick={() => onSkip(j)}>Skip</Button>
         </Card>

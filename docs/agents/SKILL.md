@@ -74,4 +74,4 @@ A recruiter wrote. Record the thread, draft the reply in it, and pass the Linked
 ]}
 ```
 
-For a hiring post, give `draft_email` the `post_id` and put `{resume_link}` in the body: the app fills in the résumé made for that post. `tailor_resume` may answer a `run_id`; poll it with `get_run`, a few seconds apart.
+For a hiring post, give `draft_email` the `post_id` and put `{resume_link}` in the body: the app fills in the résumé made for that post. `tailor_resume` picks approved wordings unless you pass `mode: "rewrite"`, which makes a copy the user must review first. It may answer a `run_id`; poll it with `get_run`, a few seconds apart.

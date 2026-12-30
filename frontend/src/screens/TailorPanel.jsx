@@ -2,11 +2,15 @@ import React, { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import api from '../api'
 import { downloadName } from '../download'
-import { Button, FooterRow, HeaderRow, Heading, Helper, Label, Link, ModalPanel, Spinner, Tag } from '../ui'
+import { fetchRunOutcome, runFailed, runFailureReason } from '../hooks'
+import { track } from '../telemetry'
+import { Button, ChoiceCard, FooterRow, HeaderRow, Heading, Helper, Input, Label, Link, ModalPanel, Spinner, Tag, Textarea } from '../ui'
 
-// Pick-only tailoring (POST /resumes/pick-tailor): the model only picks approved wordings from the
-// persona's point bank; this panel picks the base résumé (default: the job's lane, as the morning plan
-// sees it), runs it, and shows the coverage report with links to the tailored copy and its PDF.
+// Two ways to tailor. "Rewrite with AI" (POST /resumes/tailor) has the model reword the résumé from the job
+// description; its changes are reviewed in the editor. Pick-only tailoring (POST /resumes/pick-tailor): the model
+// only picks approved wordings from the persona's point bank, with a coverage report.
+// This panel picks the base résumé (default: the job's lane, as the morning plan sees it), runs it, and links to
+// the tailored copy and its PDF. Without a `job` it asks for a pasted job description (opened from a base résumé).
 
 const LANE_LABEL = { 'Full-stack/AI': 'Full-stack & AI', 'Fintech/Banks': 'Fintech & Banks', Backend: 'Backend' }
 
@@ -27,8 +31,20 @@ function Terms({ title, items, tone }) {
   )
 }
 
-export default function TailorPanel({ job, onClose, onDone, pushToast }) {
+const MODES = [
+  ['ai', '✦ Rewrite with AI', 'Rewords your résumé from the job description. You review each change.'],
+  ['pick', 'Pick approved wordings', 'Uses only wordings you approved before. No new text.'],
+]
+const POLL_MS = 3000
+const errorText = (e, fallback) => (typeof e?.response?.data?.detail === 'string' ? e.response.data.detail : fallback)
+
+export default function TailorPanel({ job = null, baseId = null, onClose, onDone, onStarted, pushToast, escape = false }) {
   const navigate = useNavigate()
+  const [mode, setMode] = useState('ai')
+  const [notes, setNotes] = useState('')
+  const [jd, setJd] = useState('')         // the pasted job description (no job)
+  const [label, setLabel] = useState('')   // what the copy is named after (no job)
+  const [runId, setRunId] = useState(null) // the background run being waited for
   const [info, setInfo] = useState(null)
   const [base, setBase] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -37,21 +53,70 @@ export default function TailorPanel({ job, onClose, onDone, pushToast }) {
 
   useEffect(() => {
     let live = true
-    api.get('/resumes/pick-tailor/suggest', { params: { job_id: job.id } })
-      .then(({ data }) => { if (!live) return; setInfo(data); setBase(data.default_base_id || data.bases?.[0]?.id || null) })
+    api.get('/resumes/pick-tailor/suggest', { params: job ? { job_id: job.id } : {} })
+      .then(({ data }) => { if (!live) return; setInfo(data); setBase(baseId || data.default_base_id || data.bases?.[0]?.id || null) })
       .catch((e) => live && setError(e?.response?.data?.detail || 'Could not load base résumés'))
     return () => { live = false }
-  }, [job.id])
+  }, [job?.id, baseId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const finish = (data) => { setResult(data); setRunId(null); setBusy(false); onDone?.(data) }
+  const fail = (msg) => { setError(msg); setRunId(null); setBusy(false) }
+  // a copy made in the background: read it, with the coverage report a pick-only one stores
+  const openCopy = async (id) => {
+    const { data } = await api.get(`/resumes/${id}`)
+    finish({ ...data, report: data.json_data?._tailor_report })
+  }
+
+  useEffect(() => {
+    if (!runId) return undefined
+    let live = true, timer
+    const tick = async () => {
+      const out = await fetchRunOutcome(runId, 'tailor_resume')
+      if (!live) return
+      if (runFailed(out)) { fail(`Tailoring failed: ${runFailureReason(out)}`); return }
+      if (out?.status === 'completed') {
+        const id = out.meta?.created?.resume_id
+        try {
+          if (!id) throw new Error('no résumé id')
+          await openCopy(id)
+        } catch { if (live) fail('The copy is ready, but it could not be opened here. Look under Résumés.') }
+        return
+      }
+      timer = setTimeout(tick, POLL_MS)   // still running, or not known yet
+    }
+    tick()
+    return () => { live = false; clearTimeout(timer) }
+  }, [runId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const pickMode = (m) => {
+    setMode(m); setError('')
+    // the Persona is not a résumé, so there is nothing to pick into
+    if (m === 'pick' && base === 'persona') setBase(info?.default_base_id || info?.bases?.[0]?.id || null)
+  }
 
   const run = async () => {
     setBusy(true); setError('')
+    const ai = mode === 'ai'
     try {
-      const { data } = await api.post('/resumes/pick-tailor', { base_resume_id: base, job_id: job.id })
-      setResult(data)
-      onDone?.(data)
+      if (ai) {
+        const { data } = await api.post('/resumes/tailor', {
+          base_resume_id: base, notes: notes.trim() || undefined,
+          ...(job ? { job_id: job.id } : { job_description: jd.trim(), label: label.trim() || undefined }),
+        })
+        track('tailor_started', { from: job ? 'job' : 'pasted' })
+        setRunId(data.run_id)
+        onStarted?.(job)
+      } else if (job) {
+        const { data } = await api.post('/resumes/pick-tailor', { base_resume_id: base, job_id: job.id })
+        finish(data)
+      } else {
+        const { data } = await api.post('/resumes/pick-tailor', { base_resume_id: base, text: jd.trim(), label: label.trim() })
+        if (data.state === 'ready') await openCopy(data.resume_id)
+        else setRunId(data.run_id)
+      }
     } catch (e) {
-      setError(typeof e?.response?.data?.detail === 'string' ? e.response.data.detail : 'Tailoring failed')
-    } finally { setBusy(false) }
+      fail(e?.response?.status === 409 ? 'This résumé is already being tailored for this job.' : errorText(e, 'Tailoring failed'))
+    }
   }
 
   const download = async () => {
@@ -78,30 +143,70 @@ export default function TailorPanel({ job, onClose, onDone, pushToast }) {
   const cov = rep?.coverage
   const flags = rep?.ai_tone_flags || []
   const stray = rep?.not_from_bank || []
+  const ai = mode === 'ai'
+  const noBank = !ai && info && !info.has_bank
+  const ready = !!info && !!base && !noBank && (!!job || (!!jd.trim() && (ai || !!label.trim())))
+  const title = job ? job.title : 'Paste a job description'
 
   return (
-    <ModalPanel width={560} title={`Tailor — ${job.title}`} onClose={onClose} escape={false} zIndex={60} style={{ overflow: 'hidden', maxHeight: '86vh', display: 'flex', flexDirection: 'column' }}>
+    <ModalPanel width={560} title={`Tailor — ${title}`} onClose={onClose} escape={escape} zIndex={60} style={{ overflow: 'hidden', maxHeight: '86vh', display: 'flex', flexDirection: 'column' }}>
       <HeaderRow align="stretch" pad="20px 24px 16px" style={{ flexDirection: 'column', gap: 5 }}>
-        <Label>Tailor from the point bank · picks approved wordings only</Label>
-        <Heading size={19} className="v2-dialogtitle">{job.title}</Heading>
-        {job.company && <span style={{ fontSize: 12.5, color: 'var(--text-2)' }}>{job.company}{info?.lane ? ` · lane: ${LANE_LABEL[info.lane] || info.lane}` : ''}</span>}
+        <Label>Tailor a résumé for a job</Label>
+        <Heading size={19} className="v2-dialogtitle">{title}</Heading>
+        {job?.company && <span style={{ fontSize: 12.5, color: 'var(--text-2)' }}>{job.company}{info?.lane ? ` · lane: ${LANE_LABEL[info.lane] || info.lane}` : ''}</span>}
       </HeaderRow>
 
       <div style={{ padding: '16px 24px', display: 'flex', flexDirection: 'column', gap: 16, overflowY: 'auto', minHeight: 0 }}>
         {!info && !error && <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}><Spinner /> <Helper>Loading…</Helper></span>}
         {info && !result && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div role="radiogroup" aria-label="How to tailor" style={{ display: 'flex', gap: 7, marginBottom: 6 }}>
+              {MODES.map(([id, name, hint]) => (
+                <ChoiceCard key={id} on={mode === id} disabled={busy} label={name} hint={hint} onClick={() => pickMode(id)} />
+              ))}
+            </div>
+            {!job && (
+              <>
+                <Label htmlFor="tailor-jd">Job description</Label>
+                <Textarea id="tailor-jd" rows={7} value={jd} onChange={setJd} disabled={busy} maxLength={20000} placeholder="Paste the full text of the posting" />
+                <Label htmlFor="tailor-label">{ai ? 'Company (optional)' : 'Company'}</Label>
+                <Input id="tailor-label" value={label} onChange={setLabel} disabled={busy} maxLength={120} placeholder="Used to name the copy" />
+              </>
+            )}
             <Label htmlFor="tailor-base">Base résumé</Label>
             <select id="tailor-base" value={base || ''} onChange={(e) => setBase(e.target.value)} disabled={busy}
               style={{ height: 32, fontSize: 13.5, padding: '0 8px', border: '1px solid var(--edge)', borderRadius: 'var(--radius-field)', background: 'var(--surface)', color: 'var(--text)' }}>
               {(info.bases || []).map((b) => <option key={b.id} value={b.id}>{b.name}{b.id === info.default_base_id ? ' (lane default)' : ''}</option>)}
+              {ai && info.has_persona && <option value="persona">Persona (your full profile)</option>}
             </select>
-            {!info.has_bank && <Helper style={{ color: 'var(--dot-bad)' }}>The persona has no point bank yet, so tailoring cannot run.</Helper>}
-            {busy && <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}><Spinner /> <Helper>Picking bullets, filling the page and scoring base vs tailored… this takes a minute or two.</Helper></span>}
+            {ai && (
+              <>
+                <Label htmlFor="tailor-notes">Notes for the AI (optional)</Label>
+                <Textarea id="tailor-notes" rows={3} value={notes} onChange={setNotes} disabled={busy} maxLength={2000}
+                  placeholder="True facts your résumé leaves out, or what to stress" />
+              </>
+            )}
+            {noBank && <Helper style={{ color: 'var(--dot-bad)' }}>Your Persona has no approved wordings yet. Use Rewrite with AI.</Helper>}
+            {busy && <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}><Spinner /> <Helper>{ai
+              ? 'Rewriting your résumé… this takes a minute or two. You can close this: the copy will be under Résumés.'
+              : 'Picking bullets, filling the page and scoring base vs tailored… this takes a minute or two.'}</Helper></span>}
           </div>
         )}
         {error && <Helper style={{ color: 'var(--dot-bad)' }}>{error}</Helper>}
 
+        {result && !cov && (
+          <>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}><Tag tone="ai">✦ {result.name}</Tag></div>
+            <Helper>{result.parent_id
+              ? 'The copy is ready. Open it in the editor to review the changes. You can decline any of them.'
+              : 'The copy is ready. A copy made from your Persona has no change list, so read it in full.'}</Helper>
+            <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+              <Link onClick={() => navigate(`/resumes/${result.id}`)}>Review in editor ↗</Link>
+              <Link onClick={openPdf}>Open PDF ↗</Link>
+              <Link onClick={download}>Download PDF</Link>
+            </div>
+          </>
+        )}
         {result && cov && (
           <>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -140,9 +245,9 @@ export default function TailorPanel({ job, onClose, onDone, pushToast }) {
       </div>
 
       <FooterRow variant="wide">
-        <Helper>No model-written text reaches the résumé</Helper>
+        <Helper>{ai ? 'AI writes this text. Check it before you send it.' : 'No model-written text reaches the résumé'}</Helper>
         <Button variant="secondary" size="sm" onClick={onClose} style={{ marginLeft: 'auto' }}>{result ? 'Close' : 'Cancel'}</Button>
-        {!result && <Button variant="ai" size="sm" busy={busy} disabled={!base || busy || (info && !info.has_bank)} onClick={run}>✦ Tailor</Button>}
+        {!result && <Button variant="ai" size="sm" busy={busy} disabled={!ready || busy} onClick={run}>{ai ? '✦ Rewrite' : '✦ Tailor'}</Button>}
       </FooterRow>
     </ModalPanel>
   )

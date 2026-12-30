@@ -20,7 +20,7 @@ from backend.models.db import SessionLocal, Setting
 logger = logging.getLogger("jobnavigator.model_sync")
 
 SYNC_PROVIDERS = ("claude_code", "antigravity_cli")
-_SLOTS = ("llm", "scoring_llm", "llm_fallback", "cover_letter_llm", "autofill_llm", "email_llm",
+_SLOTS = ("llm", "scoring_llm", "llm_fallback", "cv_tailor_llm", "cover_letter_llm", "autofill_llm", "email_llm",
           "curator_llm", "curator_fallback_llm")
 _LIST, _SEEN = "llm_models_list", "llm_seeded_models"
 _REMOVED = "sync-removed:"

@@ -8,6 +8,11 @@ Releases are named major.minor ("3.0"); tags before 3.0 carry a `.0` patch (`v2.
 
 ## [Unreleased]
 
+### Added
+- **Rewrite with AI is back**: the Tailor panel can again rewrite a résumé from the job description (summary, bullets and skills, plus optional extra bullets), next to "Pick approved wordings". You can add notes for the AI, and you review and decline each change in the editor. Employers, titles and dates always stay as they are, and a bullet with a number that neither the résumé nor your notes state is left out. The copy is scored when the rewrite ends, without waiting behind bulk scoring. Prompts, model and auto-score are under Settings › AI.
+- **Tailor for a pasted job description**: "Tailor for a job" on a base résumé, in the editor and on the Résumés screen, works without a stored job.
+- **Connector: `tailor_resume` takes `mode`**: `pick` (the default, as before) or `rewrite`, with optional `notes`.
+
 ### Changed
 - **Tailoring no longer waits for bulk scoring**: the base-against-tailored comparison has its own two slots, so tailoring a résumé during a long "Score N unscored" run answers without queueing behind it.
 - **Connector: `add_job` takes the posting text** (`description`): the job is stored with it and scored at once, and a known job without text gets it. Hiring Cafe pages refuse the server, so jobs added from there by link alone could not be scored.

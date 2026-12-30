@@ -1497,7 +1497,7 @@ export default function V2JobFeed() {
                     {openLink(d) && <Button variant="secondary" size="sm" href={openLink(d)} target="_blank" title={openLink(d)} onClick={() => opened(d)} style={{ height: headOpen ? 36 : 30 }}>Open ↗</Button>}
                     {/* Routed through Button (not hand-drawn) so it reads --btn-shadow/--btn-weight/--btn-primary-bg/-ink
                         and the hover/pressed rules; the style override only restores height/padding/line-height, which track the collapsing header. */}
-                    <Button variant="secondary" size="sm" onClick={() => setTailorJob(d)} title="Tailor a résumé for this job from approved wordings, with a keyword coverage report"
+                    <Button variant="secondary" size="sm" onClick={() => setTailorJob(d)} title="Tailor a résumé for this job: an AI rewrite, or your approved wordings"
                       style={{ height: headOpen ? 36 : 30 }}>✦ Tailor</Button>
                     {d.tailored_resume_id && (
                       <Button variant="ai" size="sm" onClick={() => openTailored(d)}
@@ -1829,8 +1829,9 @@ export default function V2JobFeed() {
         </section>
       </div>
 
-      {/* pick-only tailoring: base pick, run, coverage report */}
-      {tailorJob && <TailorPanel job={tailorJob} onClose={() => setTailorJob(null)} pushToast={pushToast} />}
+      {/* tailoring: AI rewrite or pick-only, base pick, run, result */}
+      {tailorJob && <TailorPanel job={tailorJob} onClose={() => setTailorJob(null)} pushToast={pushToast}
+        onStarted={(j) => { pendingRef.current[j.id] = { title: j.title, company: j.company, op: 'tailor' }; markFlight(j.id, TAILOR, null) }} />}
 
       {/* create résumé copy modal — base pick */}
       {picker && (() => {

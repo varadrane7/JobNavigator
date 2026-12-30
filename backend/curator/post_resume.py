@@ -3,7 +3,7 @@
 A hiring post often names no company and has no job behind it, so an email about it had no résumé to link. Here the
 post's own text is the job description: the base résumé is the one of the post's lane, and the copy is named after
 the company, else after the poster ("Backend → Jane Doe"). The tailoring itself is the pick-only one of the
-Résumés screen (routes_resumes.build_tailored_copy).
+Résumés screen (routes_resumes.build_tailored_copy); `start_rewrite` asks for the AI rewrite instead.
 
 `start` answers the copy that already exists or launches one run per job, post or text. `for_ask` says which résumé
 an email ask links or attaches, and whether it is ready. A run that failed never blocks an email: the base résumé
@@ -93,7 +93,9 @@ def _existing(db, base: Optional[Resume], job=None, post=None, key: str = "") ->
     if base is not None:
         q = q.filter(Resume.parent_id == base.id)
     if job is not None:
-        return q.filter(Resume.job_id == job.id).first()
+        # an AI rewrite is the user's to review: a pick-only request makes its own copy
+        return next((r for r in q.filter(Resume.job_id == job.id).all()
+                     if (r.json_data or {}).get("_tailor_mode") != "rewrite"), None)
     return next((r for r in q.filter(Resume.job_id.is_(None)).limit(200).all()
                  if ((r.json_data or {}).get("_tailor_context") or {}).get("key") == key), None)
 
@@ -136,6 +138,43 @@ def start(db, job: Optional[Job] = None, post: Optional[HiringPost] = None, text
             return str(run.run_id)
     try:
         return {"state": MAKING, "run_id": _on_loop(launch)}
+    except (RuntimeError, job_monitor.JobAlreadyRunningError) as e:
+        raise ResumeError(f"the résumé could not be started: {e}")
+
+
+def start_rewrite(db, job: Optional[Job] = None, post: Optional[HiringPost] = None, text: Optional[str] = None,
+                  label: Optional[str] = None, base: Optional[Resume] = None, notes: Optional[str] = None) -> dict:
+    """{"state": "making", "run_id"} of the AI rewrite (routes_resumes.launch_tailor) of the base for a job, a post's
+    text or a pasted text; the run already going for the same pair, if any. Always a new copy, and never linked to
+    the post: the user reviews it first."""
+    from fastapi import HTTPException
+    from backend.api import routes_resumes as rr
+    if post is not None and job is None and post.job_id:
+        job = db.query(Job).filter(Job.id == post.job_id).first()
+    if job is not None:
+        company, title, jd = job.company, job.title, None
+    elif post is not None:
+        company, title, jd, label = post.company, post_title(post), post.text, post_label(post)
+    else:
+        company, title, jd = None, "", str(text or "").strip()
+        if not jd or not str(label or "").strip():
+            raise ResumeError("give job_id, post_id, or text with a label")
+    base = base or base_for_text(db, company, title, jd if job is None else job.description)
+    base_id, job_id = str(base.id), str(job.id) if job is not None else None
+    db.commit()
+
+    def launch():
+        try:
+            return rr.launch_tailor(db, base_id, job_id, jd, notes=notes, label=label)[0]
+        except job_monitor.JobAlreadyRunningError:
+            run = job_monitor.is_running(JOB_TYPE, rr.tailor_scope(base_id, job_id, (jd or "").strip()))
+            if run is None:
+                raise
+            return str(run.run_id)
+    try:
+        return {"state": MAKING, "run_id": _on_loop(launch)}
+    except HTTPException as e:
+        raise ResumeError(str(e.detail))
     except (RuntimeError, job_monitor.JobAlreadyRunningError) as e:
         raise ResumeError(f"the résumé could not be started: {e}")
 

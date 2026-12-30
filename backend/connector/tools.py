@@ -1004,8 +1004,13 @@ def tailor_resume(db, args):
         base = public_links.find_resume(db, args["resume"]) if args.get("resume") else None
         if base is not None and not base.is_base:
             raise ToolError(f"{base.name} is a tailored copy; resume must be a base résumé")
-        return post_resume.start(db, job=_found_job(db, args), post=_found(db, HiringPost, args.get("post_id"), "post_id"),
-                                 text=args.get("text"), label=args.get("label"), base=base)
+        rewrite = args.get("mode") == "rewrite"
+        if args.get("notes") and not rewrite:
+            raise ToolError("notes are only for mode rewrite")
+        start = post_resume.start_rewrite if rewrite else post_resume.start
+        return start(db, job=_found_job(db, args), post=_found(db, HiringPost, args.get("post_id"), "post_id"),
+                     text=args.get("text"), label=args.get("label"), base=base,
+                     **({"notes": args.get("notes")} if rewrite else {}))
     except (public_links.LinkError, post_resume.ResumeError) as exc:
         raise ToolError(str(exc))
 
@@ -1428,10 +1433,14 @@ TOOLS: tuple[Tool, ...] = (
                   "agent": _AGENT}, ["ask_id"]), update_draft, write=True, title="Change a draft"),
     Tool("tailor_resume", "Make a résumé tailored to a job (job_id), a hiring post (post_id) or any job description "
          "(text, with label: the company, or the person's name when no company is known). resume names the base; left "
-         "out, the base of the role's lane is used. Answers the copy that already exists, or a run_id to poll with "
-         "get_run.",
+         "out, the base of the role's lane is used. mode pick (the default) only picks wordings the user approved; it "
+         "answers the copy that already exists, or a run_id to poll with get_run. mode rewrite has the model reword "
+         "the résumé from the job description, with notes (facts or emphasis from the user, in their words): always a "
+         "new copy and a run_id, and the user reviews its changes in the app before it is sent anywhere.",
          _schema({"job_id": {"type": "string", "description": "A job's id or number"}, "post_id": {"type": "string"},
                   "text": {"type": "string", "maxLength": 20000}, "label": {"type": "string", "maxLength": 120},
+                  "mode": {"type": "string", "enum": ["pick", "rewrite"], "description": "pick by default"},
+                  "notes": {"type": "string", "maxLength": 2000, "description": "Only for mode rewrite"},
                   "resume": {"type": "string", "description": "Base résumé, by id or name"}, "agent": _AGENT}),
          tailor_resume, write=True, title="Tailor a résumé"),
     Tool("log_email", "Record an email thread from the mailbox so it is tracked on the Emails screen, or update it "

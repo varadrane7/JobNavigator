@@ -18,6 +18,7 @@ import {
   SectionShell, SectionEditor, BandRule,
 } from './ResumeSections'
 import ResumeName from './ResumeName'
+import TailorPanel from './TailorPanel'
 import { copyResumeLink } from '../resumeLink'
 import { Band, Button, Check, ChoiceCard, ChoiceModal, ChoiceRow, FooterRow, Heading, HeaderRow, Helper, IconButton, Input, Label, Menu, MenuHead, MenuItem, ModalPanel, Mono, NavLink, Pill, Rule, ScoreRing, Spinner, Surface, Textarea, ToolbarTrigger } from '../ui'
 
@@ -91,6 +92,7 @@ export default function ResumeEditor() {
   })
   const [tplOpen, setTplOpen] = useState(false)
   const [fmtOpen, setFmtOpen] = useState(false)
+  const [tailorOpen, setTailorOpen] = useState(false)
   const [reviewOpen, setReviewOpen] = useState(false)
   const [reviewed, setReviewed] = useState(false)   // tailoring changes acknowledged for this copy
   const [pdfErr, setPdfErr] = useState(false)      // last preview render failed
@@ -518,6 +520,7 @@ export default function ResumeEditor() {
           {/* The copy count is part of the context settle; the whole sentence waits on ctxReady
               (not just the count) so it paints once instead of inserting the clause later. */}
           <span>{!ctxReady ? NBSP : <>Base résumé · {baseCopyCount != null && <><span style={{ color: 'var(--text)', fontWeight: 500 }}>{baseCopyCount} tailored cop{baseCopyCount === 1 ? 'y' : 'ies'}</span> · </>}edits here affect new copies only</>}</span>
+          <Button variant="ai" onClick={async () => { await flushSave(); setTailorOpen(true) }} style={{ marginLeft: 'auto' }}>✦ Tailor for a job</Button>
           {/* Bases get the same ⋯ → Delete as copies (the confirm dialog already warns copies go too).
               Worded "Delete résumé" here since this document is the base and deleting it takes every copy with it. */}
           <div style={{ position: 'relative', flex: '0 0 auto', marginLeft: 8 }}>
@@ -592,6 +595,7 @@ export default function ResumeEditor() {
         </Surface>
       </div>
 
+      {tailorOpen && <TailorPanel baseId={String(doc.id)} onClose={() => setTailorOpen(false)} pushToast={pushToast} escape />}
       {reviewOpen && <ReviewModal changes={changes} onClose={() => setReviewOpen(false)} onApply={applyReview} />}
       {confirm && <ConfirmDialog {...confirm} onCancel={() => setConfirm(null)} />}
 

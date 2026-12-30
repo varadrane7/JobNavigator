@@ -6,6 +6,7 @@ import { useToasts, ToastStack } from '../Toast'
 import { useFlashToast, useSettled, useWarm, NBSP, DASH } from '../hooks'
 import { EMPTY } from './ResumeSections'
 import { copyResumeLink } from '../resumeLink'
+import TailorPanel from './TailorPanel'
 import { ArchiveBand, Band, Button, Card, Chip, Heading, HeaderRow, Helper, Input, Label, Link, ModalPanel, Mono, NavLink, PageTitle, Pill, SearchInput, ShowMore, Spinner } from '../ui'
 
 const timeAgo = (s) => {
@@ -58,6 +59,7 @@ export default function V2Resumes() {
   const [reload, setReload] = useState(0)   // "Try again" re-arms the settle below
   const [q, setQ] = useState('')
   const [addOpen, setAddOpen] = useState(false)
+  const [tailorBase, setTailorBase] = useState(null)   // the base the Tailor panel is open for
   const [showArchived, setShowArchived] = useState(false)
   const [loadErr, setLoadErr] = useState(false)   // a failed load is not an empty account
   const [inflight, setInflight] = useState([])   // [{baseId, jobId}] tailors in progress
@@ -264,7 +266,8 @@ export default function V2Resumes() {
                           {b.avg_fit}<span style={{ fontFamily: 'var(--sans)', fontSize: 10, lineHeight: 1, color: 'var(--muted)' }}> avg fit</span>
                         </span>
                       )}
-                      <Button variant="secondary" size="sm" title="Copy a public link to this résumé" onClick={(e) => { e.stopPropagation(); copyResumeLink(b.id, null, pushToast) }} style={b.avg_fit != null ? undefined : { marginLeft: 'auto' }}>Copy public link</Button>
+                      <Button variant="ai" size="sm" title="Tailor this résumé to a job description you paste" onClick={(e) => { e.stopPropagation(); setTailorBase(String(b.id)) }} style={b.avg_fit != null ? undefined : { marginLeft: 'auto' }}>✦ Tailor for a job</Button>
+                      <Button variant="secondary" size="sm" title="Copy a public link to this résumé" onClick={(e) => { e.stopPropagation(); copyResumeLink(b.id, null, pushToast) }}>Copy public link</Button>
                     </div>
                     {(copies.length > 0 || baseInflight.length > 0) && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -306,6 +309,7 @@ export default function V2Resumes() {
           )}
       </div>
 
+      {tailorBase && <TailorPanel baseId={tailorBase} onClose={() => setTailorBase(null)} pushToast={pushToast} escape />}
       {addOpen && <AddModal onClose={() => setAddOpen(false)} onCreated={(id) => { setAddOpen(false); openResume(id) }} />}
       <ToastStack toasts={toasts} onClose={dismissToast} />
     </div>
