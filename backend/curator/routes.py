@@ -422,7 +422,7 @@ def list_contacts(status: Optional[str] = None, kind: Optional[str] = None, due:
 
 @router.get("/contacts/invites", summary="Connection requests sent today against the daily cap")
 def contact_invites(db: Session = Depends(get_db)):
-    """sent_today, cap (setting invites_daily_cap, 8 by default, at most 25), remaining, over_cap_by,
+    """sent_today, cap (setting invites_daily_cap, 8 by default, at most 35), remaining, over_cap_by,
     and how many new leads are carried to tomorrow because the cap is used up."""
     plan = invites.plan(db)
     return {k: plan[k] for k in ("sent_today", "cap", "remaining", "over_cap_by")} | {

@@ -197,7 +197,7 @@ to an accepted connection gets at most 2. Recording a request or message with `a
 `follow_up_sent=true` moves it to the next. Leads due today are in `muse_queue`.
 
 The queue holds no instruction texts unless `guide` is true. Hiring-post leads come first, and
-`post_searches` has three LinkedIn searches for posts of the last 24 hours that change every hour.
+`post_searches` has five LinkedIn searches for posts of the last 24 hours that change every hour.
 
 **For the screens** (REST): `GET /api/emails/threads?state=&q=`, `PATCH /api/emails/threads/{id}`
 (`state`, `next_step`, `due_on`), `GET /api/emails/sent?days=30`, `GET /api/quarantine?state=`,

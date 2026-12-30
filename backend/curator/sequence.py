@@ -40,7 +40,9 @@ STAGES = {
              "aim for 200). Open on something true about them (the shared school or employer, a line of their "
              "headline, their post or team), say who Varad is in a short clause, and make one small ask: a little "
              "advice or a 15-minute chat about their path or team. No referral, no job request, no résumé, no list of "
-             "achievements. Then update_lead status requested with the note as linkedin_note."),
+             "achievements. Then update_lead status requested with the note as linkedin_note. "
+             "The author of a hiring post is different: name the role, give the one fact that fits it best and say "
+             "Varad would like to be considered (300 characters at most)."),
     "proof": ("Stage 2, proof: they accepted. Send one message: thanks in a few words, then 2-3 of the lead's "
               "proof_points (get_lead; exact wording, numbers as written), the ones closest to their team or the "
               "role, then the 15-minute ask again. Still no referral. Then update_lead status messaged with "

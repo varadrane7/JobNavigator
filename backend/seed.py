@@ -108,7 +108,7 @@ DEFAULT_SETTINGS = {
     "due_ageing_days": ("7", "A lead that has been due longer than this many days comes ahead of newer ones in the Due list and in send-today (default 7; invalid counts as 7)"),
     "followup_daily_limit": ("8", "Most follow-ups the Due list shows in one day, so leads that were open before the schedule existed come up over several days (default 8)"),
     "followup_days": ("4,9", "Days after the connection request or message when each follow-up is due, comma-separated and rising (default 4,9; invalid counts as default)"),
-    "invites_daily_cap": ("8", "Connection requests a day (People screen and nag). Above 12 counts as 12; 0 or invalid counts as 8"),
+    "invites_daily_cap": ("8", "Connection requests a day (People screen and nag). Above 35 counts as 35; 0 or invalid counts as 8"),
     "outreach_jobs_per_day": ("10", "Applied jobs a day that get an outreach task for Muse, best fit first; the rest get only the application follow-up. 0 = no limit; invalid counts as 10"),
     "people_company_cap": ("5", "Companies a day the US job lane searches for people (each costs 2-3 LinkedIn loads of the run's share; a company searched in the last 30 days is not searched again). At most 10"),
     "nag_calendar": ("{}", "JSON {\"YYYY-MM-DD\": \"task\"}: the day's planned post or task, added to the nag"),
@@ -512,6 +512,7 @@ RUNTIME_SETTING_KEYS = {
     "gmail_processed_ids",   # email_monitor/gmail_client.py — processed-message dedup
     "gmail_check_state",     # email_monitor/gmail_client.py — last good check, emails awaiting the model
     "gmail_refresh_token",   # Gmail OAuth setup (gmail_oauth_setup.py)
+    "invites_cap_raised",    # raise_invites_cap() — one-time marker
     "llm_seeded_models",     # migrate_llm_settings() — one-time "defaults offered" marker
     "tracer_owner_ips_learned",  # public_links.learn_owner_ip — {ip or IPv6 /64: last seen}, 30 days
 }
@@ -1417,6 +1418,17 @@ def _all_rows(db, key: str) -> list:
     return sorted(rows, key=lambda r: r.account_id is not None)
 
 
+def raise_invites_cap(db):
+    """Once: a daily invite cap of 25, the old maximum, becomes 35, the new one. Other values were chosen, and stay."""
+    if install_row(db, "invites_cap_raised") is not None:
+        return
+    for row in _all_rows(db, "invites_daily_cap"):
+        if str(row.value or "").strip() == "25":
+            row.value = "35"
+    db.add(Setting(key="invites_cap_raised", value="35", description="Internal: the invite cap was raised from 25 to 35"))
+    db.commit()
+
+
 def migrate_llm_settings(db):
     """Refresh llm_models_list to current defaults, re-point openai_compat settings to openai, and rename the dated haiku model alias."""
     # Additive seed: default models are offered ONCE (tracked in llm_seeded_models);
@@ -2229,6 +2241,7 @@ def run_seeds():
             seed_persona(db)
             cleanup_removed_settings(db)
             migrate_llm_settings(db)
+            raise_invites_cap(db)
             clear_seeded_local_urls(db)
             migrate_llm_provider_keys(db)
             migrate_cv_score_keys(db)

@@ -20,7 +20,7 @@ def _lead(db, name, status="new", score=50, due=True, **kw):
 
 # ── the setting ─────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("raw,want", [(None, 8), ("", 8), ("8", 8), ("5", 5), ("12", 12), ("25", 25), ("26", 25), ("99", 25),
+@pytest.mark.parametrize("raw,want", [(None, 8), ("", 8), ("8", 8), ("5", 5), ("12", 12), ("35", 35), ("36", 35), ("99", 35),
                                       ("0", 8), ("-3", 8), ("abc", 8), ("4.5", 8), (" 10 ", 10), (7, 7)])
 def test_clamp(raw, want):
     assert invites.clamp_cap(raw) == want
@@ -30,7 +30,38 @@ def test_default_is_8_and_the_setting_is_read_per_account(test_db):
     assert invites.cap(test_db) == 8
     put_setting(test_db, "invites_daily_cap", "40")
     test_db.commit()
+    assert invites.cap(test_db) == 35
+
+
+def test_the_old_maximum_is_raised_once_and_other_values_stay(test_db):
+    from backend import seed
+    put_setting(test_db, "invites_daily_cap", "25")
+    test_db.commit()
+    seed.raise_invites_cap(test_db)
+    assert invites.cap(test_db) == 35
+    put_setting(test_db, "invites_daily_cap", "25")
+    test_db.commit()
+    seed.raise_invites_cap(test_db)
     assert invites.cap(test_db) == 25
+
+
+def test_the_agent_budget_keeps_the_rest_of_the_day_for_post_authors(test_db):
+    put_setting(test_db, "invites_daily_cap", "35")
+    today = local_today()
+    for i in range(invites.OTHERS_CAP):
+        _lead(test_db, f"Other{i}", status="requested", invited_on=today, lead_kind="job")
+    _lead(test_db, "Poster", status="requested", invited_on=today, lead_kind="hiring_post")
+    b = invites.budget(test_db)
+    assert (b["remaining"], b["remaining_not_post_authors"], b["last_7_days"]) == (19, 0, 16)
+
+
+def test_the_agent_budget_stops_at_the_week_cap(test_db, monkeypatch):
+    monkeypatch.setattr(invites, "WEEK_CAP", 3)
+    put_setting(test_db, "invites_daily_cap", "35")
+    for i, days in enumerate((0, 3, 6, 7)):          # the one 7 days ago no longer counts
+        _lead(test_db, f"L{i}", status="requested", invited_on=local_today() - timedelta(days=days))
+    b = invites.budget(test_db)
+    assert (b["last_7_days"], b["remaining"], b["remaining_not_post_authors"]) == (3, 0, 0)
 
 
 # ── invited_on, set once through one helper ─────────────────────────────────

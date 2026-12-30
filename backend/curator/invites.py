@@ -18,11 +18,17 @@ from backend.models.db import Contact
 from backend.tz import local_today
 
 DEFAULT_CAP = 8
-MAX_CAP = 25      # 20/day by the LinkedIn agent stays well under LinkedIn's weekly invite limit
+MAX_CAP = 35
+# LinkedIn publishes no weekly number; third parties report restrictions from about 100 to 200 a week. The busiest
+# week so far (Dec 14 to 20, 2026) had 103 requests and no warning.
+WEEK_CAP = 150
+# Requests a day to people who did not write a hiring post. Dec 4 to 29, 2026: 7 of 250 of them answered, against
+# 10 of 59 post authors, so the rest of the day's budget is kept for post authors.
+OTHERS_CAP = 15
 
 
 def clamp_cap(raw) -> int:
-    """The setting's value as a usable cap: invalid, zero or negative -> 8; above 25 -> 25."""
+    """The setting's value as a usable cap: invalid, zero or negative -> 8; above MAX_CAP -> MAX_CAP."""
     try:
         value = int(str(raw).strip())
     except (TypeError, ValueError):
@@ -55,6 +61,19 @@ def state(db, today: Optional[date] = None) -> dict:
     today = today or local_today()
     limit, sent = cap(db), sent_today(db, today)
     return {"sent_today": sent, "cap": limit, "remaining": max(0, limit - sent), "over_cap_by": max(0, sent - limit)}
+
+
+def budget(db, today: Optional[date] = None) -> dict:
+    """The LinkedIn agent's budget: state() held to WEEK_CAP over the last 7 days, and the part of it that people
+    who did not write a hiring post may use (OTHERS_CAP). What the others leave unused is for post authors."""
+    from backend.curator import sequence
+    today = today or local_today()
+    st = state(db, today)
+    week = db.query(Contact).filter(Contact.invited_on > today - timedelta(days=7), Contact.invited_on <= today).count()
+    others = sum(1 for c in db.query(Contact).filter(Contact.invited_on == today).all() if not sequence.is_post_lead(c))
+    remaining = min(st["remaining"], max(0, WEEK_CAP - week))
+    return {**st, "remaining": remaining, "remaining_not_post_authors": min(remaining, max(0, OTHERS_CAP - others)),
+            "last_7_days": week, "week_cap": WEEK_CAP}
 
 
 DEFAULT_AGEING_DAYS = 7

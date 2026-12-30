@@ -232,7 +232,7 @@ def test_muse_queue_stays_small_and_puts_post_leads_first(test_db):
     test_db.commit()
     q = _call(test_db, "muse_queue")
     assert q["new_leads"][0]["name"] == "Poster" and q["totals"]["outreach"] == 7 and len(q["outreach"]) == 6
-    assert len(q["post_searches"]) == 3 and all("past-24h" in s["url"] and "date_posted" in s["url"] for s in q["post_searches"])
+    assert len(q["post_searches"]) == 5 and all("past-24h" in s["url"] and "date_posted" in s["url"] for s in q["post_searches"])
     assert len(json.dumps(_call(test_db, "muse_queue", {"limit": 7}), separators=(",", ":")).encode()) < 8000
 
 

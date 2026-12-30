@@ -30,6 +30,13 @@ POST_QUERIES = {
     "Fintech/Banks": ('"we\'re hiring" software engineer fintech', '"my team is hiring" engineer payments',
                       '"I\'m hiring" software engineer trading', '"join my team" engineer banking',
                       '"looking for" software engineer fintech'),
+    "Forward-deployed/Platform": ('hiring "forward deployed engineer"', '"I\'m hiring" platform engineer AI',
+                                  '"we\'re hiring" "forward deployed"', '"my team is hiring" platform engineer',
+                                  '"founding engineer" hiring New York'),
+    # people who offer to refer: by Dec 2026, 4 of the 10 contacted had answered
+    "Referral offers": ('"happy to refer" software engineer', '"I can refer" engineer hiring',
+                        '"DM me" referral software engineer', '"open to referring" engineer',
+                        '"refer you" "software engineer" hiring'),
 }
 
 
@@ -149,7 +156,7 @@ def muse_queue(db, limit: int = DEFAULT_TASKS, guide: bool = False) -> dict:
         hints = actions.jd_hints(job.description, limit=4) if job is not None else {}
         return {**job_bits(t), **hints, "find": _find(db, job, hints.get("team"), aff) if job is not None else []}
 
-    out = {"last_checkin": last_checkin(db, "muse"), "invites": invites.state(db), "post_searches": post_searches(),
+    out = {"last_checkin": last_checkin(db, "muse"), "invites": invites.budget(db), "post_searches": post_searches(),
            "new_leads": [{**_lead(c), "post": sequence.is_post_lead(c) or None, "why": _short(c.why, 100)}
                          for c in fresh[:MAX_NEW_LEADS]],
            "follow_ups_due": [_lead(c, _due_step(c, sched)) for c in due[:limit]],
