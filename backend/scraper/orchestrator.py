@@ -19,6 +19,7 @@ from backend.models.db import (
     Job,
     ScrapeLog,
 )
+from backend.scraper._shared.linkedin_rest import SKIPPED
 
 logger = logging.getLogger("jobnavigator.scraper.orchestrator")
 
@@ -269,6 +270,21 @@ async def _linkedin_cooldown(last_done_at, seconds: int) -> None:
         await asyncio.sleep(wait)
 
 
+def _only_skipped(error, breakdown) -> bool:
+    """LinkedIn was the only source of a run and was left alone (it refused us lately): nothing ran."""
+    if str(error or "").startswith(SKIPPED):
+        return True
+    if not isinstance(breakdown, dict) or set(breakdown) != {"linkedin"}:
+        return False
+    return str((breakdown["linkedin"] or {}).get("error") or "").startswith(SKIPPED)
+
+
+def _skip_is_logged(db, search_id) -> bool:
+    """Whether the search's last ScrapeLog row already says that it was skipped."""
+    last = db.query(ScrapeLog).filter(ScrapeLog.search_id == search_id).order_by(ScrapeLog.ran_at.desc()).first()
+    return last is not None and _only_skipped(last.error, last.source_breakdown)
+
+
 def _record_search_log(db, search: Search, result: dict, run_id=None, started_at=None) -> ScrapeLog:
     """The ScrapeLog row of one search run, under the current account. A clean run that
     found nothing is a warning (same rule company scrapes use) so /health/entities can flag
@@ -279,7 +295,10 @@ def _record_search_log(db, search: Search, result: dict, run_id=None, started_at
     # own interval is not re-run on every tick. The error / warning lives on this row.
     # QA V-02: the scheduled batch passes its start time, so the interval is measured
     # start to start (see targets._elapsed_due).
-    search.last_run_at = started_at or datetime.now(timezone.utc)
+    # A run that asked nobody is not an attempt: the search stays due, and runs on the first
+    # tick after the cooldown.
+    if not _only_skipped(result.get("error"), breakdown):
+        search.last_run_at = started_at or datetime.now(timezone.utc)
     log = ScrapeLog(
         search_id=search.id,
         source=_source_for_search(search),
@@ -316,7 +335,7 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
     from backend.accounts.context import current_account
     from backend.scraper.search_modes import is_extension
     from backend.scraper.targets import (
-        group_targets, is_shareable_search, load_active, reusable_key, search_due,
+        group_targets, is_shareable_search, load_active, longest_waiting_first, reusable_key, search_due,
         search_fetch_params, search_key, search_target_due, shared_fetch_for,
         split_search_targets,
     )
@@ -373,11 +392,12 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
             return search_key(s) if is_shareable_search(s) else (s.search_mode, "own", str(s.id))
         # QA F10 / R4-05: JobSpy subscribers share one fetch only when their
         # results_wanted / hours_old are close; otherwise they are separate fetches.
-        targets = split_search_targets(group_targets(runnable, _key))
+        targets = longest_waiting_first(split_search_targets(group_targets(runnable, _key)))
         logger.info(f"Running {len(runnable)} active searches as {len(targets)} targets")
         sweep_accounts = []
 
         now = datetime.now(timezone.utc)
+        from backend.scraper import worker_queue
         from backend.scraper.sources.company_pages import _row_still_there
         for target in targets:
             # T5-01: drop subscribers deleted since the load before reading their attributes.
@@ -394,7 +414,8 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
                         logger.info(f"Search '{search.name}' skipped — next run in {interval - elapsed:.0f}m")
                     continue
 
-            linkedin_guest = _uses_linkedin_guest(target)
+            # No gap before or after a search that will not ask LinkedIn.
+            linkedin_guest = _uses_linkedin_guest(target) and not worker_queue.left_alone(bool(proxy_url))
             if linkedin_guest:
                 await _linkedin_cooldown(linkedin_done_at, linkedin_cooldown)
 
@@ -426,6 +447,12 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
                         except Exception as e:
                             logger.exception(f"Search '{sname}' failed: {e}")
                             result = {"jobs_found": 0, "new_jobs": 0, "error": str(e), "duration": 0}
+
+                        # One row per cooldown says it; the next ticks add none.
+                        if (not force and _only_skipped(result.get("error"), result.get("source_breakdown"))
+                                and _skip_is_logged(sdb, sid)):
+                            logger.info(f"Search '{sname}' still waits for the LinkedIn cooldown to end")
+                            continue
 
                         auto_depth = search.auto_scoring_depth
                         _record_search_log(sdb, search, result, run_id=run_id, started_at=now)

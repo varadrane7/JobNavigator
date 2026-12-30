@@ -137,34 +137,142 @@ def _parse_card_lines(lines) -> dict:
     return out
 
 
+REFUSED_STATUSES = (429, 999)          # 999 is LinkedIn's own "request denied"
+# The HTTP status of the loaded document, its words, and whether it shows any job or person.
+_PAGE_STATE_JS = """
+() => ({
+  status: (performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0,
+  title: document.title || '',
+  text: (document.body?.innerText || '').slice(0, 1000),
+  content: !!document.querySelector('a[href*="/jobs/view/"], a[href*="/in/"], [componentkey^="job-card-component-ref-"]'),
+})
+"""
+_RATE_LIMIT_TITLE = re.compile(r"(?:error )?429(?:[ :-]+too many requests)?|too many requests", re.I)
+_RATE_LIMIT_TEXT = re.compile(r"\bhttp error 429\b|\berror 429\b|\b429[ :-]+too many requests\b|"
+                              r"\btoo many requests\b|\brate limit exceeded\b", re.I)
+
+
 async def _check_rate_limit(page) -> bool:
-    """Check if LinkedIn is showing a 429 rate limit page. Returns True if rate-limited."""
+    """Check if LinkedIn is showing a 429 rate limit page. Returns True if rate-limited.
+
+    The HTTP status decides. The error page's exact words count only on a page without a job or a
+    person: a salary, a job id or a result count holds "429" too."""
     try:
         # LinkedIn 429 shows a specific error page or redirect
-        url = page.url
-        if "/429" in url or "too-many-requests" in url.lower():
+        from urllib.parse import urlsplit
+        if {"429", "too-many-requests"} & set(urlsplit(page.url).path.lower().split("/")):
             return True
-        # Check page content for rate limit indicators
-        title = await page.title()
-        if title and ("429" in title or "too many" in title.lower()):
+        state = await page.evaluate(_PAGE_STATE_JS)
+        if state["status"] in REFUSED_STATUSES:
             return True
-        # Check for the rate limit message in body
-        body = await page.evaluate("() => document.body?.innerText?.substring(0, 500) || ''")
-        if body and ("429" in body or "too many requests" in body.lower() or "rate limit" in body.lower()):
-            return True
+        return not state["content"] and bool(_RATE_LIMIT_TITLE.fullmatch(state["title"].strip())
+                                             or _RATE_LIMIT_TEXT.search(state["text"]))
     except Exception:
         pass
     return False
 
 
-class LinkedInRateLimitError(RuntimeError):
+class LinkedInStopError(RuntimeError):
+    """LinkedIn does not serve this session any more: the run ends, and the session is left alone
+    (`reason`) for a while. `jobs` holds what was read before that."""
+    reason = "refused"
+    signed_out = False
+
+    def __init__(self, message: str, jobs=None):
+        super().__init__(message)
+        self.jobs = list(jobs or [])
+
+
+class LinkedInRateLimitError(LinkedInStopError):
     """Raised when LinkedIn returns 429 and retries are exhausted."""
-    pass
+    reason = "rate-limited"
 
 
-class LinkedInSessionExpiredError(RuntimeError):
+class LinkedInCheckpointError(LinkedInStopError):
+    """Raised when LinkedIn asks for a security check at sign-in."""
+    reason = "it wants a security check"
+    signed_out = True
+
+
+class LinkedInSessionExpiredError(LinkedInStopError):
     """Raised when a collection lands on the login wall: every later collection would too."""
-    pass
+    reason = "signed out"
+    signed_out = True
+
+
+SIGN_IN_AGAIN = "Sign in again in Settings › LinkedIn."
+NO_FORM = "LinkedIn did not show its sign-in form: sign in again in Settings › LinkedIn."
+
+
+def _rest_session(stop: LinkedInStopError) -> None:
+    """Leave the main session alone for every caller (curator/li_budget.py), and let its Settings
+    row say when LinkedIn signed it out. Never raises."""
+    from backend import refresh_linkedin_session as rls
+    from backend.curator import li_budget
+    try:
+        li_budget.cool(li_budget.MAIN, stop.reason)
+        if stop.signed_out:
+            rls.mark_signed_out(rls.MAIN)
+    except Exception as e:
+        logger.warning(f"LinkedIn cooldown not set: {e}")
+
+
+def _session_rests() -> str:
+    """Why this session is not asked now, or "". A run started by hand waits too, as the people
+    search does: LinkedIn refuses the session, whoever asks. Signing in again ends the wait."""
+    from backend.curator import li_budget
+    from backend.scraper._shared.linkedin_rest import SKIPPED, clock
+    entry = li_budget.cooldown(li_budget.MAIN)
+    if not entry:
+        return ""
+    until, reason = entry
+    return (f"{SKIPPED}refused this session ({reason or 'rate-limited'}); next try after {clock(until)}, "
+            "or as soon as you sign in again in Settings › LinkedIn")
+
+
+def _plain_error(e) -> str:
+    """A browser error in words that say what to do; any other error as it is. The caller logs the original."""
+    text = str(e)
+    if "ERR_TOO_MANY_REDIRECTS" in text:
+        return f"LinkedIn keeps redirecting: the saved sign-in no longer works. {SIGN_IN_AGAIN}"
+    if "ERR_HTTP_RESPONSE_CODE_FAILURE" in text:
+        return "LinkedIn answered with an error instead of a page. Try again later."
+    timeout = re.search(r"Timeout (\d+)ms exceeded", text)
+    if timeout:
+        return f"LinkedIn did not answer within {int(timeout[1]) // 1000} s. Try again later."
+    network = re.search(r"net::(ERR_\w+)", text)
+    if network:
+        return f"LinkedIn could not be reached ({network[1]}). Check the server's internet connection, then try again."
+    return text
+
+
+async def _goto(page, url: str, timeout: int = 30000) -> None:
+    """page.goto, with a refusal told apart from a page that did not load: an error answer without a
+    body raises in Chromium, and so does the redirect loop of dead cookies."""
+    statuses = []
+
+    def seen(response):
+        try:
+            if response.request.is_navigation_request() and response.frame == page.main_frame:
+                statuses.append(response.status)
+        except Exception:
+            pass
+    listens = hasattr(page, "on")
+    if listens:
+        page.on("response", seen)
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+    except Exception as e:
+        if "ERR_TOO_MANY_REDIRECTS" in str(e):
+            logger.warning(f"LinkedIn redirect loop: {e}")
+            raise LinkedInSessionExpiredError(_plain_error(e)) from e
+        if "ERR_HTTP_RESPONSE_CODE_FAILURE" in str(e) and statuses and statuses[-1] in REFUSED_STATUSES:
+            logger.warning(f"LinkedIn answered HTTP {statuses[-1]}: {e}")
+            raise LinkedInRateLimitError(f"LinkedIn rate-limited this session (HTTP {statuses[-1]}).") from e
+        raise
+    finally:
+        if listens:
+            page.remove_listener("response", seen)
 
 
 async def _handle_rate_limit(page, context_msg: str = "") -> bool:
@@ -294,6 +402,59 @@ async def _fill_login_form(page, email: str, password: str, timeout: int = 30000
     await pwd.press("Enter")
 
 
+_ANOTHER_ACCOUNT = re.compile(r"(?:sign in|log in) (?:using|with|to) (?:another|a different) account|"
+                              r"use (?:another|a different) account", re.I)
+_BLANK_INPUTS_JS = "() => document.querySelectorAll('input').forEach(i => { i.value = ''; i.removeAttribute('value'); })"
+
+
+async def _choose_another_account(page) -> bool:
+    """Leave the "Welcome back" page, which names the last account and has no email field."""
+    try:
+        await page.get_by_text(_ANOTHER_ACCOUNT).first.click(timeout=3000)
+        return True
+    except Exception:
+        return False
+
+
+async def _submit_login(page, context, email: str, password: str, timeout: int = 10000, which: str = "main") -> bool:
+    """Fill the form of an open login page. Old cookies can make LinkedIn show a page without the
+    email field: ask for another account there, else drop the cookies and load the page once more.
+    False when the browser turned out to be signed in; raises when there is still no form."""
+    try:
+        await _fill_login_form(page, email, password, timeout=timeout)
+        return True
+    except Exception as e:
+        # Waiting for the username field can time out because the browser is being redirected to
+        # the feed (already signed in), so the form never renders. Landing on a signed-in page is
+        # a login, not a failure.
+        if await _is_logged_in(page, context):
+            return False
+        logger.warning(f"LinkedIn login form not filled: {e}")
+    if await _choose_another_account(page):
+        try:
+            await _fill_login_form(page, email, password, timeout=timeout)
+            return True
+        except Exception as e:
+            logger.warning(f"LinkedIn login form not filled after choosing another account: {e}")
+    try:
+        await context.clear_cookies()
+        await _goto(page, "https://www.linkedin.com/login")
+        await _fill_login_form(page, email, password, timeout=30000)
+        return True
+    except LinkedInStopError:
+        raise
+    except Exception as e:
+        from backend.refresh_linkedin_session import _save_checkpoint_page
+        saved = None
+        try:
+            await page.evaluate(_BLANK_INPUTS_JS)       # no credentials in the saved page
+            saved = await _save_checkpoint_page(page, which)
+        except Exception as save_err:
+            logger.debug(f"LinkedIn login page not saved: {save_err}")
+        logger.warning(f"LinkedIn login form not filled without cookies: {e}" + (f" Page saved to {saved}" if saved else ""))
+        raise LinkedInSessionExpiredError(NO_FORM) from e
+
+
 async def _save_session(context, message: str) -> None:
     """A live session found without filling the form: log why, then persist the cookies."""
     logger.info(message)
@@ -303,7 +464,7 @@ async def _save_session(context, message: str) -> None:
 async def _login(page, context, email: str, password: str):
     """Log in to LinkedIn with credentials. Raises on CAPTCHA/challenge."""
     logger.info("Logging in to LinkedIn...")
-    await page.goto("https://www.linkedin.com/login", wait_until="domcontentloaded", timeout=30000)
+    await _goto(page, "https://www.linkedin.com/login")
     await asyncio.sleep(random.uniform(1.5, 3.0))
 
     # An authenticated session redirects /login to the feed, so the username field never
@@ -312,16 +473,9 @@ async def _login(page, context, email: str, password: str):
         await _save_session(context, "LinkedIn already signed in — /login redirected to the feed")
         return
 
-    try:
-        await _fill_login_form(page, email, password, timeout=10000)
-    except Exception:
-        # Waiting for the username field can time out because the browser is being redirected to
-        # the feed (already signed in), so the form never renders. Landing on a signed-in page is
-        # a login, not a failure.
-        if await _is_logged_in(page, context):
-            await _save_session(context, "LinkedIn already signed in — the login page redirected to the feed")
-            return
-        raise
+    if not await _submit_login(page, context, email, password):
+        await _save_session(context, "LinkedIn already signed in — the login page redirected to the feed")
+        return
 
     try:
         await page.wait_for_url(
@@ -332,12 +486,12 @@ async def _login(page, context, email: str, password: str):
         # Check for security challenge / CAPTCHA
         current_url = page.url
         if "/checkpoint" in current_url or "/challenge" in current_url:
-            raise RuntimeError(
-                "LinkedIn security challenge detected (CAPTCHA or verification). "
-                "Log in manually in a browser first to clear the challenge, then retry."
+            raise LinkedInCheckpointError(
+                "LinkedIn security challenge: LinkedIn wants a code. Press Sign in for the main "
+                "account in Settings › LinkedIn and enter the code it sends you."
             )
         if "/login" in current_url:
-            raise RuntimeError(
+            raise LinkedInSessionExpiredError(
                 "LinkedIn login failed — still on login page. Check credentials."
             )
         # Might have landed on an unexpected page but still logged in
@@ -363,8 +517,11 @@ async def _save_cookies(context):
 async def _ensure_logged_in(page, context, email: str, password: str):
     """Navigate to LinkedIn and ensure we're logged in (cookie or credential login)."""
     # Try loading feed with existing cookies
-    await page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=30000)
+    await _goto(page, "https://www.linkedin.com/feed/")
     await asyncio.sleep(random.uniform(2.0, 3.5))
+
+    if await _check_rate_limit(page):
+        raise LinkedInRateLimitError("LinkedIn rate-limited this session (429).")
 
     if await _is_logged_in(page, context):
         logger.info("LinkedIn session active via cookies")
@@ -372,7 +529,7 @@ async def _ensure_logged_in(page, context, email: str, password: str):
 
     # Cookies didn't work — do credential login
     if not email or not password:
-        raise RuntimeError(
+        raise LinkedInSessionExpiredError(
             "LinkedIn cookies expired and no credentials configured. "
             "Set linkedin_email and linkedin_password in Settings."
         )
@@ -645,11 +802,7 @@ async def _enrich_apply_urls(page, jobs: list[dict]):
     for idx, j in enumerate(needs_enrichment):
         job_id = j["job_id"]
         try:
-            await page.goto(
-                f"https://www.linkedin.com/jobs/view/{job_id}/",
-                wait_until="domcontentloaded",
-                timeout=15000,
-            )
+            await _goto(page, f"https://www.linkedin.com/jobs/view/{job_id}/", timeout=15000)
             await asyncio.sleep(random.uniform(*DELAY_ENRICHMENT))
 
             # 429 check — abort enrichment gracefully (jobs are already collected)
@@ -657,16 +810,12 @@ async def _enrich_apply_urls(page, jobs: list[dict]):
                 rate_limit_hits += 1
                 if rate_limit_hits >= 2:
                     logger.warning(f"Hit 429 twice during enrichment, skipping remaining {len(needs_enrichment) - idx} URLs")
-                    break
-                await page.goto(
-                    f"https://www.linkedin.com/jobs/view/{job_id}/",
-                    wait_until="domcontentloaded",
-                    timeout=15000,
-                )
+                    raise LinkedInRateLimitError("rate-limited twice")
+                await _goto(page, f"https://www.linkedin.com/jobs/view/{job_id}/", timeout=15000)
                 await asyncio.sleep(random.uniform(*DELAY_ENRICHMENT))
                 if await _check_rate_limit(page):
                     logger.warning(f"Still rate-limited after retry, skipping remaining {len(needs_enrichment) - idx} URLs")
-                    break
+                    raise LinkedInRateLimitError("still rate-limited after a retry")
 
             url = await _extract_apply_url(page, job_id)
             if url:
@@ -674,6 +823,10 @@ async def _enrich_apply_urls(page, jobs: list[dict]):
                 j["url"] = url
                 enriched += 1
                 logger.debug(f"Enriched apply URL for {job_id}: {url[:80]}")
+        except LinkedInStopError as stop:
+            logger.warning(f"Apply URL enrichment ended at {idx + 1}/{len(needs_enrichment)}: {stop}")
+            _rest_session(stop)
+            break
         except Exception as e:
             logger.debug(f"Apply URL enrichment failed for {job_id}: {e}")
 
@@ -930,7 +1083,10 @@ async def _open_page(page, page_url: str, label: str, collected: list) -> bool:
     """Load one collection page. A failed load raises when no jobs are collected yet;
     with jobs it returns False, and the caller stops and keeps them."""
     try:
-        await page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+        await _goto(page, page_url)
+    except LinkedInStopError as stop:
+        stop.jobs = list(collected)
+        raise
     except Exception as e:
         if not collected:
             raise
@@ -964,7 +1120,6 @@ async def _scrape_collection(page, url: str, collection_name: str,
     all_jobs = []
     seen_ids = set()
 
-    rate_limit_hits = 0
     for page_num in range(_page_limit(max_pages)):
         start = page_num * PAGE_SIZE
         page_url = f"{url}?start={start}" if "?" not in url else f"{url}&start={start}"
@@ -976,23 +1131,16 @@ async def _scrape_collection(page, url: str, collection_name: str,
         # A session that died mid-run lands on the login wall: say so instead of reporting 0 jobs.
         if any(part in (page.url or "") for part in _SIGNED_OUT_URLS):
             raise LinkedInSessionExpiredError(
-                f"LinkedIn session expired — {collection_name} redirected to the login page."
-            )
+                f"LinkedIn session expired — {collection_name} redirected to the login page. {SIGN_IN_AGAIN}",
+                all_jobs)
 
         if await _handle_rate_limit(page, f"page {page_num + 1}"):
-            rate_limit_hits += 1
             if not await _open_page(page, page_url, f"{collection_name} page {page_num + 1}", all_jobs):
                 break
             if await _check_rate_limit(page):
-                if rate_limit_hits >= 2 or not all_jobs:
-                    # No jobs collected yet or repeated — raise so caller reports error
-                    raise LinkedInRateLimitError(
-                        f"LinkedIn 429 rate limit on {collection_name} page {page_num + 1}. "
-                        f"Try again in 15-30 minutes."
-                    )
-                # We have some jobs already, stop gracefully
-                logger.warning(f"Still rate-limited after retry, returning {len(all_jobs)} jobs collected so far")
-                break
+                # The caller keeps the jobs, reports the error and leaves the session alone
+                raise LinkedInRateLimitError(
+                    f"LinkedIn 429 rate limit on {collection_name} page {page_num + 1}.", all_jobs)
 
         try:
             page_jobs = await asyncio.wait_for(
@@ -1028,15 +1176,15 @@ async def _scrape_collection(page, url: str, collection_name: str,
 
 async def _find_collection_urls(page, hours_old=None) -> dict:
     """Open /jobs/ and read the sections' "Show all" links ({collection: search URL})."""
-    await page.goto(JOBS_HOME, wait_until="domcontentloaded", timeout=30000)
+    await _goto(page, JOBS_HOME)
     await asyncio.sleep(random.uniform(*DELAY_PAGE_LOAD))
     if any(part in (page.url or "") for part in _SIGNED_OUT_URLS):
-        raise LinkedInSessionExpiredError("LinkedIn session expired — /jobs/ redirected to the login page.")
+        raise LinkedInSessionExpiredError("LinkedIn session expired — /jobs/ redirected to the login page. " + SIGN_IN_AGAIN)
     if await _handle_rate_limit(page, "jobs home"):
-        await page.goto(JOBS_HOME, wait_until="domcontentloaded", timeout=30000)
+        await _goto(page, JOBS_HOME)
         await asyncio.sleep(random.uniform(*DELAY_PAGE_LOAD))
         if await _check_rate_limit(page):
-            raise LinkedInRateLimitError("LinkedIn 429 rate limit on /jobs/. Try again in 15-30 minutes.")
+            raise LinkedInRateLimitError("LinkedIn 429 rate limit on /jobs/.")
     links_js = ("() => Array.from(document.querySelectorAll('a[href*=\"/jobs/search-results\"]'),"
                 " a => a.href)")
     found = {}
@@ -1050,20 +1198,34 @@ async def _find_collection_urls(page, hours_old=None) -> dict:
     return found
 
 
+def _after_a_stop(jobs: int) -> str:
+    """What a rate limit left, and when LinkedIn is asked again."""
+    from backend.curator import li_budget
+    from backend.scraper._shared.linkedin_rest import clock
+    kept = f"{jobs} job{'' if jobs == 1 else 's'} read before that {'was' if jobs == 1 else 'were'} kept." if jobs else "No jobs were read."
+    until = li_budget.cooling_until(li_budget.MAIN)
+    return kept + (f" Next try after {clock(until)}." if until else "")
+
+
 async def _scrape_collections(page, names: list, hours_old=None,
                               max_pages: int = DEFAULT_MAX_PAGES) -> tuple[list, list]:
     """Scrape each named collection; returns (jobs, warnings). A collection that cannot be
-    found or loaded, or holds no cards, is a warning; an expired session raises."""
+    found or loaded, or holds no cards, is a warning; an expired session raises, with the jobs
+    read before that. A rate limit is a warning too, and ends the pass: both rest the session."""
     warnings = []
     all_jobs = []
     try:
         urls = await _find_collection_urls(page, hours_old)
-    except LinkedInSessionExpiredError:
+    except LinkedInSessionExpiredError as stop:
+        _rest_session(stop)
         raise
+    except LinkedInRateLimitError as stop:
+        _rest_session(stop)
+        logger.warning(str(stop))
+        return [], [f"{stop} {_after_a_stop(0)}"]
     except Exception as e:
-        msg = f"LinkedIn /jobs/ did not load: {(str(e).splitlines() or [type(e).__name__])[0]}"
-        logger.warning(msg)
-        return [], [msg]
+        logger.warning(f"LinkedIn /jobs/ did not load: {e}")
+        return [], [f"LinkedIn /jobs/ did not load: {(_plain_error(e).splitlines() or [type(e).__name__])[0]}"]
     scraped = 0
     for coll_name in names:
         url = urls.get(coll_name)
@@ -1078,12 +1240,19 @@ async def _scrape_collections(page, names: list, hours_old=None,
         scraped += 1
         try:
             coll_jobs = await _scrape_collection(page, url, coll_name, max_pages)
-        except LinkedInSessionExpiredError:
+        except LinkedInSessionExpiredError as stop:
+            _rest_session(stop)
+            stop.jobs = all_jobs + stop.jobs
             raise
+        except LinkedInRateLimitError as stop:
+            _rest_session(stop)
+            all_jobs.extend(stop.jobs)
+            logger.warning(f"{coll_name}: {stop} Stopping with {len(all_jobs)} jobs")
+            warnings.append(f"{coll_name}: {stop} {_after_a_stop(len(all_jobs))}")
+            break
         except Exception as coll_err:
-            msg = f"{coll_name}: {coll_err}"
-            logger.warning(f"Collection scrape error (continuing): {msg}")
-            warnings.append(msg)
+            logger.warning(f"Collection scrape error (continuing): {coll_name}: {coll_err}")
+            warnings.append(f"{coll_name}: {_plain_error(coll_err)}")
             continue
         if not coll_jobs:
             warnings.append(f"{coll_name}: no job cards found")
@@ -1106,6 +1275,10 @@ async def run(search: Search) -> dict:
         finally:
             db_settings.close()
         _check_set_up(email, password)
+        rests = _session_rests()
+        if rests:
+            logger.info(f"LinkedIn personal '{search.name}' {rests}")
+            return {"jobs_found": 0, "new_jobs": 0, "error": rests, "duration": time.time() - start_time}
 
         collections_to_scrape = _collections_to_scrape(search.sources)
 
@@ -1114,10 +1287,14 @@ async def run(search: Search) -> dict:
         try:
             await _ensure_logged_in(page, context, email, password)
         except Exception as login_err:
+            if isinstance(login_err, LinkedInStopError):
+                _rest_session(login_err)
             if session_alerts.looks_like_auth(login_err):     # a timeout or a network error is not a sign-out
                 await session_alerts.report_down("linkedin_main", str(login_err))
             raise
         await session_alerts.report_up("linkedin_main")
+        from backend import refresh_linkedin_session as rls
+        rls.mark_signed_out(rls.MAIN, False)
 
         # Scrape each collection (errors per collection are non-fatal, but reported)
         try:
@@ -1126,7 +1303,9 @@ async def run(search: Search) -> dict:
                 getattr(search, "max_pages", None))
         except LinkedInSessionExpiredError as expired:
             await session_alerts.report_down("linkedin_main", str(expired))
-            raise
+            if not expired.jobs:
+                raise
+            all_jobs, coll_warnings = expired.jobs, [str(expired)]
 
         # Deduplicate by job_id across collections
         seen_ids = set()
@@ -1300,8 +1479,8 @@ async def run(search: Search) -> dict:
         duration = time.time() - start_time
         logger.error(f"LinkedIn personal scrape failed for '{search.name}': {e}")
         from backend.activity import log_activity
-        log_activity("scrape", f"LinkedIn personal '{search.name}' failed: {e}")
-        return {"jobs_found": 0, "new_jobs": 0, "error": str(e), "duration": duration}
+        log_activity("scrape", f"LinkedIn personal '{search.name}' failed: {_plain_error(e)}")
+        return {"jobs_found": 0, "new_jobs": 0, "error": _plain_error(e), "duration": duration}
     finally:
         if browser:
             await browser.close()
@@ -1329,18 +1508,24 @@ async def preview(search, db) -> dict:
         _check_set_up(email, password)
 
         collections_to_scrape = _collections_to_scrape(search.sources)
+        rests = _session_rests()
+        if rests:
+            raise RuntimeError(rests)
 
         pw, browser, context, page = await _get_linkedin_browser()
         await _ensure_logged_in(page, context, email, password)
     except Exception as e:
         # Login failure is fatal — no partial results possible
+        logger.warning(f"LinkedIn personal test of '{search.name}' stopped: {e}")
+        if isinstance(e, LinkedInStopError):
+            _rest_session(e)
         if browser:
             await browser.close()
         if pw:
             await pw.stop()
         return {
             "search_name": search.name,
-            "error": str(e),
+            "error": _plain_error(e),
             "config": {"mode": "linkedin_personal", "collections": collections_to_scrape},
         }
 
@@ -1353,6 +1538,7 @@ async def preview(search, db) -> dict:
             all_jobs.extend(coll_jobs)
             warnings.extend(coll_warnings)
         except LinkedInSessionExpiredError as expired:
+            all_jobs.extend(expired.jobs)
             warnings.append(str(expired))
 
         await _save_cookies(context)

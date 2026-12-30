@@ -53,6 +53,33 @@ def record_sign_in(which: str, email: str) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w") as f:
         json.dump({"account": which, "email": email}, f)
+    mark_signed_out(which, False)
+
+
+def _signed_out_path(which: str) -> str:
+    return jar(which) + ".signed_out"
+
+
+def mark_signed_out(which: str, out: bool = True) -> None:
+    """Note that LinkedIn refused the saved session (the Settings row says so), or that it works. Never raises."""
+    path = _signed_out_path(which)
+    try:
+        if out:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w"):
+                os.utime(path)
+        elif os.path.exists(path):
+            os.remove(path)
+    except OSError as e:
+        print(f"Could not note the state of the {which} LinkedIn session: {e}", flush=True)
+
+
+def signed_out_at(which: str):
+    """Unix time at which a scrape found this session refused; None when it was not."""
+    try:
+        return os.path.getmtime(_signed_out_path(which))
+    except OSError:
+        return None
 
 
 def signed_in_as(which: str):
@@ -117,11 +144,11 @@ async def _login_and_save(email, password, which: str = MOCK) -> int:
         # A fresh sign-in has no session to redirect, so it keeps the longer wait.
         if not await lp._is_logged_in(page, context):
             try:
-                await lp._fill_login_form(page, email, password,
-                                          timeout=30000 if fresh else 10000)
-            except Exception:
-                if not await lp._is_logged_in(page, context):
-                    raise
+                await lp._submit_login(page, context, email, password,
+                                       timeout=30000 if fresh else 10000, which=which)
+            except lp.LinkedInStopError as e:
+                _fail(which, str(e))
+                return 1
             try:
                 await page.wait_for_url(
                     lambda u: "/feed" in u or "/jobs" in u or "/checkpoint" in u,
@@ -149,6 +176,8 @@ async def _login_and_save(email, password, which: str = MOCK) -> int:
         with open(path, "w") as f:
             json.dump(cookies, f)
         record_sign_in(which, email)
+        from backend.curator import li_budget
+        li_budget.clear(which)      # a new session does not wait for the old one's cooldown
         print(f"Session OK (voyager /me=200). Saved {len(cookies)} cookies -> {path}")
         return 0
     finally:

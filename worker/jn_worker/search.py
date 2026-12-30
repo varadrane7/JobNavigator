@@ -2,8 +2,9 @@
 
 The requests and the card parser are python-jobspy's own; only the page loop is here, because
 jobspy's cannot stop at a page of known jobs, and gives a 429 back as text. One search at a
-time, the pause between pages comes from the server, and the first refusal ends the search:
-no proxy, no cookies, no sign-in, no second try."""
+time, the pause between pages comes from the server. A 429 comes at random, on about two requests
+in three, so the same page is asked again a few times; any other refusal ends the search at once:
+no proxy, no cookies, no sign-in."""
 import logging
 import random
 import time
@@ -19,6 +20,8 @@ log = logging.getLogger("jn_worker")
 
 MIN_DELAY = 3.0             # never faster than jobspy itself, whatever the server says
 REFUSALS = (403, 999)       # 999 is LinkedIn's own "request denied"
+TRIES = 8                   # requests for one page before a 429 ends the search
+RETRY_WAIT = (6.0, 20.0)    # before the next try, on top of the page delay
 
 
 def _cap(value, size):
@@ -31,9 +34,15 @@ def _row(job) -> dict:
             "date_posted": job.date_posted.isoformat() if job.date_posted else None}
 
 
+def _limited(tries: int, pages: int) -> str:
+    """The server reads both numbers from this text (backend/scraper/sources/jobspy.py, _TRIED)."""
+    return (f"response status code 429 after {tries} {'try' if tries == 1 else 'tries'} "
+            f"({pages} page{'' if pages == 1 else 's'} read)")
+
+
 def run_search(params: dict, stop, session=None, max_pages: int = max_results) -> dict:
     """{status, stopped, error, pages, rows} for one search; `stop` is a threading.Event that ends
-    it between two pages. The rows of the pages read before a refusal are kept."""
+    it between two requests. The rows of the pages read before a refusal are kept."""
     wanted = max(1, min(int(params["results_wanted"]), max_results))
     low, high = (float(p) for p in params["page_delay"])
     low = max(MIN_DELAY, low)
@@ -50,13 +59,16 @@ def run_search(params: dict, stop, session=None, max_pages: int = max_results) -
         session = create_session(RequestsRotating(None, clear_cookies=True), board.scraper_input, headers)
         session.trust_env = False   # no proxy from the environment
     out = {"status": "ok", "stopped": "", "error": "", "pages": 0, "rows": []}
-    seen, known_pages, start = set(), 0, 0
+    seen, known_pages, start, tries = set(), 0, 0, 0
 
     while len(out["rows"]) < wanted and start < max_results and out["pages"] < max_pages:
-        if start:
-            delay = random.uniform(low, high)
+        if start or tries:
+            delay = random.uniform(low, high) + (random.uniform(*RETRY_WAIT) if tries else 0)
             if time.monotonic() + delay > deadline:
-                out["stopped"] = "time_limit"
+                if tries:       # the time ran out on a page LinkedIn kept refusing
+                    out.update(status="rate_limited", error=_limited(tries, out["pages"]))
+                else:
+                    out["stopped"] = "time_limit"
                 break
             if stop.wait(delay):
                 out["stopped"] = "shutdown"
@@ -68,10 +80,17 @@ def run_search(params: dict, stop, session=None, max_pages: int = max_results) -
             out.update(status="error", error=f"no answer from LinkedIn ({type(e).__name__})")
             break
         code = response.status_code
-        if code != 200:
-            status = "rate_limited" if code == 429 else "blocked" if code in REFUSALS else "error"
-            out.update(status=status, error=f"response status code {code}")
+        if code == 429:
+            tries += 1
+            log.info("page %s: 429, try %s of %s", out["pages"] + 1, tries, TRIES)
+            if tries < TRIES:
+                continue
+            out.update(status="rate_limited", error=_limited(tries, out["pages"]))
             break
+        if code != 200:
+            out.update(status="blocked" if code in REFUSALS else "error", error=f"response status code {code}")
+            break
+        tries = 0
         cards = BeautifulSoup(response.text, "html.parser").find_all(class_="base-search-card")
         if not cards:
             if response.text.strip() != empty_page:

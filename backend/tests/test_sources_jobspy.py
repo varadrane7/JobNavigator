@@ -80,3 +80,29 @@ def test_set_linkedin_page_delay_tolerates_a_jobspy_without_the_attribute(monkey
     monkeypatch.delattr(jl.LinkedIn, "delay")
     src._set_linkedin_page_delay()
     assert not hasattr(jl.LinkedIn, "delay")
+
+
+@pytest.mark.parametrize("refusals, rows, error", [
+    (3, 3, None),
+    (99, 0, "429: rate-limited by the board on the first page; no jobs were kept (the next page was tried 8 times)"),
+])
+def test_the_server_tries_a_429_page_again(monkeypatch, test_db, refusals, rows, error):
+    """LinkedIn's guest search answers 429 at random; jobspy gave up at the first one."""
+    from types import SimpleNamespace as NS
+    from jobspy.util import RequestsRotating
+    from backend.scraper.sources import jobspy as src
+    page = "".join(
+        f'<div class="base-search-card" data-entity-urn="urn:li:jobPosting:{i}"><h3 class="base-search-card__title">Job {i}</h3>'
+        f'<h4 class="base-search-card__subtitle">Acme</h4><span class="job-search-card__location">New York, NY</span></div>'
+        for i in range(4000000100, 4000000103))
+    asked, waits = [], []
+
+    def get(self, url, **kw):
+        asked.append(kw["params"]["start"])
+        return NS(status_code=429 if len(asked) <= refusals else 200, text=page, url=url)
+    monkeypatch.setattr(RequestsRotating, "get", get)
+    monkeypatch.setattr(src.time, "sleep", waits.append)
+    df = src.scrape_boards({"site_name": ["linkedin"], "search_term": "sre", "location": "NYC", "results_wanted": 30, "hours_old": 24})
+    assert len(df) == rows and src._errors_of(df).get("linkedin") == error
+    assert asked == [0] * (4 if rows else src.LINKEDIN_TRIES)
+    assert len(waits) == len(asked) - 1 and all(14 <= w <= 35 for w in waits)

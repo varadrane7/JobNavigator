@@ -393,6 +393,17 @@ class LiUsage(Base):
     n = Column(Integer, nullable=False, default=0)
 
 
+class LinkedinCooldown(Base):
+    """An asker that LinkedIn refused, and until when it is left alone (scraper/_shared/linkedin_rest.py).
+    Install-wide: `key` is "guest:server" or "session:<cookie jar>", so accounts sharing a jar share the rest."""
+    __tablename__ = "linkedin_cooldowns"
+
+    key = Column(String, primary_key=True)
+    until = Column(DateTime(timezone=True), nullable=False)
+    strikes = Column(Integer, nullable=False, default=0)             # refusals in a row
+    reason = Column(String(200), nullable=True)
+
+
 class LiEntityId(Base):
     """LinkedIn's numeric id for a company or a school, install-wide: `kind` is "company" or "school",
     `name_key` is curator/names.company_key of its name. Facet searches (curator/linkedin_people.py) filter by

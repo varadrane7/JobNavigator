@@ -11,7 +11,9 @@ load with one atomic statement per counter (`INSERT ... ON CONFLICT DO UPDATE ..
 so threads and processes cannot both pass a check-then-increment race.
 It fails CLOSED: when the count cannot be read or the load cannot be recorded, the load is refused
 and the error is logged, because a load that could not be recorded could be granted again after a
-restart. The cooldown after a 429 stays process-local (a restart means a fresh look at the session).
+restart. The cooldown after a 429, checkpoint or login wall is in the database too (table
+linkedin_cooldowns), so a release or a restart does not end it: LinkedIn still refuses the session.
+Signing the session in again clears it (`clear`). It holds for every caller, manual runs included.
 Callers draw on the daily total only; it is never exceeded.
 """
 import logging
@@ -19,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
+from backend.scraper._shared import linkedin_rest
 from backend.tz import local_today
 
 logger = logging.getLogger("jobnavigator.curator.linkedin")
@@ -28,7 +31,7 @@ DEFAULT_CAP = {MOCK: 60, MAIN: 15}
 DEFAULT_COOLDOWN_HOURS = 6
 
 _OFF: set = set()    # (day, kind) of faceted query types LinkedIn ignored, this process
-_COOL: dict = {}     # jar -> aware datetime the cooldown ends
+_COOL: dict = {}     # jar -> (until, reason) of a cooldown the database could not record
 
 
 def _jar(which: str) -> str:
@@ -159,12 +162,32 @@ def unusable(kind: str) -> bool:
         return True          # unreadable: do not spend on a query type that may be dropped
 
 
+def _cool_key(jar: str) -> str:
+    return f"session:{jar}"
+
+
+def cooldown(which: str):
+    """(until, reason) while this session is left alone, else None."""
+    from backend.models.db import SessionLocal
+    jar = _jar(which)
+    kept = _COOL.get(jar)
+    if kept and kept[0] <= datetime.now(timezone.utc):
+        _COOL.pop(jar, None)
+        kept = None
+    try:
+        db = SessionLocal()
+        try:
+            return linkedin_rest.get(db, _cool_key(jar)) or kept
+        finally:
+            db.close()
+    except Exception as e:          # the usage count is unreadable then too, and refuses the load
+        logger.error(f"LinkedIn cooldown cannot be read from the database ({e})")
+        return kept
+
+
 def cooling_until(which: str):
-    until = _COOL.get(_jar(which))
-    if until and until <= datetime.now(timezone.utc):
-        _COOL.pop(_jar(which), None)
-        return None
-    return until
+    entry = cooldown(which)
+    return entry[0] if entry else None
 
 
 def available(which: str) -> bool:
@@ -189,8 +212,33 @@ def take(which: str) -> bool:
 
 def cool(which: str, why: str = "rate-limited") -> None:
     hours = _setting_int("linkedin_cooldown_hours", DEFAULT_COOLDOWN_HOURS)
-    _COOL[_jar(which)] = datetime.now(timezone.utc) + timedelta(hours=hours)
+    jar = _jar(which)
+    try:
+        from backend.models.db import SessionLocal
+        db = SessionLocal()
+        try:
+            linkedin_rest.put(db, _cool_key(jar), hours * 3600, why)
+        finally:
+            db.close()
+    except Exception as e:
+        logger.error(f"LinkedIn cooldown not recorded in the database ({e}); kept until the next restart")
+        _COOL[jar] = (datetime.now(timezone.utc) + timedelta(hours=hours), why)
     logger.warning(f"LinkedIn {which} session {why}: left alone for {hours} h")
+
+
+def clear(which: str) -> None:
+    """The session was signed in again: LinkedIn may be asked."""
+    jar = _jar(which)
+    _COOL.pop(jar, None)
+    try:
+        from backend.models.db import SessionLocal
+        db = SessionLocal()
+        try:
+            linkedin_rest.clear(db, _cool_key(jar))
+        finally:
+            db.close()
+    except Exception as e:
+        logger.error(f"LinkedIn cooldown of the {which} session not cleared ({e})")
 
 
 def status() -> dict:
@@ -208,10 +256,11 @@ def reset_all() -> None:
     _COOL.clear()
     _OFF.clear()
     try:
-        from backend.models.db import LiUsage, SessionLocal
+        from backend.models.db import LinkedinCooldown, LiUsage, SessionLocal
         db = SessionLocal()
         try:
             db.query(LiUsage).delete()
+            db.query(LinkedinCooldown).delete()
             db.commit()
         finally:
             db.close()
@@ -220,6 +269,6 @@ def reset_all() -> None:
 
 
 def forget_process_state() -> None:
-    """Tests: what an app restart loses (memory only); the day's count in the database stays."""
+    """Tests: what an app restart loses (memory only); the day's count and the cooldowns in the database stay."""
     _COOL.clear()
     _OFF.clear()
