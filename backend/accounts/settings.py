@@ -158,7 +158,7 @@ _SECTIONS = [
     ("gmail", "Gmail", OWN_ALWAYS, OWN, [], ["gmail_processed_ids", "gmail_check_state", "gmail_refresh_token", "gmail_token_status"]),
     # account_cookie_secret: HMAC key of the jn_account cookie (MT-10); never served.
     # telemetry_install_id / telemetry_last_sent_at: telemetry state, never served.
-    ("system", "System", OWNER_ONLY, INHERIT, [], ["llm_seeded_models", "llm_local_seed_cleared", "account_cookie_secret",
+    ("system", "System", OWNER_ONLY, INHERIT, [], ["llm_seeded_models", "invites_cap_raised", "llm_local_seed_cleared", "account_cookie_secret",
                                                    "telemetry_install_id", "telemetry_last_sent_at"]),
 ]
 
