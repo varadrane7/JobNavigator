@@ -874,7 +874,7 @@ async def _score_base_and_tailored(job, jd: str, base_json: dict, tailored: dict
              "Tailored": _resume_to_score_text({k: v for k, v in tailored.items() if not k.startswith("_")})}
     try:
         res = await score_job_sync(SimpleNamespace(id=job.id, company=job.company, title=job.title),
-                                   texts, db=None, depth="light", preloaded_text=jd)
+                                   texts, db=None, depth="light", preloaded_text=jd, gate="tailor_scoring")
     except Exception as e:
         logger.warning(f"pick-tailor scoring failed: {e}")
         res = None

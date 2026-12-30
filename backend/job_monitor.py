@@ -73,6 +73,9 @@ class TaskLimiter:
 _LIMIT_SOURCES: dict[str, tuple[Optional[str], int]] = {
     "scoring": ("scoring_max_concurrent", 5),
     "tailoring": ("tailoring_max_concurrent", 2),
+    # The base-against-tailored comparison of one tailoring. The user waits for it on an open
+    # request, so it does not queue behind a bulk "Score N unscored" run in "scoring".
+    "tailor_scoring": (None, 2),
     # Page caching is httpx + BeautifulSoup and, on thin pages, a whole
     # Chromium. Four at a time is the difference between ~300 MB and the 2.5 GB
     # the box hit; it is deliberately not user-tunable.

@@ -284,3 +284,33 @@ def test_fill_page_swaps_in_shorter_wordings_when_the_floors_still_overflow():
 
     out = asyncio.run(pt.fill_page(data, [], pages, bank=bank))
     assert out["pages"] == 1 and out["shortened"] == 1 and data["experience"][0]["bullets"] == ["Short Kotak bullet."]
+
+
+@pytest.mark.asyncio
+async def test_comparison_does_not_wait_for_bulk_scoring(test_db, monkeypatch):
+    """A "Score N unscored" run holds every scoring slot for minutes; the tailoring request is open meanwhile."""
+    import asyncio
+    from types import SimpleNamespace
+    import backend.job_monitor as jm
+    from backend.analyzer import cv_scorer
+    from backend.api import routes_resumes as rr
+
+    async def fake_inner(*a, **kw):
+        return {"scores": {"Base": 60, "Tailored": 70}}
+    monkeypatch.setattr(cv_scorer, "_score_job_inner", fake_inner)
+    jm.reset_limiter()
+    gate, release = jm.get_limiter("scoring"), asyncio.Event()
+
+    async def hold():
+        async with gate:
+            await release.wait()
+    holders = [asyncio.create_task(hold()) for _ in range(gate.value)]
+    await asyncio.sleep(0)
+    try:
+        out = await asyncio.wait_for(rr._score_base_and_tailored(
+            SimpleNamespace(id=None, company="Acme", title="Dev"), JD, BASE, BASE), timeout=2)
+    finally:
+        release.set()
+        await asyncio.gather(*holders)
+        jm.reset_limiter()
+    assert out["tailored"] == 70 and out["recommend"] == "tailored"

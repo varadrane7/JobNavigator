@@ -9,6 +9,8 @@ Releases are named major.minor ("3.0"); tags before 3.0 carry a `.0` patch (`v2.
 ## [Unreleased]
 
 ### Changed
+- **Tailoring no longer waits for bulk scoring**: the base-against-tailored comparison has its own two slots, so tailoring a résumé during a long "Score N unscored" run answers without queueing behind it.
+- **Connector: `add_job` takes the posting text** (`description`): the job is stored with it and scored at once, and a known job without text gets it. Hiring Cafe pages refuse the server, so jobs added from there by link alone could not be scored.
 - **Runner CLIs**: Claude Code 2.1.334, Antigravity 1.5.7. Antigravity's default models are now `gemini-4-hydrogen-{low,medium,high,xhigh}` and the curator's default follows; saved settings are not changed.
 - **CLI errors**: a Claude Code call that exits with an error shows the reason from its JSON output, and a model id the Claude Code or Antigravity CLI does not know fails once, naming the fix, instead of being retried.
 - **Download names carry no job number**: a tailored résumé downloads as `{Name}_Resume`, a base résumé as `{Name}_{Type}_Resume` (`{Name}_Resume` when it is called General), a cover letter as `{Name}_{Company}_CoverLetter`. The number and the base name told an employer the file was one of many.

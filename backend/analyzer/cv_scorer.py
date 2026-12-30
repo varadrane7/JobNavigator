@@ -359,9 +359,11 @@ async def _get_job_text(job: Job, db=None) -> str | None:
     return text
 
 
-async def score_job_sync(job: Job, cv_texts: dict, db=None, depth="light", preloaded_text: str = None) -> dict:
-    """Score a job against all provided CV versions under the global scoring semaphore; depth='full' includes a detailed report."""
-    sem = _get_scoring_semaphore()
+async def score_job_sync(job: Job, cv_texts: dict, db=None, depth="light", preloaded_text: str = None,
+                         gate: str = "scoring") -> dict:
+    """Score a job against all provided CV versions under the global scoring semaphore; depth='full' includes a detailed report. `gate` names another job_monitor limiter for a caller that must not wait behind bulk scoring."""
+    from backend.job_monitor import get_limiter
+    sem = _get_scoring_semaphore() if gate == "scoring" else get_limiter(gate)
     async with sem:
         return await _score_job_inner(job, cv_texts, db, depth, preloaded_text)
 

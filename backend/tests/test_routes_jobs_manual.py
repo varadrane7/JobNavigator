@@ -82,3 +82,58 @@ def test_other_sources_are_refused(test_db, source):
         _add(test_db, source=source)
     assert e.value.status_code == 400
     assert test_db.query(Job).count() == 0
+
+
+TEXT = "We build payment services in Python and PostgreSQL. " * 5
+
+
+def test_a_given_description_is_stored_and_scored_without_a_fetch(test_db):
+    """hiring.cafe pages refuse the server, so the agent that read the page sends its text."""
+    bg = BackgroundTasks()
+    create_manual_job({"title": "Dev", "company": "Acme", "url": "https://hiringcafe.com/job/dev-1",
+                       "source": "hiring_cafe", "description": TEXT}, bg, db=test_db)
+    assert test_db.query(Job).one().description == TEXT.strip()
+    assert [t.func.__name__ for t in bg.tasks] == ["_score_added_job"]
+
+
+def test_a_known_posting_without_text_gets_it(test_db):
+    _add(test_db)
+    job = test_db.query(Job).one()
+    job.cv_scores = {"_skipped": "no_text_available"}
+    test_db.commit()
+    bg = BackgroundTasks()
+    body = {"title": "Senior Backend Engineer", "company": "Acme", "url": "https://acme.test/jobs/1"}
+    out = create_manual_job({**body, "description": TEXT}, bg, db=test_db)
+    test_db.refresh(job)
+    assert out["created"] is False and job.description == TEXT.strip() and not job.cv_scores
+    assert [t.func.__name__ for t in bg.tasks] == ["_score_added_job"]
+
+    again = BackgroundTasks()
+    create_manual_job({**body, "description": "Other text. " * 20}, again, db=test_db)
+    test_db.refresh(job)
+    assert job.description == TEXT.strip() and not again.tasks
+
+
+def test_text_for_an_applied_posting_keeps_status_and_is_not_scored(test_db):
+    _add(test_db)
+    job = test_db.query(Job).one()
+    job.status = "applied"
+    test_db.commit()
+    bg = BackgroundTasks()
+    create_manual_job({"title": "Senior Backend Engineer", "company": "Acme", "url": "https://acme.test/jobs/1",
+                       "description": TEXT}, bg, db=test_db)
+    test_db.refresh(job)
+    assert job.status == "applied" and job.description and not bg.tasks
+
+
+@pytest.mark.asyncio
+async def test_score_added_job_launches_one_run(test_db, monkeypatch):
+    import backend.job_monitor as jm
+    from backend.api import routes_jobs
+    _add(test_db)
+    calls = []
+    monkeypatch.setattr(jm, "launch_background", lambda *a, **kw: calls.append((a, kw)))
+    job_id = str(test_db.query(Job).one().id)
+    await routes_jobs._score_added_job(job_id)
+    (args, kw), = calls
+    assert args[0] == "analyze_job" and kw["func_kwargs"]["job_id"] == job_id

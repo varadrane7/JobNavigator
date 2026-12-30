@@ -128,11 +128,13 @@ _REST_OPS = (
        "minutes). Save it with curl -fsSLOJ '<url>'. When the host in url is wrong (a proxy changes it), join path to "
        "the dashboard address. For a lasting public link use resume_link.",
        _schema({"resume_id": _S, "cover_letter_id": _S}), False, _get_pdf_link),
-    Op("add_job", "Add one job found outside the searches; the server then reads the posting page for the "
-       "description. source names the board it was found on when an agent collects it there; keep manual for a job the "
+    Op("add_job", "Add one job found outside the searches. description is the full text of the posting: give it "
+       "whenever you have the page open, and always for hiring_cafe, whose pages refuse the server; the job is then "
+       "scored at once. Without it the server tries to read the posting page, and a job with no text cannot be scored "
+       "or tailored to. source names the board it was found on when an agent collects it there; keep manual for a job the "
        "user found. A posting the account already has is not added again: the reply has its id, created false and its "
-       "current status.",
-       _schema({"title": _S, "company": _S, "url": _S, "location": _S,
+       "current status, and a missing description is filled in.",
+       _schema({"title": _S, "company": _S, "url": _S, "location": _S, "description": _S,
                 "status": {"type": "string", "enum": ["new", "saved"], "default": "saved"},
                 "source": {"type": "string", "enum": ["manual", "hiring_cafe", "wellfound", "ycombinator"],
                            "default": "manual"}}, ["title", "company", "url"]), True, _add_job),

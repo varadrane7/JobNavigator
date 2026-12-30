@@ -992,6 +992,29 @@ MANUAL_JOB_STATUSES = {"new", "saved"}
 # the others are boards an agent reads in a browser and passes on (for example the
 # scheduled Hiring Cafe run), so their jobs count under that board's source.
 MANUAL_JOB_SOURCES = {"manual", "hiring_cafe", "wellfound", "ycombinator"}
+# Shorter than this the scorer treats a job as having no text (cv_scorer._job_text_from_row).
+MIN_JOB_TEXT = 50
+
+
+async def _score_added_job(job_id: str) -> None:
+    """Score a job that arrived with its posting text. No search or company rule covers a job an
+    agent adds, so the scheduled scoring pass never takes it."""
+    from backend.accounts.settings import get_setting
+    from backend.analyzer.cv_scorer import score_single_job
+    from backend.job_monitor import JobAlreadyRunningError, launch_background
+    from backend.models.db import SessionLocal
+    with SessionLocal() as db:
+        depth = get_setting(db, "scoring_default_depth") or "light"
+    try:
+        launch_background("analyze_job", score_single_job, scope_key=job_id, target_job_id=_uuid_of(job_id),
+                          func_kwargs={"job_id": job_id, "depth": depth}, meta={"depth": depth})
+    except JobAlreadyRunningError:
+        pass
+
+
+def _uuid_of(value):
+    import uuid as _uuid
+    return _uuid.UUID(str(value))
 
 
 @router.post("/manual")
@@ -1002,6 +1025,9 @@ def create_manual_job(body: dict, background_tasks: BackgroundTasks, db: Session
     url = str_field(body, "url")
     status = str_field(body, "status") or "new"
     source = str_field(body, "source") or "manual"
+    description = str_field(body, "description")[:30_000]
+    if len(description) <= MIN_JOB_TEXT:
+        description = ""
     if not title or not company or not url:
         raise HTTPException(status_code=400, detail="title, company, and url are required")
     if status not in MANUAL_JOB_STATUSES:
@@ -1017,8 +1043,19 @@ def create_manual_job(body: dict, background_tasks: BackgroundTasks, db: Session
     content_hash = make_content_hash(company, title)
     existing = _known_posting(db, external_id, content_hash, url)
     if existing:
-        # Report the row, change nothing: an `applied` or `ignored` posting must
+        # Report the row and keep its status: an `applied` or `ignored` posting must
         # not fall back to `new` because the user pasted its URL a second time.
+        # Only a missing posting text is filled in.
+        if description and not (existing.description or "").strip():
+            existing.description = description
+            apply_arrangement_to_job(existing)
+            apply_location_to_job(existing)
+            unscored = existing.best_cv_score is None
+            if unscored:
+                existing.cv_scores = None     # drop a "_skipped: no_text_available" mark
+            db.commit()
+            if unscored and existing.status in MANUAL_JOB_STATUSES:
+                background_tasks.add_task(_score_added_job, str(existing.id))
         return {"id": str(existing.id), "created": False, "status": existing.status}
 
     job = Job(
@@ -1030,19 +1067,24 @@ def create_manual_job(body: dict, background_tasks: BackgroundTasks, db: Session
         source=source,     # "manual" is the marker the hand-logged application path uses
         status=status,
         location=str_field(body, "location") or None,
+        description=description or None,
         # `saved` and status='saved' move together everywhere else in the feed.
         saved=(status == "saved"),
         # A row the user typed in is not an unseen find; one an agent found on a board is.
         seen=(source == "manual"),
     )
     # A hand-added job has to answer the feed's Location and Work filters like any
-    # other. There is no description yet, so only the title and a typed-in
-    # location can say anything; the background fetch below covers the rest.
+    # other. Without a description only the title and a typed-in location can say
+    # anything; the background fetch below covers the rest.
     apply_arrangement_to_job(job)
     apply_location_to_job(job)
     db.add(job)
     db.commit()
     db.refresh(job)
+
+    if description:
+        background_tasks.add_task(_score_added_job, str(job.id))
+        return {"id": str(job.id), "created": True, "status": job.status}
 
     # The enrichment the hand-logged application path runs: without it the first
     # score, tailor or cover letter pays for the fetch.
