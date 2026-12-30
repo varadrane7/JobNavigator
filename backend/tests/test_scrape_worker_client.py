@@ -81,12 +81,29 @@ def test_rows_pass_the_servers_schema():
 
 
 @pytest.mark.parametrize("reply, status", [
-    (Reply(429, text=""), "rate_limited"), (Reply(999, text=""), "blocked"), (Reply(text="<html>sign in</html>"), "blocked"),
+    (Reply(403, text=""), "blocked"), (Reply(999, text=""), "blocked"), (Reply(text="<html>sign in</html>"), "blocked"),
     (Reply(500, text=""), "error"), (requests.ConnectionError("x"), "error")])
 def test_a_refusal_ends_the_search_and_keeps_the_rows(reply, status):
     board = Board(_page(4000000100), reply, _page(4000000120))
     out = _run(board)
     assert (out["status"], len(out["rows"]), len(board.starts)) == (status, 10, 2)
+
+
+def test_a_429_is_tried_again_on_the_same_page():
+    """LinkedIn answers 429 at random: 11 of 16 requests, mixed with good ones."""
+    no, stop = Reply(429, text=""), NoWait()
+    board = Board(no, no, _page(4000000100), no, _page(4000000110, 3))
+    out = _run(board, stop)
+    assert (out["status"], out["pages"], len(out["rows"]), board.starts) == ("ok", 2, 13, [0, 0, 0, 10, 10])
+    assert all(14 <= w <= 35 for w in stop.waits[:2] + stop.waits[3:]) and 8 <= stop.waits[2] <= 15
+    # eight in a row end it, with the rows so far and the count
+    board = Board(_page(4000000100), *[no] * 9)
+    out = _run(board)
+    assert (out["status"], len(out["rows"]), len(board.starts)) == ("rate_limited", 10, 1 + search.TRIES)
+    assert out["error"] == "response status code 429 after 8 tries (1 page read)"
+    # so does the deadline of the task
+    out = _run(Board(no), max_seconds=5)
+    assert (out["status"], out["error"]) == ("rate_limited", "response status code 429 after 1 try (0 pages read)")
 
 
 def test_stops_after_known_pages_and_returns_their_rows():

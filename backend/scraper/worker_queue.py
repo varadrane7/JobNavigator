@@ -3,11 +3,12 @@
 A worker (worker/, see docs/SCRAPE-WORKER.md) polls JobNavigator, takes one search at a time
 and posts the raw rows back. `scrape_boards` (sources/jobspy.py) uses this module as:
 
-    ticket = submit(kwargs)     # None: off, or no worker is there -> the local path
+    ticket = submit(kwargs)     # None: off, or no worker can take it -> the local path
     df = wait(ticket)           # None: nobody took the task     -> the local path
 
-While every connected worker is resting after a refusal, LinkedIn is skipped, not searched from
-here: moving on to the next address is what a refusal asks us not to do.
+While every connected worker is resting after a refusal, LinkedIn is searched from this server,
+signed out and without a proxy. The server has a cooldown of its own (`resting`, `note_server_run`):
+once LinkedIn refuses it too, LinkedIn is skipped until one of them is rested.
 
 Once a worker has taken a task, its outcome is final for that run: a failure, a timeout or a
 429 is reported as LinkedIn's board error and the search is not fetched again, here or on
@@ -32,7 +33,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.accounts.context import current_account, unscoped
 from backend.accounts.settings import get_install_setting, get_setting
-from backend.models.db import Job, ScrapeTask, ScrapeWorker, Search, SessionLocal
+from backend.models.db import Job, LinkedinCooldown, ScrapeTask, ScrapeWorker, Search, SessionLocal
+from backend.scraper._shared import linkedin_rest
 
 logger = logging.getLogger("jobnavigator.scraper.worker_queue")
 
@@ -42,14 +44,14 @@ CLAIM_SECONDS = 60          # how long a task waits for a free worker before the
 POLL_SECONDS = 10           # how often an idle worker asks
 WAIT_POLL = 2.0             # how often the waiting search looks at its task
 MAX_ATTEMPTS = 2            # a lease that ran out is handed out once more
-MAX_BUDGET = 45 * 60        # the longest one search may take on a worker
+MAX_BUDGET = 15 * 60        # the longest one search may take on a worker, its retries included
+TRIES_ALLOWED = 4           # tries per page the budget leaves time for (a 429 is tried again)
 SPARE_SECONDS = 60          # the worker stops this long before the task's deadline
 KEEP_DAYS = 3               # finished tasks are deleted after this
 MAX_KNOWN_IDS = 2000
 MAX_ROWS = 1000             # LinkedIn's guest search ends there (jobspy max_results)
 PAGE_ROWS = 10
-COOLDOWN_FIRST = 30 * 60    # after a refusal: 30 min, doubling to 6 h
-COOLDOWN_MAX = 6 * 3600
+SERVER = "guest:server"     # this server's row in linkedin_cooldowns
 
 _LINKEDIN_URL = re.compile(r"https://(?:[a-z]{2,3}\.)?linkedin\.com/jobs/view/(?:[^/?#\s]*-)?(\d{5,20})/?(?:\?[^#\s]*)?")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
@@ -156,17 +158,26 @@ def _leased_worker_ids(db) -> set:
     return {r[0] for r in db.query(ScrapeTask.worker_id).filter(ScrapeTask.status == "leased")}
 
 
+def _cooling_until(worker) -> Optional[datetime]:
+    """When the worker's rest ends. A rest after a 429 set before those became short (up to 6 h) is
+    cut to today's longest."""
+    until = _utc(worker.cooling_until)
+    if until and worker.last_result_at and (worker.last_result or "").endswith(", then 429"):
+        until = min(until, _utc(worker.last_result_at) + timedelta(seconds=linkedin_rest.LIMITED_MAX))
+    return until
+
+
 def _free_workers(db, now) -> list:
     """Workers seen just now that are neither cooling down after a refusal nor busy."""
     busy = _leased_worker_ids(db)
     rows = db.query(ScrapeWorker).filter(ScrapeWorker.revoked_at.is_(None),
                                          ScrapeWorker.last_seen_at >= now - timedelta(seconds=SEEN_SECONDS)).all()
-    return [w for w in rows if w.id not in busy and not (w.cooling_until and _utc(w.cooling_until) > now)]
+    return [w for w in rows if w.id not in busy and not ((end := _cooling_until(w)) and end > now)]
 
 
 def _resting_until(db, now) -> Optional[datetime]:
     """When the first connected worker is ready again, if all of them are cooling down; else None."""
-    ends = [_utc(w.cooling_until) for w in
+    ends = [_cooling_until(w) for w in
             db.query(ScrapeWorker).filter(ScrapeWorker.revoked_at.is_(None),
                                           ScrapeWorker.last_seen_at >= now - timedelta(seconds=SEEN_SECONDS))]
     return min(ends) if ends and all(e and e > now for e in ends) else None
@@ -180,7 +191,7 @@ def list_workers(db) -> list:
         return _utc(ts).isoformat() if ts else None
     out = []
     for w in db.query(ScrapeWorker).filter(ScrapeWorker.revoked_at.is_(None)).order_by(ScrapeWorker.created_at):
-        seen, cooling = _utc(w.last_seen_at), _utc(w.cooling_until)
+        seen, cooling = _utc(w.last_seen_at), _cooling_until(w)
         out.append({"id": str(w.id), "name": w.name, "created_at": iso(w.created_at), "last_seen_at": iso(seen),
                     "online": bool(seen and seen >= now - timedelta(seconds=SEEN_SECONDS)), "busy": w.id in busy,
                     "cooling_until": iso(cooling) if cooling and cooling > now else None,
@@ -211,7 +222,7 @@ def claim(db, worker_id) -> tuple:
     # The worker row is locked first, so two containers with one token still run one search at a time.
     worker = (db.query(ScrapeWorker).filter(ScrapeWorker.id == worker_id, ScrapeWorker.revoked_at.is_(None))
               .populate_existing().with_for_update().first())
-    waits = [_utc(t) for t in (worker.cooling_until, worker.ready_at) if t] if worker else []
+    waits = [_utc(t) for t in (_cooling_until(worker), worker.ready_at) if t] if worker else []
     left = max([(t - now).total_seconds() for t in waits], default=0)
     if worker is None or left > 0 or worker_id in _leased_worker_ids(db):
         db.commit()
@@ -255,19 +266,19 @@ def complete(db, worker_id, result: WorkerResult) -> bool:
     now = _now()
     worker = (db.query(ScrapeWorker).filter(ScrapeWorker.id == worker_id)
               .populate_existing().with_for_update().first())
-    stored = {"status": result.status, "stopped": result.stopped, "error": result.error,
+    stored = {"status": result.status, "stopped": result.stopped, "error": result.error, "pages": result.pages,
               "rows": [r.model_dump(mode="json") for r in result.rows]}
     accepted = bool(_held(db, worker_id, result).update(
         {"status": "done", "result": stored, "finished_at": now}, synchronize_session=False))
     refused = result.status in ("rate_limited", "blocked")
-    cooling = worker.cooling_until and _utc(worker.cooling_until) > now
+    cooling = worker.cooling_until and _cooling_until(worker) > now
     # A late 429 still counts, but the same one sent twice does not count twice.
     if refused and (accepted or not cooling):
-        worker.strikes = (worker.strikes or 0) + 1
-        seconds = min(COOLDOWN_MAX, COOLDOWN_FIRST * 2 ** min(worker.strikes - 1, 10))
-        worker.cooling_until = now + timedelta(seconds=seconds)
-        logger.warning(f"Scrape worker '{worker.name}': LinkedIn refused it ({result.status}), "
-                       f"cooling down for {seconds // 60} min")
+        worker.strikes, seconds = linkedin_rest.refusal(worker.strikes, result.status == "rate_limited",
+                                                        result.pages or len(result.rows))
+        worker.cooling_until = now + timedelta(seconds=seconds) if seconds else None
+        logger.warning(f"Scrape worker '{worker.name}': LinkedIn refused it ({result.status}) after "
+                       f"{result.pages} pages, " + (f"cooling down for {seconds // 60} min" if seconds else "no cooldown"))
     elif accepted and result.status == "ok" and result.stopped != "shutdown":
         worker.strikes, worker.cooling_until = 0, None
     if accepted:
@@ -284,9 +295,8 @@ def complete(db, worker_id, result: WorkerResult) -> bool:
 
 @dataclass
 class Ticket:
-    task_id: Optional[uuid.UUID]
+    task_id: uuid.UUID
     expires_at: datetime
-    skipped: str = ""       # why LinkedIn is left out of this run; there is no task then
 
 
 def known_linkedin_ids(db, hours_old: int) -> list:
@@ -321,13 +331,8 @@ def submit(kwargs: dict) -> Optional[Ticket]:
         now = _now()
         _sweep(db, now)
         free = _free_workers(db, now)
-        resting = None if free else _resting_until(db, now)
-        if resting:
-            minutes = max(1, math.ceil((resting - now).total_seconds() / 60))
-            logger.info(f"Every scrape worker is resting: LinkedIn is skipped for {minutes} min")
-            return Ticket(None, now, f"skipped: the scrape workers rest for {minutes} min more after LinkedIn refused them")
         if not free:
-            logger.info("No scrape worker is free: LinkedIn is searched from this server")
+            logger.info("No scrape worker is free: LinkedIn is left to this server")
             return None
         wanted = min(int(kwargs.get("results_wanted") or 50), MAX_ROWS)
         hours = int(kwargs.get("hours_old") or 24)
@@ -336,7 +341,7 @@ def submit(kwargs: dict) -> Optional[Ticket]:
             stop_after = max(0, int(get_install_setting(db, "scrape_worker_known_pages", "2")))
         except (TypeError, ValueError):
             stop_after = 2
-        budget = int(min(MAX_BUDGET, 60 + math.ceil(wanted / PAGE_ROWS) * (delay[1] + 20)))
+        budget = int(min(MAX_BUDGET, 60 + math.ceil(wanted / PAGE_ROWS) * (delay[1] + 20) * TRIES_ALLOWED))
         params = {"search_term": str(kwargs.get("search_term") or ""), "location": str(kwargs.get("location") or ""),
                   "results_wanted": wanted, "hours_old": hours, "page_delay": list(delay),
                   "stop_after_known_pages": stop_after,
@@ -362,8 +367,6 @@ def submit(kwargs: dict) -> Optional[Ticket]:
 
 def cancel(ticket: Ticket) -> bool:
     """Take back a task that no worker ever had. False: one has it, or had it."""
-    if ticket.task_id is None:
-        return False
     db = SessionLocal()
     try:
         done = (db.query(ScrapeTask)
@@ -389,19 +392,95 @@ def _frame(rows=(), error: str = ""):
 
 
 def _result_frame(task):
+    from backend.scraper.sources.jobspy import kept_text, rate_limited_text
     result = task.result or {}
-    error = {"ok": "", "rate_limited": "response status code 429"}.get(
-        result.get("status"), result.get("error") or "the scrape worker got no answer from LinkedIn")
-    if not error and result.get("stopped") == "shutdown":
-        error = "the scrape worker was stopped; jobs from the earlier pages were kept"
-    return _frame((result.get("rows") or [])[:task.params.get("results_wanted") or MAX_ROWS], error)
+    rows = (result.get("rows") or [])[:task.params.get("results_wanted") or MAX_ROWS]
+    kept = kept_text(len(rows), result.get("pages"))
+    status, why = result.get("status"), result.get("error") or "no answer from LinkedIn"
+    error = ""
+    if status == "rate_limited":
+        error = rate_limited_text(why, len(rows), result.get("pages"))
+    elif status == "blocked":
+        error = f"LinkedIn refused the scrape worker {kept} ({why})"
+    elif status != "ok":
+        error = f"the scrape worker stopped {kept} ({why})"
+    elif result.get("stopped") == "shutdown":
+        error = f"the scrape worker was stopped {kept}"
+    return _frame(rows, error)
+
+
+# ── This server's own turn ───────────────────────────────────────────────────
+
+# jobspy's words for a 429, and for a refusal: the status, or a page that is no result page.
+_LIMITED = re.compile(r"too many 429|status code 429\b")
+_REFUSED = re.compile(r"status code (?:403|999)\b|\(blocked\?\)")
+
+
+def resting() -> tuple:
+    """(until every connected worker rests, until this server rests); None for one that does not."""
+    try:
+        db = SessionLocal()
+        try:
+            server = linkedin_rest.get(db, SERVER)
+            return (_resting_until(db, _now()) if enabled(db) else None), (server[0] if server else None)
+        finally:
+            db.close()
+    except Exception as e:
+        logger.warning(f"Could not read who is resting from LinkedIn: {e}")
+        return None, None
+
+
+def left_alone(proxies: bool = False) -> bool:
+    """Whether a LinkedIn search started now would be skipped: nobody is there to ask."""
+    workers, server = resting()
+    if not server or workers:
+        return bool(server)
+    if proxies:                 # a search through the user's proxies does not come from this address
+        return False
+    db = SessionLocal()
+    try:
+        return not (enabled(db) and db.query(ScrapeWorker.id).filter(
+            ScrapeWorker.revoked_at.is_(None),
+            ScrapeWorker.last_seen_at >= _now() - timedelta(seconds=SEEN_SECONDS)).first())
+    finally:
+        db.close()
+
+
+def skipped_frame(workers, server):
+    """No rows, and why: who rests, and when LinkedIn can be asked again."""
+    clock = linkedin_rest.clock
+    if workers:
+        text = (f"refused the scrape workers (they rest until {clock(workers)}) and this server "
+                f"(it rests until {clock(server)}); next try after {clock(min(workers, server))}")
+    else:
+        text = f"refused this server; next try after {clock(server)}"
+    return _frame(error=linkedin_rest.SKIPPED + text)
+
+
+def note_server_run(rows: int, error: str = "") -> None:
+    """One LinkedIn search from this server ended: a refusal rests it as it rests a worker, a clean run ends that."""
+    limited = bool(_LIMITED.search(error))
+    if error and not limited and not _REFUSED.search(error):
+        return                  # a network error is not a refusal, nor a clean run
+    try:
+        db = SessionLocal()
+        try:
+            row = db.get(LinkedinCooldown, SERVER)
+            strikes, seconds = linkedin_rest.refusal(row.strikes if row else 0, limited, rows) if error else (0, 0)
+            if not seconds:
+                linkedin_rest.clear(db, SERVER)
+                return
+            linkedin_rest.put(db, SERVER, seconds, "refused", strikes)
+            logger.warning(f"LinkedIn refused this server after {rows} jobs: left alone for {seconds // 60} min")
+        finally:
+            db.close()
+    except Exception as e:
+        logger.warning(f"Could not note the LinkedIn search of this server: {e}")
 
 
 def wait(ticket: Ticket):
     """Block (the caller runs in a thread) until the task is answered; at most until its deadline.
     None = no worker took it, so the caller may fetch it here."""
-    if ticket.skipped:
-        return _frame(error=ticket.skipped)
     while True:
         now = _now()
         try:

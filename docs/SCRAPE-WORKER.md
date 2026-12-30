@@ -57,14 +57,18 @@ sees one client, so such a worker does not add capacity.
 
 - One search at a time per worker, with **LinkedIn page delay** and **LinkedIn search gap** from
   Settings › Scheduler. Other boards still run on the server.
-- After a 429 the worker keeps the pages it has, and rests 30 minutes, then 1, 2, 4 and at most 6
-  hours if it is refused again. A clean run ends that. Another refusal (403, 999, a sign-in page)
-  counts the same.
+- LinkedIn answers 429 at random, so the worker asks for the same page again, up to 8 times with 6-20
+  seconds on top of the page delay. A search takes at most 15 minutes. After that the pages it has are kept.
+- Only a search that got no page at all because of 429s makes the worker rest: 15 minutes, then 30, and
+  at most 1 hour. Another refusal (403, 999, a sign-in page) ends the search at once and rests it 30
+  minutes, then 1, 2, 4 and at most 6 hours. A clean run ends either.
 - A search that a worker took is not repeated in the same run, on the server or on another worker. The
   run reports the error for LinkedIn, as before. Only a worker that vanished without an answer gets its
   search handed out once more.
-- While every connected worker rests after a refusal, LinkedIn is skipped and the run says so. The other
-  boards run as usual.
+- While every connected worker rests, LinkedIn is searched from the server itself, signed out and without
+  the proxy setting. The server has a cooldown of its own by the same rules. When it rests too, LinkedIn is
+  skipped and the run says when the next try is possible. A search that asks LinkedIn only then stays due,
+  and the search that waited longest runs first. The other boards run as usual.
 - With no worker connected (all asleep), all of them busy, or when none takes the search within a minute,
   LinkedIn is searched from the server as without workers.
 - The descriptions of new LinkedIn jobs are still read by the server, one public job page each.

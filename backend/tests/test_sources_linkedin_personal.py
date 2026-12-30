@@ -96,6 +96,9 @@ class _FakeContext:
     async def cookies(self):
         return self._cookies
 
+    async def clear_cookies(self):
+        self._cookies = []
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -209,13 +212,43 @@ async def test_login_reraises_a_fill_failure_when_not_signed_in(monkeypatch):
     async def fake_is_logged_in(_page, _context=None):
         return False
     monkeypatch.setattr(lp, "_is_logged_in", fake_is_logged_in)
+    fills = []
 
     async def fake_fill(*_a, **_k):
+        fills.append(await ctx.cookies())
         raise RuntimeError("Locator.fill: Timeout 30000ms exceeded")
     monkeypatch.setattr(lp, "_fill_login_form", fake_fill)
 
-    with pytest.raises(RuntimeError, match="Timeout"):
+    with pytest.raises(lp.LinkedInSessionExpiredError, match="did not show its sign-in form: sign in again"):
         await lp._login(page, ctx, "user@example.com", "secret")
+    assert [len(c) for c in fills] == [1, 0]        # the second try is without the old cookies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offers_another", [True, False])
+async def test_login_gets_past_a_page_without_the_email_field(monkeypatch, offers_another):
+    """Dead cookies made /login a "Welcome back" page: the fill timed out on every run."""
+    from backend.scraper.sources import linkedin_personal as lp
+
+    page = _SessionPage(url="https://www.linkedin.com/login", status=401)
+    ctx = _FakeContext([{"name": "li_at", "value": "x"}])
+    chosen = []
+
+    async def signed_out(*_a, **_k):
+        return False
+    monkeypatch.setattr(lp, "_is_logged_in", signed_out)
+
+    async def choose(_page):
+        chosen.append(offers_another)
+        return offers_another
+    monkeypatch.setattr(lp, "_choose_another_account", choose)
+
+    async def fill(*_a, **_k):
+        if not (any(chosen) or await ctx.cookies() == []):
+            raise RuntimeError("Locator.fill: Timeout 10000ms exceeded")
+    monkeypatch.setattr(lp, "_fill_login_form", fill)
+    assert await lp._submit_login(page, ctx, "user@example.com", "secret") is True
+    assert (await ctx.cookies() == []) is not offers_another
 
 
 @pytest.mark.asyncio
@@ -425,11 +458,11 @@ async def test_login_fills_with_the_short_wait(monkeypatch):
     seen = {}
     async def fake_fill(_page, _email, _password, timeout=30000):
         seen["timeout"] = timeout
-        raise RuntimeError("stop here")
+        raise lp.asyncio.CancelledError("stop here")
     monkeypatch.setattr(lp, "_fill_login_form", fake_fill)
 
     page = _SessionPage(url="https://www.linkedin.com/login", status=401)
-    with pytest.raises(RuntimeError, match="stop here"):
+    with pytest.raises(lp.asyncio.CancelledError, match="stop here"):
         await lp._login(page, _FakeContext([]), "user@example.com", "secret")
     assert seen["timeout"] == 10000
 
@@ -867,3 +900,105 @@ async def test_says_no_matching_jobs_reads_linkedins_empty_state():
     assert await lp._says_no_matching_jobs(_EmptyStatePage()) is True
     assert await lp._says_no_matching_jobs(_NonEmptyPage()) is False
     assert await lp._says_no_matching_jobs(_BrokenPage()) is False
+
+
+# ── Refusals ─────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url, state, limited", [
+    ("/jobs/", {"status": 429}, True),
+    ("/jobs/", {"status": 999}, True),
+    ("/429", {}, True),
+    ("/jobs/", {"text": "This page isn't working\nHTTP ERROR 429"}, True),
+    ("/jobs/", {"title": "429 Too Many Requests"}, True),
+    ("/jobs/view/4290000001/", {}, False),
+    ("/jobs/", {"text": "Staff engineer $429K/yr · 429 results"}, False),
+    ("/jobs/", {"title": "Section 429 Analyst | LinkedIn"}, False),
+    ("/jobs/", {"text": "Too many requests? Build our rate limiter", "content": True}, False),
+])
+async def test_only_a_real_429_page_counts(url, state, limited):
+    from backend.scraper.sources import linkedin_personal as lp
+
+    class _Page:
+        async def evaluate(self, _js):
+            return {"status": 200, "title": "", "text": "", "content": False, **state}
+    _Page.url = "https://www.linkedin.com" + url
+    assert await lp._check_rate_limit(_Page()) is limited
+
+
+@pytest.mark.parametrize("raw, plain", [
+    ("Page.goto: Timeout 30000ms exceeded.\nCall log: x", "LinkedIn did not answer within 30 s. Try again later."),
+    ("Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE at https://www.linkedin.com/jobs/", "LinkedIn answered with an error instead of a page. Try again later."),
+    ("Page.goto: net::ERR_TOO_MANY_REDIRECTS at x", "LinkedIn keeps redirecting: the saved sign-in no longer works. Sign in again in Settings › LinkedIn."),
+    ("Page.goto: net::ERR_NAME_NOT_RESOLVED at x", "LinkedIn could not be reached (ERR_NAME_NOT_RESOLVED). Check the server's internet connection, then try again."),
+    ("boom", "boom"),
+])
+def test_browser_errors_become_plain_words(raw, plain):
+    from backend.scraper.sources import linkedin_personal as lp
+    assert lp._plain_error(RuntimeError(raw)) == plain
+
+
+@pytest.fixture
+def personal(monkeypatch, test_db, tmp_path):
+    """run() with a browser that does nothing; the jar is in tmp_path."""
+    from types import SimpleNamespace as NS
+    from backend import refresh_linkedin_session as rls
+    from backend.curator import li_budget
+    from backend.scraper.sources import linkedin_personal as lp
+    import backend.notifier.session_alerts as sa
+
+    async def ok(*_a, **_k):
+        return None
+    opened = []
+
+    async def browser():
+        opened.append(1)
+        return NS(stop=ok), NS(close=ok), object(), object()
+    monkeypatch.setattr(rls, "jar", lambda which="mock": str(tmp_path / f"{which}.json"))
+    monkeypatch.setattr(lp, "_check_set_up", lambda *_a: None)
+    for name in ("_ensure_logged_in", "_save_cookies"):
+        monkeypatch.setattr(lp, name, ok)
+    for name in ("report_up", "report_down"):
+        monkeypatch.setattr(sa, name, ok)
+    monkeypatch.setattr(lp, "_get_linkedin_browser", browser)
+    search = NS(id=None, name="LI", sources=["recommended"], hours_old=24, title_include_keywords=[],
+                title_exclude_keywords=[], company_exclude=[])
+    return NS(lp=lp, rls=rls, budget=li_budget, opened=opened, search=search)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop, signed_out", [
+    ("LinkedInRateLimitError", False), ("LinkedInCheckpointError", True), ("LinkedInSessionExpiredError", True)])
+async def test_a_refused_session_rests_for_every_caller_until_it_signs_in(personal, monkeypatch, stop, signed_out):
+    lp, rls = personal.lp, personal.rls
+
+    async def refused(*_a, **_k):
+        raise getattr(lp, stop)("refused here")
+    monkeypatch.setattr(lp, "_ensure_logged_in", refused)
+    assert (await lp.run(personal.search))["error"] == "refused here"
+    personal.budget.forget_process_state()                  # a release does not end it
+    assert personal.budget.cooling_until("main") and not personal.budget.take("main")
+    assert bool(rls.signed_out_at("main")) is signed_out
+    again = await lp.run(personal.search)
+    assert again["error"].startswith("skipped: LinkedIn refused this session (") and "next try after" in again["error"]
+    assert len(personal.opened) == 1
+    rls.record_sign_in("main", "me@x.io")
+    personal.budget.clear("main")
+    assert rls.signed_out_at("main") is None and personal.budget.take("main")
+
+
+@pytest.mark.asyncio
+async def test_a_429_part_way_keeps_the_jobs_and_ends_the_pass(personal, monkeypatch):
+    lp, asked = personal.lp, []
+
+    async def found(*_a):
+        return {"recommended": "u1", "top-applicant": "u2"}
+    monkeypatch.setattr(lp, "_find_collection_urls", found)
+
+    async def coll(_page, url, *_a):
+        asked.append(url)
+        raise lp.LinkedInRateLimitError("LinkedIn 429 rate limit on recommended page 2.", [{"job_id": "1"}])
+    monkeypatch.setattr(lp, "_scrape_collection", coll)
+    jobs, warnings = await lp._scrape_collections(object(), ["recommended", "top-applicant"])
+    assert jobs == [{"job_id": "1"}] and asked == ["u1"]
+    assert "1 job read before that was kept. Next try after" in warnings[0]

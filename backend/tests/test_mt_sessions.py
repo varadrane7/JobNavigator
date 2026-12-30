@@ -444,9 +444,12 @@ async def test_refresh_takes_a_login_redirect_as_signed_in(monkeypatch, test_db,
         return 200
     monkeypatch.setattr(lp, "_voyager_me_status", me)
 
+    from backend.curator import li_budget
     a, _b = accounts
     with use_account(a):
+        li_budget.cool(li_budget.MAIN)
         assert await rls._login_and_save("e", "p", which=rls.MAIN) == 0
+        assert li_budget.cooling_until(li_budget.MAIN) is None      # a new sign-in ends the rest
 
     assert seen["timeout"] == 10000                 # a live session must not stall 30 s
     jar = roots / "tmp" / "linkedin_cookies.json"
@@ -473,5 +476,6 @@ async def test_refresh_still_fails_when_the_form_times_out_and_no_session(monkey
     monkeypatch.setattr(lp, "_fill_login_form", fills_timeout)
 
     a, _b = accounts
-    with use_account(a), pytest.raises(TimeoutError):
-        await rls._login_and_save("e", "p", which=rls.MAIN)
+    with use_account(a):
+        assert await rls._login_and_save("e", "p", which=rls.MAIN) == 1
+        assert "did not show its sign-in form" in rls.state(rls.MAIN).pop("reason")

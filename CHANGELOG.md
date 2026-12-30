@@ -9,6 +9,8 @@ Releases are named major.minor ("3.0"); tags before 3.0 carry a `.0` patch (`v2.
 ## [Unreleased]
 
 ### Changed
+- **LinkedIn searches survive random 429s**: a page that LinkedIn refuses with a 429 is asked for again, up to 8 times, on the scrape worker (rebuild it) and on the server. A 429 rests a worker for 15 minutes to 1 hour, and only when no page came at all. While every worker rests, the server searches itself; the server has its own cooldown. A LinkedIn-only search that was skipped stays due, and the longest waiting search runs first. The run says how many pages and jobs were kept.
+- **LinkedIn Personal**: a 429, a security check or a sign-out now rests the session for people search, link lookup and LinkedIn Personal together, also across restarts, until the cooldown ends or you sign in again. Settings › LinkedIn says when LinkedIn signed a session out. Sign-in gets past the page that shows the last account instead of the email field, browser errors read as plain text, and a salary or job id with "429" in it no longer counts as a rate limit.
 - **Tailoring no longer waits for bulk scoring**: the base-against-tailored comparison has its own two slots, so tailoring a résumé during a long "Score N unscored" run answers without queueing behind it.
 - **Connector: `add_job` takes the posting text** (`description`): the job is stored with it and scored at once, and a known job without text gets it. Hiring Cafe pages refuse the server, so jobs added from there by link alone could not be scored.
 - **Runner CLIs**: Claude Code 2.1.334, Antigravity 1.5.7. Antigravity's default models are now `gemini-4-hydrogen-{low,medium,high,xhigh}` and the curator's default follows; saved settings are not changed.

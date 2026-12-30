@@ -18,6 +18,7 @@ from backend.scraper._shared.dedup import make_external_id, make_content_hash, m
 from backend.scraper._shared.posting_links import counts_as_new, employer_link
 from backend.scraper._shared.postings import is_short_link, resolve_short_link
 from backend.scraper._shared.filters import include_pattern
+from backend.scraper._shared.linkedin_rest import SKIPPED
 
 logger = logging.getLogger("jobnavigator.scraper.sources.jobspy")
 
@@ -71,16 +72,42 @@ def _apply_h1b_inline(job, db=None, company_lookup=None, phrases=None, loop=None
 
 # A throttled board: urllib3 gives up with "too many 429 error responses". The jobs from
 # the pages fetched before that are already in hand, so the run is partial, not failed.
-RATE_LIMITED = "429: rate-limited by the board; jobs from the earlier pages were kept"
+RATE_LIMITED = "429: rate-limited by the board"
+# Texts of worker_queue.py, already in the words the user reads.
+_OWN_TEXTS = (SKIPPED, RATE_LIMITED, "the scrape worker", "LinkedIn refused the scrape worker")
 
 
-def _condense_error(msg: str) -> str:
+def kept_text(jobs: int, pages=None) -> str:
+    """What is left of a search that was cut short, as the end of a sentence. `pages` is None when
+    the board's scraper does not say how many it read."""
+    kept = f"{jobs} job{'' if jobs == 1 else 's'}" if jobs else "no jobs"
+    was = "was" if jobs == 1 else "were"
+    if pages is None:
+        return f"before the end; {kept} {was} kept"
+    where = f"after {pages} page{'' if pages == 1 else 's'}" if pages else "on the first page"
+    return f"{where}; {kept} {was} kept"
+
+
+# How a search says that a page was tried again and again, here and in worker/jn_worker/search.py.
+_TRIED = re.compile(r"after (\d+) tr(?:y|ies) \((\d+) pages? read\)")
+
+
+def rate_limited_text(msg: str, jobs: int, pages=None) -> str:
+    """The run's text for a 429: how often the page was tried, and what was kept."""
+    tried = _TRIED.search(str(msg))
+    if tried and pages is None:
+        pages = int(tried[2])
+    text = f"{RATE_LIMITED} {kept_text(jobs, pages)}"
+    return f"{text} (the next page was tried {tried[1]} times)" if tried and int(tried[1]) > 1 else text
+
+
+def _condense_error(msg: str, jobs: int = 0) -> str:
     """"ZipRecruiter response status code 403" -> "403"; anything else trimmed.
 
     The port in "HTTPSConnectionPool(host=..., port=443)" is not a status code."""
     text = " ".join(str(msg).split())
     if re.search(r"too many 429|\b429\b", text):
-        return RATE_LIMITED
+        return rate_limited_text(text, jobs)
     m = re.search(r"(?<!port=)\b([45]\d\d)\b", text)
     if m:
         return m.group(1)
@@ -109,12 +136,14 @@ _KNOWN_BLOCKS = {
 }
 
 
-def _describe_error(key: str, msg: str) -> str:
+def _describe_error(key: str, msg: str, jobs: int = 0) -> str:
     """The stable text for a known block signature of this board, else _condense_error(msg)."""
+    if str(msg).startswith(_OWN_TEXTS):
+        return str(msg)
     for signature, text in _KNOWN_BLOCKS.get(key, ()):
         if signature.search(str(msg)):
             return text
-    return _condense_error(msg)
+    return _condense_error(msg, jobs)
 
 
 def _board_errors(errors: dict, jobs_df, sources) -> dict:
@@ -134,7 +163,8 @@ def _board_errors(errors: dict, jobs_df, sources) -> dict:
 def _errors_of(jobs_df) -> dict:
     """{board: text} for each board that failed in one scrape_jobs() call."""
     raw = (getattr(jobs_df, "attrs", None) or {}).get("errors") or {}
-    return {str(site).lower(): _describe_error(str(site).lower(), msg) for site, msg in raw.items()}
+    return {str(site).lower(): _describe_error(str(site).lower(), msg, _site_rows(jobs_df, str(site).lower()))
+            for site, msg in raw.items()}
 
 
 # ZipRecruiter reads `search` as plain words: a boolean query ('"a" OR "b"') matches no
@@ -164,10 +194,14 @@ def _zip_blocked(df) -> bool:
     return bool(re.search(r"\b(403|429)\b", msg))
 
 
-def _zip_rows(df) -> int:
+def _site_rows(df, site: str) -> int:
     if df is None or df.empty or "site" not in df.columns:
         return 0
-    return int((df["site"].astype(str).str.lower() == "zip_recruiter").sum())
+    return int((df["site"].astype(str).str.lower() == site).sum())
+
+
+def _zip_rows(df) -> int:
+    return _site_rows(df, "zip_recruiter")
 
 
 def _unwrap_page_bigints(value):
@@ -230,6 +264,48 @@ def _set_linkedin_page_delay() -> None:
         logger.debug(f"Could not set jobspy's LinkedIn page delay: {e}")
 
 
+# LinkedIn's guest search answers 429 at random, about two requests in three, so the same page is
+# asked again. The same numbers as worker/jn_worker/search.py, which runs on another machine.
+LINKEDIN_TRIES = 8
+LINKEDIN_RETRY_WAIT = (6.0, 20.0)       # on top of the page delay
+LINKEDIN_RETRY_SECONDS = 15 * 60        # no retry starts later than this into a search
+
+
+def _patch_linkedin_retries() -> None:
+    """jobspy ends a LinkedIn search at the first 429: ask for the same page again first."""
+    import jobspy.linkedin as board
+    if getattr(board, "_jn_retries_patched", False):
+        return
+    create_session = board.create_session
+
+    def patient_session(*args, **kwargs):
+        session = create_session(*args, **kwargs)
+        fetch, deadline, pages = session.get, time.monotonic() + LINKEDIN_RETRY_SECONDS, 0
+
+        def get(url, **kw):
+            nonlocal pages
+            if "/seeMoreJobPostings/" not in url:
+                return fetch(url, **kw)
+            tries = 0
+            while True:
+                response = fetch(url, **kw)
+                tries += 1
+                if response.status_code != 429:
+                    pages += response.status_code == 200
+                    return response
+                wait = random.uniform(*LINKEDIN_RETRY_WAIT) + random.uniform(*getattr(board.LinkedIn, "delay", LINKEDIN_PAGE_DELAY))
+                if tries >= LINKEDIN_TRIES or time.monotonic() + wait > deadline:
+                    raise ValueError(f"response status code 429 after {tries} {'try' if tries == 1 else 'tries'} "
+                                     f"({pages} page{'' if pages == 1 else 's'} read)")
+                logger.info(f"LinkedIn answered 429 to page {pages + 1}, try {tries}/{LINKEDIN_TRIES}: again in {wait:.0f}s")
+                time.sleep(wait)
+        session.get = get
+        return session
+
+    board.create_session = patient_session
+    board._jn_retries_patched = True
+
+
 def _merge_calls(calls: list):
     """One frame from several scrape_jobs() results: rows deduplicated by job URL, board errors and warnings joined."""
     import pandas as pd
@@ -258,8 +334,31 @@ def _scrape_with_worker(kwargs: dict, ticket, pause: float):
         raise
     linkedin = worker_queue.wait(ticket)
     if linkedin is None:
-        linkedin = _scrape_with_proxy_retry({**kwargs, "site_name": ["linkedin"]})
+        linkedin = _linkedin_here(kwargs)
     return _merge_calls([linkedin] + calls)
+
+
+def _fetch_here(kwargs: dict):
+    """_scrape_with_proxy_retry(kwargs), noting how LinkedIn answered this server's own address."""
+    df = _scrape_with_proxy_retry(kwargs)
+    if "linkedin" in kwargs["site_name"] and not kwargs.get("proxies"):
+        from backend.scraper import worker_queue
+        errors = (getattr(df, "attrs", None) or {}).get("errors") or {}
+        worker_queue.note_server_run(_site_rows(df, "linkedin"), str(errors.get("linkedin") or ""))
+    return df
+
+
+def _linkedin_here(kwargs: dict):
+    """LinkedIn alone, from this server. While it stands in for workers that LinkedIn refused it asks
+    signed out and without the proxies; an empty frame with the reason when it rests as well."""
+    from backend.scraper import worker_queue
+    workers, server = worker_queue.resting()
+    kwargs = {**kwargs, "site_name": ["linkedin"]}
+    if workers:
+        kwargs.pop("proxies", None)
+    if server and not kwargs.get("proxies"):
+        return worker_queue.skipped_frame(workers, server)
+    return _fetch_here(kwargs)
 
 
 def scrape_boards(kwargs: dict, pause: float = ZIP_RETRY_PAUSE):
@@ -279,12 +378,17 @@ def scrape_boards(kwargs: dict, pause: float = ZIP_RETRY_PAUSE):
     sites = list(kwargs.get("site_name") or [])
     if "linkedin" in sites:
         _set_linkedin_page_delay()
+        _patch_linkedin_retries()
         from backend.scraper import worker_queue
         ticket = worker_queue.submit(kwargs)
         if ticket is not None:
             return _scrape_with_worker(kwargs, ticket, pause)
+        if any(worker_queue.resting()):      # LinkedIn on its own terms, the other boards as usual
+            others = [s for s in sites if s != "linkedin"]
+            calls = [scrape_boards({**kwargs, "site_name": others}, pause)] if others else []
+            return _merge_calls([_linkedin_here(kwargs)] + calls)
     if "zip_recruiter" not in sites:
-        return _scrape_with_proxy_retry(kwargs)
+        return _fetch_here(kwargs)
     _patch_zip_bigints()
     others = [s for s in sites if s != "zip_recruiter"]
 
@@ -297,7 +401,7 @@ def scrape_boards(kwargs: dict, pause: float = ZIP_RETRY_PAUSE):
             df = scrape_jobs(**zkw)
         return df
 
-    calls = [_scrape_with_proxy_retry({**kwargs, "site_name": others})] if others else []
+    calls = [_fetch_here({**kwargs, "site_name": others})] if others else []
     calls += [zip_call(term) for term in zip_terms(kwargs.get("search_term") or "")]
 
     merged = _merge_calls(calls)
@@ -343,6 +447,8 @@ def _linkedin_blocked_empty(df) -> bool:
     connection or SOCKS authentication failure (VPN SOCKS servers refuse some connections)."""
     errs = (getattr(df, "attrs", None) or {}).get("errors") or {}
     msg = next((str(v) for k, v in errs.items() if str(k).lower() == "linkedin"), "")
+    if _TRIED.search(msg):      # every try already went through the next proxy
+        return False
     if not any(s in msg for s in ("429", "SOCKS", "ProxyError", "Max retries exceeded")):
         return False
     if df is None or df.empty or "site" not in df.columns:

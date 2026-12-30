@@ -145,6 +145,17 @@ def test_a_fresh_session_reads_signed_in_today(test_db, api_client, jars):
 
 
 
+def test_a_session_a_scrape_found_refused_says_so(test_db, api_client, jars):
+    """It read "Signed in 2d ago" while LinkedIn refused it on every run."""
+    _set(test_db, dashboard_api_key="")
+    open(rls.jar(rls.MAIN), "w").write("[]")
+    rls.mark_signed_out(rls.MAIN)
+    body = api_client.get("/api/linkedin/session?which=main").json()
+    assert body["status"] == "signed_out" and body["summary"].startswith("LinkedIn signed this session out")
+    rls.record_sign_in(rls.MAIN, "me@x.io")
+    assert api_client.get("/api/linkedin/session?which=main").json()["status"] == "ok"
+
+
 def test_without_a_mock_account_the_old_session_becomes_the_main_one(test_db, jars):
     """Review #5: an install that ran the extension session on the personal account (no mock email)
     keeps it: the old jar is copied to the main jar the import now reads."""

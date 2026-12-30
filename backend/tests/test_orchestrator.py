@@ -245,3 +245,43 @@ async def test_run_all_spaces_out_linkedin_searches(test_db, monkeypatch):
     # the second LinkedIn search waits right before it runs
     second = [o for o in order if o[0] == "run" and o[1] in ("S0", "S2")][1]
     assert order[order.index(second) - 1] == ("cooldown", True, 90)
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_linkedin_search_stays_due_and_goes_first(test_db, monkeypatch):
+    """One refusal made the later searches of the batch skip, stamped as if they had run."""
+    from datetime import datetime, timedelta, timezone
+    from backend.models.db import ScrapeLog, Search
+    from backend.scraper import orchestrator as orch
+    from backend.scraper._shared.linkedin_rest import SKIPPED
+    import backend.scraper.sources.company_pages as cp
+
+    old = datetime.now(timezone.utc) - timedelta(hours=30)
+    for name, hours, sources in (("newer", 0, ["linkedin"]), ("oldest", 5, ["linkedin"]), ("mixed", 2, ["linkedin", "indeed"])):
+        test_db.add(Search(name=name, active=True, search_mode="keyword", sources=sources, search_term=name,
+                           run_interval_minutes=1440, last_run_at=old - timedelta(hours=hours), auto_scoring_depth="off"))
+    test_db.commit()
+    ran, resting = [], [True]
+
+    async def fake_run_search(search, proxy_url=None, shared=None):
+        ran.append(search.name)
+        entry = {"seen": 0, "new": 0, **({"error": SKIPPED + "refused this server; next try after 14:30"} if resting[0] else {})}
+        return {"jobs_found": 0, "new_jobs": 0, "error": None, "duration": 0, "source_breakdown": {s: dict(entry) for s in search.sources}}
+
+    async def none(*_a, **_kw):
+        return {}
+    monkeypatch.setattr(orch, "run_search", fake_run_search)
+    monkeypatch.setattr(orch, "_linkedin_cooldown", none)
+    monkeypatch.setattr(cp, "scrape_career_pages", none)
+
+    def stamps():
+        test_db.expire_all()
+        return {s.name for s in test_db.query(Search) if s.last_run_at.replace(tzinfo=timezone.utc) > old + timedelta(hours=1)}
+
+    await orch.run_all()
+    assert ran == ["oldest", "mixed", "newer"] and stamps() == {"mixed"}
+    await orch.run_all()                                   # still due, but the skip is told once
+    assert test_db.query(ScrapeLog).count() == 3 and stamps() == {"mixed"}
+    resting[0] = False
+    await orch.run_all()
+    assert stamps() == {"mixed", "newer", "oldest"} and test_db.query(ScrapeLog).count() == 5

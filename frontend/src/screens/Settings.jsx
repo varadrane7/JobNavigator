@@ -1438,7 +1438,7 @@ function LinkedInRow({ which, li, setLi, flash }) {
 
   const phase = li?.phase || 'idle'
   const busy = phase === 'running' || phase === 'awaiting_pin'
-  const tone = li?.status === 'ok' ? 'var(--good)' : li?.status === 'stale' ? 'var(--warn)' : 'var(--muted)'
+  const tone = li?.status === 'ok' ? 'var(--good)' : ['stale', 'signed_out'].includes(li?.status) ? 'var(--warn)' : 'var(--muted)'
 
   return (
     <>
@@ -1461,7 +1461,7 @@ function LinkedInRow({ which, li, setLi, flash }) {
           }} />
         </>
       )}
-      {phase !== 'awaiting_pin' && <ActionBtn label={li?.exists ? 'Refresh session' : 'Sign in'} state={busy ? 'running' : ''} onClick={start} />}
+      {phase !== 'awaiting_pin' && <ActionBtn label={li?.exists && li.status !== 'signed_out' ? 'Refresh session' : 'Sign in'} state={busy ? 'running' : ''} onClick={start} />}
     </>
   )
 }

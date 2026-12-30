@@ -83,6 +83,11 @@ def session_status(which: Which = "mock"):
             db.close()
         if problem:
             status, summary = "stale", problem[0].upper() + problem[1:] + "."
+    refused = rls.signed_out_at(which) if exists else None
+    if refused:
+        from backend.scraper._shared.linkedin_rest import clock
+        when = clock(datetime.fromtimestamp(refused, tz=timezone.utc))
+        status, summary = "signed_out", f"LinkedIn signed this session out (seen at {when}). Sign in again."
     if shared:
         summary = "The owner's session · " + summary
 

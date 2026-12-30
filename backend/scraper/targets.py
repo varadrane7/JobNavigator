@@ -466,6 +466,13 @@ def search_target_due(target: Target, now: datetime, tick: int = 0):
     return any(s[0] for s in states), min(s[2] for s in states)
 
 
+def longest_waiting_first(targets: list) -> list:
+    """Search targets by their oldest `last_run_at`, never run first; equal ones keep their order.
+    When LinkedIn stops a batch part way, the searches it left out go first the next time."""
+    never = datetime.min.replace(tzinfo=timezone.utc)
+    return sorted(targets, key=lambda t: min((_as_utc(s.last_run_at) or never for s in t.subscribers), default=never))
+
+
 def load_active(db, model, account_ids=None) -> list:
     """Active rows of `model` for the given accounts (None = every account), read
     `unscoped()` so one pass sees every subscriber. An id list holding only None (the
