@@ -175,3 +175,26 @@ async def test_settings_shows_the_reason_instead_of_see_the_logs(env, monkeypatc
     monkeypatch.setattr(rls, "_login_and_save", login_ok)
     await rls.run_refresh(rls.MAIN)
     assert rls.STATES[rls.MAIN]["detail"] == "Login did not complete — see backend logs."
+
+
+@pytest.mark.asyncio
+async def test_a_code_asked_for_on_the_login_page_itself_is_a_check(env, monkeypatch):
+    """LinkedIn mailed a code but kept the /login URL and renamed its inputs: Settings said "check the
+    email and password" and never asked for the code."""
+    page = Page(url="https://www.linkedin.com/login")
+    box = Loc(on_click=lambda: setattr(page, "url", "https://www.linkedin.com/feed/"))
+    frame = Frame({rls._MARKED_BOX: box})
+
+    async def evaluate(js):
+        return js == rls._MARK_CODE_BOX_JS
+    frame.evaluate = evaluate
+    page.frames = [frame]
+    monkeypatch.setattr(rls, "_phase", lambda phase, detail="", which=rls.MOCK: phase == "awaiting_pin" and _drop_pin(env, which))
+    assert await rls._after_submit(page) is True
+    assert await rls._solve_checkpoint(page, None, rls.MOCK) is True
+    assert box.filled == "123456"
+
+
+@pytest.mark.asyncio
+async def test_a_login_page_without_a_code_box_is_not_a_check(env):
+    assert await rls._after_submit(Page(url="https://www.linkedin.com/login")) is False

@@ -10,6 +10,7 @@ Each jar gets a `<jar>.account` record of whose session it holds; the lookup rea
 import asyncio
 import json
 import os
+import re
 import sys
 
 from backend.accounts import credentials as _cred
@@ -149,18 +150,15 @@ async def _login_and_save(email, password, which: str = MOCK) -> int:
             except lp.LinkedInStopError as e:
                 _fail(which, str(e))
                 return 1
-            try:
-                await page.wait_for_url(
-                    lambda u: "/feed" in u or "/jobs" in u or "/checkpoint" in u,
-                    timeout=30000)
-            except Exception:
-                pass
-            if "/checkpoint" in page.url or "/challenge" in page.url:
+            if await _after_submit(page):
                 if not await _solve_checkpoint(page, context, which):
                     return 1
             elif "/login" in page.url and not await lp._is_logged_in(page, context):
+                says = await _page_says(page)
+                await page.evaluate(lp._BLANK_INPUTS_JS)       # no credentials in the saved page
+                await _save_checkpoint_page(page, which)
                 _fail(which, "LinkedIn stayed on the sign-in page: check the email and password "
-                             "in Settings (or LinkedIn wants a captcha; sign in once in a browser).")
+                             "in Settings (or LinkedIn wants a captcha; sign in once in a browser)." + says)
                 return 1
 
         # Verify against Voyager before saving (csrf-token header is required).
@@ -203,13 +201,53 @@ CHECKPOINT_WAIT_S = 300    # how long a human gets to type the code or approve i
 UNRECOGNISED_AFTER_S = 20  # a checkpoint with neither a code box nor an app prompt by then
 
 
+# The newer sign-in asks for the code on the /login page itself, in inputs with generated ids: with
+# no known markup, take the first visible text input of a page that speaks of a code and no longer
+# shows a password field, and mark it so a locator finds it.
+_MARK_CODE_BOX_JS = r"""() => {
+  const shown = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && !e.disabled;
+  const inputs = [...document.querySelectorAll('input')].filter(shown);
+  if (inputs.some(i => i.type === 'password')) return false;
+  if (!/(verification|security|one-time|access|digit)[ -]code|enter (the|your|this) code|code (we|was) sent|we (just )?sent/i
+      .test(document.body.innerText)) return false;
+  const box = inputs.find(i => ['text', 'tel', 'number'].includes(i.type)
+                               && !/username|email/i.test(i.autocomplete + ' ' + i.name));
+  if (!box) return false;
+  box.setAttribute('data-jn-code', '1');
+  return true;
+}"""
+_MARKED_BOX = "[data-jn-code]"
+_CODE_SUBMIT = re.compile(r"^\s*(submit|verify|continue|next|confirm|sign in|agree)\b", re.I)
+AFTER_SUBMIT_S = 30
+
+
 def _on_checkpoint(url: str) -> bool:
     return "/checkpoint" in url or "/challenge" in url
 
 
+async def _after_submit(page, wait_s: int = AFTER_SUBMIT_S) -> bool:
+    """After the password: True once LinkedIn asks for a check, wherever it shows it; False when the
+    browser is signed in or the page did not move."""
+    for _ in range(wait_s):
+        if _on_checkpoint(page.url):
+            return True
+        if "/feed" in page.url or "/jobs" in page.url:
+            return False
+        if (await _find_pin_box(page))[1] is not None:
+            return True
+        await asyncio.sleep(1)
+    return False
+
+
+async def _page_says(page) -> str:
+    """The start of the page's own text, for a reason that names what LinkedIn showed."""
+    text = " ".join((await _page_text(page)).split())
+    return f' The page says: "{text[:200]}"' if text else ""
+
+
 async def _find_pin_box(page):
     """(frame, locator) of a visible verification-code box on the page or in one of its frames."""
-    for frame in page.frames:
+    for frame in getattr(page, "frames", ()):
         for sel in _PIN_INPUTS:
             try:
                 loc = frame.locator(sel).first
@@ -217,7 +255,44 @@ async def _find_pin_box(page):
                     return frame, loc
             except Exception:
                 continue
+        try:
+            if await frame.evaluate(_MARK_CODE_BOX_JS):
+                return frame, frame.locator(_MARKED_BOX).first
+        except Exception:
+            continue
     return None, None
+
+
+async def _type_code(page, box, pin: str) -> None:
+    """Fill the box; a code split over one-character boxes is typed, as the page moves on by itself."""
+    try:
+        split = await box.get_attribute("maxlength") == "1"
+    except Exception:
+        split = False
+    if split:
+        await box.click()
+        await page.keyboard.type(pin, delay=80)
+    else:
+        await box.fill(pin)
+
+
+async def _submit_code(frame, box) -> None:
+    for sel in _PIN_SUBMITS:
+        try:
+            btn = frame.locator(sel).first
+            if await btn.count() and await btn.is_visible():
+                await btn.click()
+                return
+        except Exception:
+            continue
+    try:
+        btn = frame.get_by_role("button", name=_CODE_SUBMIT).first
+        if await btn.count() and await btn.is_visible():
+            await btn.click()
+            return
+    except Exception:
+        pass
+    await box.press("Enter")
 
 
 async def _page_text(page) -> str:
@@ -269,7 +344,8 @@ async def _solve_checkpoint(page, context, which: str = MOCK, wait_s: int | None
             saved = await _save_checkpoint_page(page, which)
             return _fail(which, "LinkedIn showed a check this sign-in can't answer (probably a "
                                 "captcha). Sign in once in a normal browser on this machine, then "
-                                "try again." + (f" Page saved to {saved}." if saved else ""))
+                                "try again." + (f" Page saved to {saved}." if saved else "")
+                         + await _page_says(page))
         await asyncio.sleep(tick)
         waited += tick
     if told_app:
@@ -298,22 +374,17 @@ async def _solve_pin(page, frame, pin_box, which: str = MOCK) -> bool:
         return _fail(which, "No verification code was entered within 5 minutes.")
     print(f"Got PIN ({len(pin)} digits), submitting...", flush=True)
     _phase("running", "Submitting the code…", which)
-    await pin_box.fill(pin)
-    for sel in _PIN_SUBMITS:
-        try:
-            btn = frame.locator(sel).first
-            if await btn.count() and await btn.is_visible():
-                await btn.click()
-                break
-        except Exception:
-            continue
-    else:
-        await pin_box.press("Enter")
+    await _type_code(page, pin_box, pin)
+    try:
+        await _submit_code(frame, pin_box)
+    except Exception as e:      # the page can move on by itself after the last digit
+        print(f"Code not submitted by hand: {str(e)[:120]}", flush=True)
     try:
         await page.wait_for_url(lambda u: "/feed" in u or "/jobs" in u, timeout=30000)
     except Exception:
-        if _on_checkpoint(page.url):
-            return _fail(which, "LinkedIn did not accept the code, or asked for another check.")
+        if _on_checkpoint(page.url) or "/login" in page.url:
+            return _fail(which, "LinkedIn did not accept the code, or asked for another check."
+                         + await _page_says(page))
     try:
         os.remove(PIN_FILE)
     except OSError:

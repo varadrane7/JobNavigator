@@ -1532,7 +1532,7 @@ function LinkedInRow({ which, li, setLi, flash }) {
 
   return (
     <>
-      <Helper style={{ flex: 1, minWidth: 0, color: tone, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+      <Helper style={{ flex: 1, minWidth: 0, color: tone, overflowWrap: 'anywhere' }}>
         {phase === 'awaiting_pin' ? (li?.detail || 'LinkedIn emailed a PIN.')
           : phase === 'running' ? (li?.detail || 'Signing in…')
             : phase === 'failed' && li?.detail ? li.detail

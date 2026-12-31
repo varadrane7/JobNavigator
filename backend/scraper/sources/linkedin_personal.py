@@ -490,6 +490,12 @@ async def _login(page, context, email: str, password: str):
                 "LinkedIn security challenge: LinkedIn wants a code. Press Sign in for the main "
                 "account in Settings › LinkedIn and enter the code it sends you."
             )
+        from backend.refresh_linkedin_session import _find_pin_box
+        if (await _find_pin_box(page))[1] is not None:      # the code can be asked for on /login itself
+            raise LinkedInCheckpointError(
+                "LinkedIn security challenge: LinkedIn wants a code. Press Sign in for the main "
+                "account in Settings › LinkedIn and enter the code it sends you."
+            )
         if "/login" in current_url:
             raise LinkedInSessionExpiredError(
                 "LinkedIn login failed — still on login page. Check credentials."
