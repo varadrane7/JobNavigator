@@ -1,5 +1,6 @@
 """Pytest fixtures for JobNavigator tests."""
 import os
+import sys
 import pytest
 import pytest_asyncio
 from unittest.mock import AsyncMock, MagicMock
@@ -183,6 +184,18 @@ def _no_linkedin_cooldown(request, monkeypatch):
     from backend.scraper import orchestrator
     monkeypatch.setattr(orchestrator, "linkedin_cooldown_seconds", lambda db: 0)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_leftover_jobspy_stand_in():
+    """Some files put a stand-in module in sys.modules["jobspy"]; the next test gets the real one back."""
+    before = sys.modules.get("jobspy")
+    yield
+    if sys.modules.get("jobspy") is not before:
+        if before is None and getattr(sys.modules["jobspy"], "__file__", None) is None:
+            del sys.modules["jobspy"]
+        elif before is not None:
+            sys.modules["jobspy"] = before
 
 
 @pytest.fixture(autouse=True)

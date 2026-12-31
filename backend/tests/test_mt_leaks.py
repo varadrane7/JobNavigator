@@ -107,6 +107,8 @@ TOOL_ROUTES = {("GET", "/api/connector/tools/{name}"): False,
 TOOL_ARG_MODELS = {"lead_id": "contact", "ask_id": "action_item", "task_id": "action_item",
                    "reply_to_ask": "action_item", "resume": "resume", "thread_id": "email_thread"}
 TOOL_PLURAL_ARGS = {"lead_ids": "contact"}
+# Path parameters that are a fixed choice, not an id.
+FIXED_PARAMS = {"provider": "agy"}
 # Optional arguments a write tool gets so an unscoped write on B's row actually changes it.
 TOOL_WRITES = {
     "update_lead": {"message_draft": WRITE_TEXT},
@@ -459,6 +461,8 @@ def _build_request(route, b, tool=None):
     for p in route.dependant.path_params:
         if p.name in PARAM_MODELS:
             path_values[p.name] = _b_value(PARAM_MODELS[p.name], b)
+        elif p.name in FIXED_PARAMS:
+            path_values[p.name] = FIXED_PARAMS[p.name]
         elif tool is not None and p.name == "name":
             path_values[p.name] = tool
         else:
@@ -552,6 +556,15 @@ def launches(monkeypatch):
     def _add_task(self, func, *args, **kwargs):
         calls.append(repr((getattr(func, "__name__", str(func)), args, kwargs)))
     monkeypatch.setattr(BackgroundTasks, "add_task", _add_task)
+
+    # A CLI sign-in runs in a runner container: record which account's login it was asked for.
+    from backend.analyzer import runner_client
+
+    async def _login(*args, **kwargs):
+        calls.append(repr(("cli_login", args, kwargs)))
+        return {}
+    monkeypatch.setattr(runner_client, "login_start", _login)
+    monkeypatch.setattr(runner_client, "login_finish", _login)
     return calls
 
 
@@ -722,7 +735,8 @@ def test_every_account_owned_model_is_seeded(test_db, accounts):
 def test_every_path_parameter_is_mapped():
     unmapped = sorted({f"{m} {p}: {{{prm.name}}}" for m, p, r in _api_routes()
                        if (m, p) not in ALLOWLIST
-                       for prm in r.dependant.path_params if prm.name not in PARAM_MODELS
+                       for prm in r.dependant.path_params
+                       if prm.name not in PARAM_MODELS and prm.name not in FIXED_PARAMS
                        and not ((m, p) in TOOL_ROUTES and prm.name == "name")})
     assert not unmapped, f"unmapped path parameters (add to PARAM_MODELS): {unmapped}"
 

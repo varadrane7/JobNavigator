@@ -113,7 +113,7 @@ def test_breakdown_records_a_refused_board(test_db, monkeypatch):
     ("google", GOOGLE_NO_DATA, "GOOGLE_BLOCKED"),
     ("google", GOOGLE_NO_DATA_1_3, "GOOGLE_BLOCKED"),
     # A failure nobody diagnosed keeps its current text; a 429 reads as the rate-limit text.
-    ("zip_recruiter", RATE_LIMITED, "RATE_LIMITED"),
+    ("zip_recruiter", RATE_LIMITED, "429: rate-limited by the board before the end; no jobs were kept"),
     ("zip_recruiter", "Read timed out", "Read timed out"),
     # A signature counts only on its own board.
     ("indeed", ZIP_FORBIDDEN, "403"),
@@ -268,7 +268,7 @@ def test_condense_error_reads_429_not_the_https_port():
     msg = ("LinkedIn: HTTPSConnectionPool(host='www.linkedin.com', port=443): Max retries exceeded with url: "
            "/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords=.NET&start=10 "
            "(Caused by ResponseError('too many 429 error responses'))")
-    assert _condense_error(msg) == RATE_LIMITED
+    assert _condense_error(msg).startswith(RATE_LIMITED)
     assert _condense_error("HTTPSConnectionPool(host='x', port=443): Read timed out") != "443"
     assert _condense_error("HTTPSConnectionPool(host='x', port=443): status 503") == "503"
 
